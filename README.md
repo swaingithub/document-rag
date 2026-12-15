@@ -1,0 +1,80 @@
+# Lightweight Document Q&A (RAG)
+
+Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, ask questions in plain English, and get grounded answers with inline `[Filename, Page X]` citations — all running locally with no GPU, no PyTorch, and no local model downloads.
+
+## Stack
+
+| Layer | Tech | Role |
+|---|---|---|
+| UI | Streamlit | File uploader + chat interface + animated sources panel |
+| Extraction | `pypdf`, `python-docx` | PDF page-by-page text, DOCX paragraphs/tables, plain TXT |
+| Chunking | Custom word splitter | ~350 words per chunk, 60-word overlap; tracks `filename`, `page`, `chunk_id` |
+| Retrieval | NumPy BM25 | Okapi BM25 + Multi-Query BM25 + Reciprocal Rank Fusion (RRF) |
+| Generation | OpenRouter (`openrouter/free`) | Free LLM for grounded, cited answers via OpenAI-compatible API |
+| Query Intelligence | OpenRouter | Typo normalization, follow-up/pronoun resolution, intent routing (`metadata` / `summary` / `qa`) |
+
+## Features
+
+- **Multi-file upload**: PDF, DOCX, TXT — indexed with deduplication
+- **BM25 retrieval**: Top-K lexical search, no embeddings, no model downloads
+- **Multi-Query BM25 + RRF**: Query variants fused with Reciprocal Rank Fusion for better recall on conceptual questions
+- **Intent routing**: `metadata` (file inventory, page counts), `summary` (frontmatter + sampled chunks), `qa` (targeted questions)
+- **Strict grounding**: Answers only from retrieved chunks; exact fallback sentence when unsupported
+- **Inline citations**: `[Filename, Page X]` styled as monospace badges after every claim
+- **Sources panel**: 2×2 grid of retrieved chunks with filename, page, chunk ID, and BM25/RRF score
+- **Live pipeline UI**: `st.status` shows rewrite → intent → fusion → streaming stages
+- **Follow-up awareness**: Query rewriter resolves pronouns and references across chat turns
+- **Editorial dark UI**: Sharp hairline borders, fade-in animations, citation badges, KPI strip, hidden deploy button
+
+## Quick Start
+
+```bash
+# 1. Clone
+git clone https://github.com/YOUR_USERNAME/document-rag.git
+cd document-rag
+
+# 2. Create virtualenv and install
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
+# 3. Get a free OpenRouter API key
+#    Sign in at https://openrouter.ai/keys (no credit card required)
+
+# 4. Run
+export OPENROUTER_API_KEY="sk-or-..."
+streamlit run app.py
+```
+
+## Architecture
+
+```
+Upload → Extract (pypdf / python-docx / TXT) → Chunk (350w / 60w overlap)
+     → BM25 Index (NumPy)
+     → Query Rewrite (typo fix, pronoun resolution, intent routing)
+     → Intent Router:
+         metadata → file inventory answer
+         summary  → frontmatter + sampled chunks
+         qa       → Multi-Query BM25 + RRF fusion → top 6 chunks
+     → OpenRouter LLM (openrouter/free) → grounded answer with [Filename, Page X] citations
+     → Sources panel + chat history
+```
+
+## Example Questions
+
+| Question | Intent | What happens |
+|---|---|---|
+| "How many pages are in this file?" | `metadata` | File inventory from chunk metadata |
+| "Summarize this document" | `summary` | Frontmatter + sampled chunks across the book |
+| "How does the Adam optimizer update learning rates?" | `qa` | Multi-Query BM25 + RRF; grounded refusal if not in docs |
+| "Explain the second one" (follow-up) | `qa` | Query rewriter resolves "the second one" using chat history |
+
+## Requirements
+
+- Python 3.10+
+- `streamlit`, `openai`, `numpy`, `pypdf`, `python-docx`
+- An OpenRouter API key (free tier, no credit card required)
+
+## License
+
+MIT — free to use and modify.

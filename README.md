@@ -6,12 +6,13 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 
 | Layer | Tech | Role |
 |---|---|---|
-| UI | Streamlit | File uploader + chat interface + animated sources panel |
+| UI | Streamlit | Claude-inspired dark chat UI, live streaming, source cards, copy/retry/edit |
 | Extraction | `pypdf`, `python-docx` | PDF page-by-page text, DOCX paragraphs/tables, plain TXT |
-| Chunking | Custom word splitter | ~350 words per chunk, 60-word overlap; tracks `filename`, `page`, `chunk_id` |
+| Chunking | Custom word splitter | 350 words per chunk, 60-word overlap; tracks `filename`, `page`, `chunk_id` |
 | Retrieval | NumPy BM25 | Okapi BM25 + Multi-Query BM25 + Reciprocal Rank Fusion (RRF) |
 | Generation | OpenRouter (`openrouter/free`) | Free LLM for grounded, cited answers via OpenAI-compatible API |
 | Query Intelligence | OpenRouter | Typo normalization, follow-up/pronoun resolution, intent routing (`metadata` / `summary` / `qa`) |
+| Math rendering | Streamlit KaTeX | LaTeX is normalized (`\[..\]`, `[..]`, bare environments) and rendered properly |
 
 ## Features
 
@@ -19,18 +20,20 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 - **BM25 retrieval**: Top-K lexical search, no embeddings, no model downloads
 - **Multi-Query BM25 + RRF**: Query variants fused with Reciprocal Rank Fusion for better recall on conceptual questions
 - **Intent routing**: `metadata` (file inventory, page counts), `summary` (frontmatter + sampled chunks), `qa` (targeted questions)
-- **Strict grounding**: Answers only from retrieved chunks; exact fallback sentence when unsupported
+- **Strict grounding**: Answers only from retrieved chunks; the exact fallback sentence is enforced when the model refuses
 - **Inline citations**: `[Filename, Page X]` styled as monospace badges after every claim
-- **Sources panel**: 2×2 grid of retrieved chunks with filename, page, chunk ID, and BM25/RRF score
-- **Live pipeline UI**: `st.status` shows rewrite → intent → fusion → streaming stages
+- **Source cards**: retrieved chunks with filename, page badge, chunk ID, and BM25/RRF score
+- **Live pipeline UI**: one synchronized status card showing rewrite → intent/retrieval → fusion/ordering → generation
 - **Follow-up awareness**: Query rewriter resolves pronouns and references across chat turns
-- **Editorial dark UI**: Sharp hairline borders, fade-in animations, citation badges, KPI strip, hidden deploy button
+- **Answer style**: direct lead sentence, compact structure, and Pros/Cons bullets when the documents evaluate an option
+- **Message actions**: copy, retry, and edit the last answer
+- **Warm dark UI**: Claude-inspired typography (serif answers), single terracotta accent, compact spacing, hidden Streamlit chrome
 
 ## Quick Start
 
 ```bash
 # 1. Clone
-git clone https://github.com/YOUR_USERNAME/document-rag.git
+git clone https://github.com/swaingithub/document-rag.git
 cd document-rag
 
 # 2. Create virtualenv and install

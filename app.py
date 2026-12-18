@@ -1,4 +1,4 @@
-"""Lightweight Document Q&A (RAG) app — editorial dark theme, live streaming, zero model downloads.
+"""Lightweight Document Q&A (RAG) app — modern dark theme, live streaming, zero model downloads.
 
 Stack:
 - Streamlit           UI
@@ -10,6 +10,8 @@ Run:  streamlit run app.py
 
 from __future__ import annotations
 
+import base64
+import html
 import io
 import json
 import os
@@ -45,11 +47,17 @@ SYSTEM_PROMPT = """You are a document question-answering assistant. Answer stric
 
 Rules:
 1. Use ONLY the CONTEXT. Do not use outside knowledge and do not guess.
-2. Give clear, thorough, well-structured explanations, comparisons, and step-by-step breakdowns.
-3. After every claim, add an inline citation in the exact format [Filename, Page X], taking the filename and page number from the context headers.
-4. If the CONTEXT does not contain the answer, reply only with: I could not find the answer to that in the uploaded documents.
-5. If sources disagree, say so and cite both.
-6. Be concise but complete; short quotes are fine, write mostly in your own words."""
+2. After every claim, add an inline citation in the exact format [Filename, Page X], taking the filename and page number from the context headers.
+3. If the CONTEXT does not contain the answer, reply only with: I could not find the answer to that in the uploaded documents.
+4. If sources disagree, say so and cite both.
+
+Answer style (Claude-like and compact):
+- Open with a one-sentence direct answer, then the supporting detail. Never restate the question or add filler.
+- Structure longer answers with short bold labels or at most 2-3 markdown headings (## / ###).
+- Use tight bullet lists for steps, features, or tradeoffs; use a small table only when comparing several items.
+- When the context evaluates an option, include a compact "Pros" and "Cons" bullet list. Never invent pros or cons the context does not support.
+- Keep paragraphs to 1-3 sentences, avoid excess blank lines, and make every sentence add information.
+- Write mostly in your own words; short quotes are fine."""
 
 REWRITE_SYSTEM_PROMPT = """You are a query intelligence assistant. Given a conversation history and a new user question, produce a JSON object with:
 1. "standalone_query": a typo-corrected, self-contained search query that resolves pronouns and follow-ups (e.g., "explain the second one" -> "explain Experienced Artist in the music analogy").
@@ -62,180 +70,447 @@ REWRITE_SYSTEM_PROMPT = """You are a query intelligence assistant. Given a conve
 Respond ONLY with valid JSON, no markdown fences, no extra text."""
 
 # ---------------------------------------------------------------------------
-# CSS — sharp editorial dark theme, hairline borders, fade animations
+# CSS — clean modern dark theme (Streamlit renders LaTeX with KaTeX)
 # ---------------------------------------------------------------------------
 ANIMATION_CSS = """
 <style>
-/* Global sharp edges */
-.stApp { background: #0E1117; }
+/* ============================================================
+   Claude-inspired warm dark theme
+   ============================================================ */
+.stApp {
+  background: #1F1E1D;
+  color: #E8E6E1;
+}
+
+/* Hide Streamlit chrome */
+[data-testid="stDeployButton"],
+[data-testid="stAppDeployButton"],
+.stAppDeployButton,
+#MainMenu,
+footer,
+.stDecoration {
+  display: none !important;
+}
+
+/* Layout */
+.main .block-container {
+  max-width: 760px;
+  margin: 0 auto;
+  padding-top: 1.6rem;
+  padding-bottom: 5.5rem;
+}
+
+/* Typography */
+html, body, [class*="css"] {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+}
+
+.app-title {
+  font-size: 1.55rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  margin: 0 0 4px 0;
+  color: #F4F2ED;
+}
+.app-subtitle {
+  font-size: 0.84rem;
+  color: #A8A29A;
+  margin: 0 0 16px 0;
+}
+.empty-state {
+  text-align: center;
+  color: #D8D4CC;
+  font-family: ui-serif, Georgia, "Times New Roman", serif;
+  font-size: 1.4rem;
+  margin: 8vh 0 1.25rem 0;
+}
+
+/* KPI line */
+.kpi-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.7rem;
+  color: #7E786F;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  margin: 0 0 12px 0;
+}
+.kpi-row b { color: #A8A29A; font-weight: 500; }
+.kpi-sep { color: #4A4741; }
+
+/* Sidebar */
+[data-testid="stSidebar"] {
+  background: #191816 !important;
+  border-right: 1px solid #2E2C29;
+}
+[data-testid="stSidebar"] * { color: #D8D4CC; }
+[data-testid="stSidebar"] h2,
+[data-testid="stSidebar"] h3 {
+  font-size: 0.7rem !important;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #A8A29A !important;
+  font-weight: 600 !important;
+}
+[data-testid="stSidebar"] .stButton { margin-bottom: 4px; }
+
+/* Buttons */
 .stButton > button {
-  border-radius: 0px !important;
-  border: 1px solid #2A2D35 !important;
-  transition: all 0.18s ease !important;
-  background: #161A1E !important;
-  color: #E6E9ED !important;
+  border-radius: 8px !important;
+  border: 1px solid #3A3835 !important;
+  background: transparent !important;
+  color: #E8E6E1 !important;
+  font-size: 0.82rem !important;
+  padding: 0.42rem 0.9rem !important;
+  transition: background 0.15s ease, border-color 0.15s ease !important;
 }
 .stButton > button:hover {
-  border-color: #3b4cca !important;
-  background: #1A2028 !important;
-  color: #FFFFFF !important;
+  background: #2D2C29 !important;
+  border-color: #4A4741 !important;
 }
-.stTextInput > div > div > input {
-  border-radius: 0px !important;
-  border: 1px solid #2A2D35 !important;
-  background: #161A1E !important;
-  color: #E6E9ED !important;
+.stButton > button[kind="primary"] {
+  background: #D97757 !important;
+  border-color: #D97757 !important;
+  color: #1F1E1D !important;
 }
+.stButton > button[kind="primary"]:hover {
+  background: #E08A6D !important;
+  border-color: #E08A6D !important;
+}
+
+/* Inputs */
+.stTextInput input, .stTextArea textarea {
+  background: #262522 !important;
+  border: 1px solid #3A3835 !important;
+  border-radius: 8px !important;
+  color: #E8E6E1 !important;
+}
+.stTextInput input:focus, .stTextArea textarea:focus {
+  border-color: #D97757 !important;
+  box-shadow: none !important;
+}
+
+/* File uploader */
+[data-testid="stFileUploaderDropzone"] {
+  background: #262522 !important;
+  border: 1px dashed #3A3835 !important;
+  border-radius: 10px !important;
+}
+[data-testid="stFileUploaderDropzone"]:hover {
+  border-color: #D97757 !important;
+}
+
+/* Alerts */
 .stAlert, .stSuccess, .stWarning, .stError {
-  border-radius: 0px !important;
-  border: 1px solid #2A2D35 !important;
+  border-radius: 10px !important;
+  border: 1px solid #3A3835 !important;
+  background: #262522 !important;
 }
 
-/* Entrance animation */
-@keyframes fadeSlideUp {
-  from { opacity: 0; transform: translateY(8px); }
-  to   { opacity: 1; transform: translateY(0); }
+/* Chat messages */
+[data-testid="stChatMessage"] {
+  background: transparent !important;
+  border: none !important;
+  padding: 0.05rem 0 0.3rem 0 !important;
 }
-.msg-animate {
-  animation: fadeSlideUp 0.28s ease-out forwards;
+[data-testid^="stChatMessageAvatar"] { display: none !important; }
+
+/* Assistant prose: Claude-like serif, compact rhythm */
+[data-testid="stChatMessage"] .stMarkdown p,
+[data-testid="stChatMessage"] .stMarkdown li,
+[data-testid="stChatMessage"] .stMarkdown h1,
+[data-testid="stChatMessage"] .stMarkdown h2,
+[data-testid="stChatMessage"] .stMarkdown h3 {
+  font-family: ui-serif, Georgia, "Times New Roman", serif;
+  color: #EDEAE4;
+  line-height: 1.62;
 }
+[data-testid="stChatMessage"] .stMarkdown p {
+  font-size: 1rem;
+  margin: 0.28rem 0;
+}
+[data-testid="stChatMessage"] .stMarkdown h1 {
+  font-size: 1.3rem;
+  margin: 0.55rem 0 0.2rem 0;
+}
+[data-testid="stChatMessage"] .stMarkdown h2 {
+  font-size: 1.14rem;
+  margin: 0.5rem 0 0.18rem 0;
+}
+[data-testid="stChatMessage"] .stMarkdown h3 {
+  font-size: 1.02rem;
+  margin: 0.45rem 0 0.15rem 0;
+}
+[data-testid="stChatMessage"] .stMarkdown ul,
+[data-testid="stChatMessage"] .stMarkdown ol {
+  margin: 0.2rem 0 0.35rem 0;
+  padding-left: 1.2rem;
+}
+[data-testid="stChatMessage"] .stMarkdown li { margin: 0.06rem 0; }
+[data-testid="stChatMessage"] .stMarkdown table {
+  margin: 0.35rem 0;
+  font-size: 0.85rem;
+}
+[data-testid="stChatMessage"] .stMarkdown th,
+[data-testid="stChatMessage"] .stMarkdown td {
+  padding: 4px 8px;
+}
+[data-testid="stChatMessage"] .stMarkdown code { font-size: 0.82em; }
+[data-testid="stChatMessage"] .stMarkdown hr { margin: 0.5rem 0; }
+
+/* User bubble */
+.user-bubble {
+  background: #2D2C29;
+  border: 1px solid #3A3835;
+  border-radius: 16px;
+  padding: 8px 13px;
+  margin-left: auto;
+  width: fit-content;
+  max-width: 85%;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  font-size: 0.93rem;
+  line-height: 1.45;
+  color: #F1EEE8;
+}
+
+/* Timestamps */
+.ts-caption {
+  font-size: 0.66rem;
+  color: #6E685F;
+  margin: 0 0 2px 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+}
+
+/* Sources expander */
+[data-testid="stExpander"] {
+  border: none !important;
+  background: transparent !important;
+  margin: 0 !important;
+}
+[data-testid="stExpander"] summary {
+  font-size: 0.76rem !important;
+  color: #A8A29A !important;
+  padding: 3px 0 !important;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+}
+[data-testid="stExpander"] summary:hover { color: #E8E6E1 !important; }
+
+/* Source cards */
 .source-card {
-  animation: fadeSlideUp 0.28s ease-out forwards;
+  background: #262522;
+  border: 1px solid #33312D;
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin: 4px 0;
+  transition: border-color 0.15s ease;
+}
+.source-card:hover { border-color: #4A4741; }
+.source-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 0.78rem;
+  color: #D8D4CC;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+}
+.source-score {
+  margin-left: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.66rem;
+  color: #7E786F;
+}
+.source-text {
+  margin-top: 6px;
+  font-size: 0.8rem;
+  color: #A8A29A;
+  white-space: pre-wrap;
+  line-height: 1.5;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+}
+.page-badge {
+  background: #1F1E1D;
+  border: 1px solid #3A3835;
+  color: #A8A29A;
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 0.66rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: nowrap;
 }
 
-/* Citation badges */
+/* Citation pills */
 .cite-pill {
   display: inline-block;
-  background: #161A1E;
-  border: 1px solid #2A2D35;
-  color: #8ab4f8;
-  padding: 1px 6px;
-  border-radius: 0px;
+  background: #2A2926;
+  border: 1px solid #3A3835;
+  color: #B9B3A9;
+  border-radius: 5px;
+  padding: 0 5px;
+  font-size: 0.7rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.76rem;
   margin: 0 2px;
   vertical-align: baseline;
   white-space: nowrap;
 }
 
-/* Page badge */
-.page-badge {
+/* Minimal activity line (Claude/Codex style) */
+.activity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 1px 0 7px 0;
+  font-size: 0.8rem;
+  color: #A8A29A;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+}
+.activity-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #D97757;
+  animation: activityPulse 1.2s ease-in-out infinite;
+}
+@keyframes activityPulse {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50%      { opacity: 1; transform: scale(1); }
+}
+.activity-detail {
+  color: #6E685F;
+  font-size: 0.7rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  margin-left: 2px;
+}
+
+/* Chat composer */
+[data-testid="stChatInput"] {
+  background: #262522 !important;
+  border: 1px solid #3A3835 !important;
+  border-radius: 14px !important;
+  padding: 2px 4px !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
+/* Single field: strip every nested border, outline and shadow. */
+[data-testid="stChatInput"] *,
+[data-testid="stChatInput"] *:focus,
+[data-testid="stChatInput"] *:focus-visible {
+  border: none !important;
+  outline: none !important;
+  box-shadow: none !important;
+}
+[data-testid="stChatInput"]:focus-within {
+  border-color: #4A4741 !important;
+}
+[data-testid="stChatInput"] textarea {
+  background: transparent !important;
+  color: #E8E6E1 !important;
+  font-size: 0.94rem !important;
+}
+[data-testid="stChatInputSubmitButton"] {
+  background: #D97757 !important;
+  color: #1F1E1D !important;
+  border: none !important;
+  border-radius: 10px !important;
+}
+[data-testid="stChatInputSubmitButton"]:hover {
+  background: #E08A6D !important;
+}
+
+/* Action buttons (scoped by container key) */
+[class*="st-key-actions_"] .stButton > button {
+  width: 26px !important;
+  height: 26px !important;
+  min-height: 26px !important;
+  padding: 0 !important;
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  color: #7E786F !important;
+  font-size: 0.9rem !important;
+  border-radius: 6px !important;
+  transition: all 0.15s ease !important;
+}
+[class*="st-key-actions_"] .stButton > button:hover {
+  background: #2D2C29 !important;
+  color: #E8E6E1 !important;
+}
+.action-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: #7E786F;
+  font-size: 0.85rem;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  cursor: pointer;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+}
+.action-btn:hover {
+  color: #E8E6E1;
+  background: #2D2C29;
+}
+
+/* Streaming caret */
+@keyframes caretBlink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
+}
+.stream-caret {
   display: inline-block;
-  background: #0E1117;
-  border: 1px solid #2A2D35;
-  color: #8ab4f8;
-  padding: 1px 6px;
-  border-radius: 0px;
+  width: 2px;
+  height: 1.05em;
+  background: #D97757;
+  margin-left: 2px;
+  vertical-align: -2px;
+  animation: caretBlink 1s step-end infinite;
+}
+
+/* Sidebar document list */
+.doc-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 0.78rem;
+  color: #D8D4CC;
+  border-bottom: 1px solid #2A2926;
+}
+.doc-item:last-child { border-bottom: none; }
+.doc-count {
+  color: #7E786F;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.72rem;
-  margin-left: 6px;
-  white-space: nowrap;
+  font-size: 0.7rem;
 }
 
-/* Source card */
-.source-card {
-  border: 1px solid #2A2D35;
-  border-radius: 0px;
-  padding: 12px 16px;
-  margin-bottom: 8px;
-  background: #161A1E;
-  transition: all 0.18s ease;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+/* Message actions: fade in on hover */
+[class*="st-key-actions_"] .stButton > button,
+[class*="st-key-actions_"] .action-btn {
+  opacity: 0.65;
+  transition: opacity 0.15s ease;
 }
-.source-card:hover {
-  border-color: #3b4cca;
-  background: #1A2028;
+[class*="st-key-actions_"]:hover .stButton > button,
+[class*="st-key-actions_"]:hover .action-btn {
+  opacity: 1;
 }
 
-/* KPI strip */
-.kpi-strip {
-  display: flex;
-  gap: 12px;
-  margin: 8px 0 1.5rem 0;
-}
-.kpi-card {
-  flex: 1;
-  border: 1px solid #2A2D35;
-  border-radius: 0px;
-  padding: 14px 16px;
-  background: #161A1E;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.kpi-label {
-  font-size: 0.72rem;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: #8a8f98;
-}
-.kpi-value {
-  font-size: 1.25rem;
-  font-weight: 700;
-  color: #E6E9ED;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+/* KaTeX */
+.katex { font-size: 1.02em; }
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 4px 0;
+  margin: 0.6rem 0 !important;
+  text-align: left !important;
 }
 
-/* Status text inside pipeline */
-.pipeline-note {
-  font-size: 0.82rem;
-  color: #8a8f98;
-  margin: 2px 0;
-}
-
-/* App chrome */
-[data-testid="stDeployButton"], [data-testid="stAppDeployButton"], .stAppDeployButton, #MainMenu, footer {
-  display: none !important;
-}
-
-/* Constrain main content width for readability */
-.main .block-container {
-  max-width: 920px;
-  margin: 0 auto;
-  padding-top: 2rem;
-}
-
-/* Chat message accents */
-.stChatMessage[data-testid="stChatMessage"] {
-  border-radius: 0px;
-}
-
-/* Assistant bubble: subtle left-border accent */
-.stChatMessage[data-testid="stChatMessage"].assistant,
-div[data-testid="stChatMessage"]:has(div[data-testid="stChatMessageContent"][data-message-role="assistant"]) {
-  border-left: 2px solid #2A2D35;
-  padding-left: 10px;
-}
-
-/* Subtle timestamp styling */
-.ts-caption {
-  font-size: 0.72rem;
-  color: #6B7280;
-  margin-top: 4px;
-}
-
-/* Reduce gap between message and sources expander */
-.stExpander {
-  margin-top: 4px;
-}
-
-/* Remove colorful emoji avatars: keep minimal text avatars */
-.stChatMessage .stAvatar, [data-testid="stChatMessageAvatar"] {
-  display: none !important;
-}
-
-/* Tighten sidebar */
-section[data-testid="stSidebar"] .stButton {
-  margin-bottom: 4px;
-}
-section[data-testid="stSidebar"] .stTextInput {
-  margin-bottom: 8px;
-}
-section[data-testid="stSidebar"] div[data-testid="stMetric"] {
-  display: none;
-}
+/* Rhythm */
+.main [data-testid="stVerticalBlock"] { gap: 0.22rem !important; }
+.element-container:empty { display: none !important; }
+.stDivider > div { border-color: #2E2C29 !important; margin: 0.35rem 0 !important; }
 </style>
 """
 
@@ -318,7 +593,7 @@ STOPWORDS = frozenset(
     this to was we were what when where which who why will with you your""".split()
 )
 
-CITATION_RE = re.compile(r"\[([^\[\]]+),\s*Page\s*(\d+)\]")
+CITATION_RE = re.compile(r"\[\s*([^\[\]]+?)\s*,\s*Page\s*(\d+)\s*\]")
 
 
 def tokenize(text: str) -> list[str]:
@@ -336,14 +611,127 @@ def term_frequencies(tokens: list[str]) -> dict[str, int]:
     return freqs
 
 
-def format_citations(text: str) -> str:
-    """Wrap [Filename, Page X] citations in styled monospace badges."""
-    text = CITATION_RE.sub(
-        r'<span class="cite-pill">[\1, Page \2]</span>', text
+def normalize_math(text: str) -> str:
+    """Convert the LaTeX variants models emit into $...$ / $$...$$ for KaTeX.
+
+    Existing math segments and TeX line-break spacing are protected first, so
+    they are never re-wrapped or corrupted.
+    """
+    protected: list[str] = []
+
+    def _protect(match: re.Match) -> str:
+        protected.append(match.group(0))
+        return f"\x00P{len(protected) - 1}\x00"
+
+    # TeX line-break spacing such as \\[2pt] must survive delimiter conversion.
+    text = re.sub(
+        r"\\\\\[\s*\d*\.?\d+\s*(?:pt|mm|cm|em|ex|in)\s*\]", _protect, text
     )
-    # Remove stray space before punctuation: "[file.pdf, Page 9] ." -> "[file.pdf, Page 9]."
-    text = re.sub(r'\](\s+)([,.\!?;:])', r']\2', text)
+
+    # Standard delimiters.
+    text = re.sub(
+        r"\\\[(.*?)\\\]",
+        lambda m: f"$$\n{m.group(1).strip()}\n$$",
+        text,
+        flags=re.DOTALL,
+    )
+    text = re.sub(
+        r"\\\((.*?)\\\)",
+        lambda m: f"${m.group(1).strip()}$",
+        text,
+        flags=re.DOTALL,
+    )
+
+    # Protect already-valid math so the bare-delimiter rules cannot touch it.
+    text = re.sub(r"\$\$.*?\$\$", _protect, text, flags=re.DOTALL)
+    text = re.sub(r"\$[^$\n]+?\$", _protect, text)
+
+    # Bare environments, e.g. \begin{aligned} ... \end{aligned}.
+    text = re.sub(
+        r"(\\begin\{[a-zA-Z*]+\}.*?\\end\{[a-zA-Z*]+\})",
+        lambda m: f"\n$$\n{m.group(1)}\n$$\n",
+        text,
+        flags=re.DOTALL,
+    )
+
+    # Bare [ ... ] LaTeX (skip anything holding a protected segment).
+    def _bracket(match: re.Match) -> str:
+        body = match.group(1).strip()
+        if body.startswith("$"):
+            # Already math (e.g. an environment wrapped just above): drop the
+            # surrounding brackets instead of nesting delimiters.
+            return body
+        if "\x00" in body:
+            return match.group(0)
+        display = "\\begin" in body or "\n" in body or len(body) > 100
+        return f"$$\n{body}\n$$" if display else f"${body}$"
+
+    text = re.sub(
+        r"\[\s*([^\[\]]*?(?:\\|[_^])[^\[\]]*?)\s*\](?!\s*\()",
+        _bracket,
+        text,
+        flags=re.DOTALL,
+    )
+
+    # Bare ( ... ) inline LaTeX with a clear math signal.
+    def _paren(match: re.Match) -> str:
+        body = match.group(1).strip()
+        if "\x00" in body:
+            return match.group(0)
+        return f"${body}$"
+
+    text = re.sub(
+        r"\(\s*([^()\n]*?(?:\\|_(?=[^()\n]*[=^+]))[^()\n]*?)\s*\)",
+        _paren,
+        text,
+    )
+
+    for i, value in enumerate(protected):
+        text = text.replace(f"\x00P{i}\x00", value)
     return text
+
+
+def format_citations(text: str) -> str:
+    """Style [Filename, Page X] citations and normalize LaTeX for KaTeX."""
+    citations: list[str] = []
+
+    def _keep(match: re.Match) -> str:
+        citations.append(
+            f'<span class="cite-pill">'
+            f'[{match.group(1).strip()}, Page {match.group(2)}]</span>'
+        )
+        return f"\x00C{len(citations) - 1}\x00"
+
+    # Protect citations so math normalization cannot mistake them for math.
+    text = CITATION_RE.sub(_keep, text)
+    text = re.sub(r"\](\s+)([,.\!?;:])", r"]\2", text)
+    text = normalize_math(text)
+    for i, span in enumerate(citations):
+        text = text.replace(f"\x00C{i}\x00", span)
+    # Tighten punctuation after the restored citation spans:
+    # "[file.pdf, Page 9] ." -> "[file.pdf, Page 9]."
+    text = re.sub(r"(</span>)\s+([,.\!?;:])", r"\1\2", text)
+    return text
+
+
+REFUSAL_PREFIXES = (
+    "i could not",
+    "i couldn't",
+    "i cannot",
+    "i can't",
+    "the context does not",
+    "the provided context does not",
+)
+
+
+def normalize_answer(text: str) -> str:
+    """Force the exact fallback sentence when the model refuses in its own words."""
+    stripped = text.strip()
+    if not stripped or CITATION_RE.search(stripped) or len(stripped) > 320:
+        return stripped
+    if stripped.lower().startswith(REFUSAL_PREFIXES):
+        return FALLBACK_ANSWER
+    return stripped
 
 
 # ---------------------------------------------------------------------------
@@ -409,7 +797,12 @@ class AppState:
 def get_state() -> AppState:
     if "rag_state" not in st.session_state:
         st.session_state.rag_state = AppState()
-    return st.session_state.rag_state
+    state = st.session_state.rag_state
+    # Repair empty assistant turns persisted by earlier app versions.
+    for message in state.messages:
+        if message.get("role") == "assistant" and not message.get("content", "").strip():
+            message["content"] = FALLBACK_ANSWER
+    return state
 
 
 def add_documents(files) -> tuple[int, list[str]]:
@@ -599,42 +992,92 @@ def render_kpi_strip(state) -> None:
     if not state.chunks:
         return
     unique_files = len({c.filename for c in state.chunks})
-    cols = st.columns(3)
-    kpis = [
-        ("Files Indexed", str(unique_files)),
-        ("Total Chunks", str(len(state.chunks))),
-        ("Retrieval Engine", "BM25 · NumPy"),
-    ]
-    for col, (label, value) in zip(cols, kpis):
-        with col:
-            st.markdown(
-                f"""
-                <div class="kpi-card">
-                  <div class="kpi-label">{label}</div>
-                  <div class="kpi-value">{value}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
+    file_word = "file" if unique_files == 1 else "files"
+    st.markdown(
+        f'<div class="kpi-row">'
+        f'<span><b>{unique_files}</b> {file_word}</span>'
+        f'<span class="kpi-sep">·</span>'
+        f'<span><b>{len(state.chunks)}</b> chunks</span>'
+        f'<span class="kpi-sep">·</span>'
+        f'<span>BM25 · NumPy</span>'
+        f'</div>',
+        unsafe_allow_html=True,
+    )
 
 
 def render_source_card(chunk: Chunk, score: float) -> None:
-    st.markdown('<div class="source-card">', unsafe_allow_html=True)
     st.markdown(
-        f"**{chunk.filename}** <span class='page-badge'>Page {chunk.page}</span>",
+        f'<div class="source-card">'
+        f'<div class="source-head">'
+        f'<span>{html.escape(chunk.filename)}</span>'
+        f'<span class="page-badge">Page {chunk.page}</span>'
+        f'<span class="source-score">score {score:.3f}</span>'
+        f'</div>'
+        f'<div class="source-text">{html.escape(chunk.text)}</div>'
+        f'</div>',
         unsafe_allow_html=True,
     )
-    st.caption(f"chunk #{chunk.chunk_id}  ·  score {score:.3f}")
-    st.text(chunk.text)
-    st.markdown("</div>", unsafe_allow_html=True)
 
 
-def render_sources_grid(retrieved: list[tuple[Chunk, float]], expanded: bool = False) -> None:
-    with st.expander(f"Sources ({len(retrieved)})", expanded=expanded):
+def render_sources_panel(retrieved: list[tuple[Chunk, float]], expanded: bool = False) -> None:
+    count = len(retrieved)
+    with st.expander(f"Sources ({count})", expanded=expanded):
         cols = st.columns(2)
         for i, (chunk, score) in enumerate(retrieved):
             with cols[i % 2]:
                 render_source_card(chunk, score)
+
+
+def render_copy_button(text: str) -> None:
+    """A clipboard button that works without a custom component.
+
+    The text is base64-encoded so it is safe inside the HTML attribute; the
+    inline handler copies it with the Clipboard API and falls back to
+    execCommand for older browsers.
+    """
+    payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    st.markdown(
+        '<button class="action-btn" title="Copy answer" '
+        'onclick="var b=this;(function(t){'
+        "if(navigator.clipboard){navigator.clipboard.writeText(t)}"
+        "else{var a=document.createElement('textarea');a.value=t;"
+        "document.body.appendChild(a);a.select();document.execCommand('copy');a.remove()}"
+        "b.innerText='✓';b.title='Copied'"
+        f"}})(atob('{payload}'))\">⧉</button>",
+        unsafe_allow_html=True,
+    )
+
+
+def retry_last(state: AppState) -> None:
+    """Drop the last answer and re-ask its question."""
+    while state.messages and state.messages[-1]["role"] == "assistant":
+        state.messages.pop()
+    if state.messages and state.messages[-1]["role"] == "user":
+        st.session_state["pending_question"] = state.messages.pop()["content"]
+    st.rerun()
+
+
+def edit_last(state: AppState) -> None:
+    """Load the last question into an editable draft."""
+    last_user = next((m for m in reversed(state.messages) if m["role"] == "user"), None)
+    if last_user:
+        st.session_state["edit_draft"] = last_user["content"]
+    st.rerun()
+
+
+def render_message_actions(text: str, key_prefix: str, state: AppState) -> None:
+    # The container key becomes a CSS class (st-key-actions_<prefix>) that
+    # reliably scopes the icon-button styling in every Streamlit version.
+    with st.container(key=f"actions_{key_prefix}"):
+        col_copy, col_retry, col_edit, _ = st.columns([1, 1, 1, 15])
+        with col_copy:
+            render_copy_button(text)
+        with col_retry:
+            if st.button("↻", key=f"retry_{key_prefix}", help="Retry this question"):
+                retry_last(state)
+        with col_edit:
+            if st.button("✎", key=f"edit_{key_prefix}", help="Edit this question"):
+                edit_last(state)
 
 
 # ---------------------------------------------------------------------------
@@ -646,18 +1089,11 @@ def main() -> None:
     state = get_state()
 
     # ---- Header ----
-    st.title("Lightweight Document Q&A")
     st.markdown(
-        '<span style="background:#161A1E; border:1px solid #2A2D35; color:#8ab4f8; '
-        'padding:2px 8px; font-size:0.72rem; font-family:monospace; margin-right:8px;">'
-        'ZERO MODEL DOWNLOADS</span>'
-        '<span style="background:#161A1E; border:1px solid #2A2D35; color:#8ab4f8; '
-        'padding:2px 8px; font-size:0.72rem; font-family:monospace;">BM25 + OPENROUTER</span>',
+        '<h1 class="app-title">Document Q&A</h1>'
+        '<p class="app-subtitle">Ask questions across your PDF, DOCX and TXT files. '
+        'Retrieval runs locally with BM25; answers are written by a free OpenRouter model.</p>',
         unsafe_allow_html=True,
-    )
-    st.caption(
-        "Local BM25 retrieval (NumPy) + a free OpenRouter LLM. "
-        "No GPU, no local models, no PyTorch."
     )
 
     # ---- KPI strip ----
@@ -677,6 +1113,18 @@ def main() -> None:
                 st.error(error)
             if added:
                 st.success(f"Indexed {added} new chunks.")
+
+        if state.chunks:
+            file_counts: dict[str, int] = {}
+            for c in state.chunks:
+                file_counts[c.filename] = file_counts.get(c.filename, 0) + 1
+            with st.expander(f"Indexed files ({len(file_counts)})", expanded=False):
+                for name, count in sorted(file_counts.items()):
+                    st.markdown(
+                        f'<div class="doc-item"><span>{html.escape(name)}</span>'
+                        f'<span class="doc-count">{count}</span></div>',
+                        unsafe_allow_html=True,
+                    )
 
         st.divider()
         if st.button("Clear documents", disabled=not state.chunks):
@@ -699,27 +1147,72 @@ def main() -> None:
 
     assert state.index is not None
 
+    if not state.messages:
+        st.markdown(
+            '<div class="empty-state">What would you like to know?</div>',
+            unsafe_allow_html=True,
+        )
+        if not st.session_state.get("pending_question"):
+            suggestions = (
+                "Summarize the documents",
+                "What are the key topics?",
+                "How many pages are indexed?",
+            )
+            for suggestion in suggestions:
+                if st.button(suggestion, key=f"suggest_{suggestion}"):
+                    st.session_state["pending_question"] = suggestion
+                    st.rerun()
+
     # ---- Render chat history strictly once ----
-    for message in state.messages:
+    for idx, message in enumerate(state.messages):
         role = message["role"]
-        content = message["content"]
-        if role == "assistant":
-            content = format_citations(content)
+        raw_content = message["content"]
+        content = format_citations(raw_content) if role == "assistant" else raw_content
+        ts = message.get("ts", "")
+        sources = message.get("sources")
+        sources_expanded = message.get("sources_expanded", False)
+
         with st.chat_message(role):
-            st.markdown(content, unsafe_allow_html=True)
-            if message.get("sources"):
-                render_sources_grid(
-                    message["sources"],
-                    expanded=message.get("sources_expanded", False),
-                )
-            if message.get("ts"):
+            if role == "user":
                 st.markdown(
-                    f'<span class="ts-caption">{message["ts"]}</span>',
+                    f'<div class="user-bubble">{html.escape(raw_content)}</div>',
                     unsafe_allow_html=True,
                 )
+            else:
+                st.markdown(content, unsafe_allow_html=True)
+            if ts:
+                st.markdown(
+                    f'<div class="ts-caption">{ts}</div>',
+                    unsafe_allow_html=True,
+                )
+            if sources:
+                render_sources_panel(sources, expanded=sources_expanded)
+            # Actions only on the most recent, non-empty assistant answer
+            if role == "assistant" and idx == len(state.messages) - 1 and raw_content.strip():
+                render_message_actions(raw_content, f"hist_{idx}", state)
 
-    # ---- New query ----
-    question = st.chat_input("Ask a question about your documents...")
+    # ---- Edit mode: show a prefilled draft instead of the chat input ----
+    draft = st.session_state.pop("edit_draft", None)
+    if draft is not None:
+        edited = st.text_area("Edit your question", value=draft, height=80)
+        col_send, col_cancel, _ = st.columns([1, 1, 6])
+        if col_send.button("Send", type="primary"):
+            if edited.strip():
+                # Replace the turn being edited instead of appending a new one.
+                while state.messages and state.messages[-1]["role"] == "assistant":
+                    state.messages.pop()
+                if state.messages and state.messages[-1]["role"] == "user":
+                    state.messages.pop()
+                st.session_state["pending_question"] = edited.strip()
+                st.rerun()
+        if col_cancel.button("Cancel"):
+            st.rerun()
+        return
+
+    # ---- New query (typed, retried, or resubmitted) ----
+    question = st.chat_input("Ask anything about your documents...")
+    if not question:
+        question = st.session_state.pop("pending_question", None)
     if not question:
         return
 
@@ -728,320 +1221,212 @@ def main() -> None:
         {"role": "user", "content": question, "ts": datetime.now().strftime("%H:%M")}
     )
     with st.chat_message("user"):
-        st.markdown(question)
         st.markdown(
-            f'<span class="ts-caption">{datetime.now().strftime("%H:%M")}</span>',
+            f'<div class="user-bubble">{html.escape(question)}</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown(
+            f'<div class="ts-caption">{datetime.now().strftime("%H:%M")}</div>',
             unsafe_allow_html=True,
         )
 
     api_key = get_api_key(api_key_input)
 
-    # ---- Query intelligence: rewrite + intent ----
-    rewrite = rewrite_question(question, state.messages[:-1], api_key, model)
-    standalone_query = rewrite["standalone_query"]
-    intent = rewrite["intent"]
-    query_variants = rewrite["query_variants"]
-
-    # ---- Retrieve / route by intent ----
-    t0 = time.time()
-
-    if intent == "metadata":
-        # Factual document inventory — no BM25 needed
-        file_info: dict[str, dict] = {}
-        for c in state.chunks:
-            if c.filename not in file_info:
-                file_info[c.filename] = {"max_page": c.page, "chunks": 0}
-            file_info[c.filename]["max_page"] = max(file_info[c.filename]["max_page"], c.page)
-            file_info[c.filename]["chunks"] += 1
-        inventory_lines = [
-            f"- {name}: {info['chunks']} chunks, up to Page {info['max_page']}"
-            for name, info in file_info.items()
-        ]
-        # Build file-level source cards for the UI Sources panel
-        results_ui = [
-            (Chunk(text=f"{info['chunks']} chunks · up to Page {info['max_page']}", filename=name, page=info["max_page"], chunk_id=0), 1.0)
-            for name, info in sorted(file_info.items())
-        ]
-        latency_ms = (time.time() - t0) * 1000
-        context_text = "Uploaded files inventory:\n" + "\n".join(inventory_lines) + "\n\n"
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": f"{context_text}QUESTION: Answer about the uploaded document inventory using only the facts above. Cite [Filename, Page 1] when referencing specific files."},
-        ]
-        error = None
-        answer = ""
-
-        if not api_key or not api_key.strip():
-            error = MISSING_KEY_ERROR
-        else:
-            try:
-                answer_placeholder = st.empty()
-                full_answer = ""
-                with st.status("Running RAG pipeline", expanded=True) as pipeline:
-                    pipeline.write(
-                        f'<div class="pipeline-note">Intent: {intent} (metadata inventory)</div>',
-                        unsafe_allow_html=True,
-                    )
-                    pipeline.write(
-                        '<div class="pipeline-note">Streaming grounded answer from OpenRouter ...</div>',
-                        unsafe_allow_html=True,
-                    )
-                    for token in stream_answer(api_key, model, messages):
-                        full_answer += token
-                        answer_placeholder.markdown(
-                            format_citations(full_answer),
-                            unsafe_allow_html=True,
-                        )
-                    answer = full_answer
-                    pipeline.update(
-                        label="RAG pipeline complete",
-                        state="complete",
-                        expanded=False,
-                    )
-            except Exception as exc:
-                error = str(exc)
-
-        if error:
-            st.warning(f"OpenRouter request failed: {error}")
-            render_sources_grid(results_ui, expanded=True)
-            state.messages.append(
-                {
-                    "role": "assistant",
-                    "content": f"_The API request failed ({error}). Retrieved sources are shown below._",
-                    "sources": results_ui,
-                    "sources_expanded": True,
-                    "ts": datetime.now().strftime("%H:%M"),
-                }
-            )
-            st.markdown(
-                f'<span class="ts-caption">{datetime.now().strftime("%H:%M")}</span>',
-                unsafe_allow_html=True,
-            )
-            return
-
-        state.messages.append(
-            {
-                "role": "assistant",
-                "content": answer,
-                "sources": results_ui,
-                "ts": datetime.now().strftime("%H:%M"),
-            }
-        )
-        render_sources_grid(results_ui)
-        st.markdown(
-            f'<span class="ts-caption">{datetime.now().strftime("%H:%M")}</span>',
-            unsafe_allow_html=True,
-        )
-        return
-
-    if intent == "summary":
-        # First 3 chunks per file + up to 4 evenly spaced from the remainder
-        summary_chunks = select_summary_chunks(state.chunks)
-        retrieved = [(c, 1.0) for c in summary_chunks]
-        latency_ms = (time.time() - t0) * 1000
-        results_for_llm = sorted(
-            retrieved,
-            key=lambda r: (r[0].filename, r[0].page, r[0].chunk_id),
-        )
-        results_ui = retrieved
-        error = None
-        answer = ""
-
-        if not api_key or not api_key.strip():
-            error = MISSING_KEY_ERROR
-        else:
-            try:
-                answer_placeholder = st.empty()
-                full_answer = ""
-                with st.status("Running RAG pipeline", expanded=True) as pipeline:
-                    pipeline.write(
-                        f'<div class="pipeline-note">Intent: {intent} (document overview)</div>',
-                        unsafe_allow_html=True,
-                    )
-                    pipeline.write(
-                        '<div class="pipeline-note">Streaming grounded answer from OpenRouter ...</div>',
-                        unsafe_allow_html=True,
-                    )
-                    for token in stream_answer(
-                        api_key,
-                        model,
-                        build_messages(question, results_for_llm, state.chunks),
-                    ):
-                        full_answer += token
-                        answer_placeholder.markdown(
-                            format_citations(full_answer),
-                            unsafe_allow_html=True,
-                        )
-                    answer = full_answer
-                    pipeline.update(
-                        label="RAG pipeline complete",
-                        state="complete",
-                        expanded=False,
-                    )
-            except Exception as exc:
-                error = str(exc)
-
-        if error:
-            st.warning(f"OpenRouter request failed: {error}")
-            render_sources_grid(results_ui, expanded=True)
-            state.messages.append(
-                {
-                    "role": "assistant",
-                    "content": f"_The API request failed ({error}). Retrieved sources are shown below._",
-                    "sources": results_ui,
-                    "sources_expanded": True,
-                    "ts": datetime.now().strftime("%H:%M"),
-                }
-            )
-            st.markdown(
-                f'<span class="ts-caption">{datetime.now().strftime("%H:%M")}</span>',
-                unsafe_allow_html=True,
-            )
-            return
-
-        state.messages.append(
-            {
-                "role": "assistant",
-                "content": answer,
-                "sources": results_ui,
-                "ts": datetime.now().strftime("%H:%M"),
-            }
-        )
-        render_sources_grid(results_ui)
-        st.markdown(
-            f'<span class="ts-caption">{datetime.now().strftime("%H:%M")}</span>',
-            unsafe_allow_html=True,
-        )
-        return
-
-    # ---- intent == "qa": BM25 + RRF ----
-    if not api_key or not api_key.strip():
-        error = MISSING_KEY_ERROR
-        retrieved = []
-        latency_ms = (time.time() - t0) * 1000
-    else:
-        fused = rrf_fusion(
-            state.index,
-            standalone_query,
-            query_variants,
-        )
-        retrieved = fused
-        latency_ms = (time.time() - t0) * 1000
-        error = None
-
-    # Sort for LLM reading order; keep RRF score order for UI
-    results_for_llm = sorted(
-        retrieved,
-        key=lambda r: (r[0].filename, r[0].page, r[0].chunk_id),
-    )
-
-    # ---- Assistant response ----
+    # ---- Assistant turn ----
     with st.chat_message("assistant"):
-        if not retrieved:
-            st.markdown(FALLBACK_ANSWER)
-            state.messages.append(
-                {
-                    "role": "assistant",
-                    "content": FALLBACK_ANSWER,
-                    "ts": datetime.now().strftime("%H:%M"),
-                }
-            )
-            st.markdown(
-                f'<span class="ts-caption">{datetime.now().strftime("%H:%M")}</span>',
-                unsafe_allow_html=True,
-            )
-            return
-
-        # Live RAG pipeline status
+        activity_placeholder = st.empty()
         answer_placeholder = st.empty()
+
+        def set_activity(text: str, detail: str = "") -> None:
+            detail_html = (
+                f'<span class="activity-detail">{html.escape(detail)}</span>'
+                if detail
+                else ""
+            )
+            activity_placeholder.markdown(
+                f'<div class="activity">'
+                f'<span class="activity-dot"></span>'
+                f'<span class="activity-text">{html.escape(text)}</span>'
+                f'{detail_html}</div>',
+                unsafe_allow_html=True,
+            )
+
         full_answer = ""
+        error = None
+        retrieved: list[tuple[Chunk, float]] = []
+        results_for_llm: list[tuple[Chunk, float]] = []
+        results_ui: list[tuple[Chunk, float]] = []
+        standalone_query = question
+        intent = "qa"
+        query_variants = [question]
+        latency_ms = 0.0
 
-        with st.status("Running RAG pipeline", expanded=True) as pipeline:
-            pipeline.write(
-                f'<div class="pipeline-note">Rewritten query: "{standalone_query}"</div>',
-                unsafe_allow_html=True,
-            )
-            pipeline.write(
-                f'<div class="pipeline-note">Detected intent: {intent}</div>',
-                unsafe_allow_html=True,
-            )
-            pipeline.write(
-                f'<div class="pipeline-note">Multi-query BM25 + RRF fusion ... '
-                f'Found {len(retrieved)} chunks in {latency_ms:.1f} ms</div>',
-                unsafe_allow_html=True,
-            )
-            pipeline.write(
-                '<div class="pipeline-note">Ordering context by document and page ...</div>',
-                unsafe_allow_html=True,
-            )
-            pipeline.write(
-                '<div class="pipeline-note">Streaming grounded answer from OpenRouter ...</div>',
-                unsafe_allow_html=True,
-            )
+        try:
+            # ---- Step 1: query rewrite ----
+            set_activity("Rewriting query", "resolving pronouns & typos")
+            rewrite = rewrite_question(question, state.messages[:-1], api_key, model)
+            standalone_query = rewrite["standalone_query"]
+            intent = rewrite["intent"]
+            query_variants = rewrite["query_variants"]
 
-            error = None
-            try:
-                # Live token streaming with formatted citations
+            # ---- Step 2: retrieve / route by intent ----
+            set_activity("Searching chunks", f"intent: {intent}")
+            t0 = time.time()
+
+            if intent == "metadata":
+                file_info: dict[str, dict] = {}
+                for c in state.chunks:
+                    if c.filename not in file_info:
+                        file_info[c.filename] = {"max_page": c.page, "chunks": 0}
+                    file_info[c.filename]["max_page"] = max(file_info[c.filename]["max_page"], c.page)
+                    file_info[c.filename]["chunks"] += 1
+                inventory_lines = [
+                    f"- {name}: {info['chunks']} chunks, up to Page {info['max_page']}"
+                    for name, info in file_info.items()
+                ]
+                results_ui = [
+                    (Chunk(text=f"{info['chunks']} chunks · up to Page {info['max_page']}", filename=name, page=info["max_page"], chunk_id=0), 1.0)
+                    for name, info in sorted(file_info.items())
+                ]
+                latency_ms = (time.time() - t0) * 1000
+                context_text = "Uploaded files inventory:\n" + "\n".join(inventory_lines) + "\n\n"
+                messages = [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": f"{context_text}QUESTION: Answer about the uploaded document inventory using only the facts above. Cite [Filename, Page 1] when referencing specific files."},
+                ]
+                results_for_llm = results_ui
+                retrieved = results_ui
+                set_activity("Reading file inventory", f"{len(file_info)} file(s) · {len(state.chunks)} chunks · {latency_ms:.0f} ms")
+
+            elif intent == "summary":
+                summary_chunks = select_summary_chunks(state.chunks)
+                retrieved = [(c, 1.0) for c in summary_chunks]
+                latency_ms = (time.time() - t0) * 1000
+                results_for_llm = sorted(
+                    retrieved,
+                    key=lambda r: (r[0].filename, r[0].page, r[0].chunk_id),
+                )
+                results_ui = retrieved
+                set_activity("Selecting overview chunks", f"{len(summary_chunks)} chunks · {latency_ms:.0f} ms")
+
+            else:
+                # Always retrieve so sources can be shown even without an API key.
+                fused = rrf_fusion(
+                    state.index,
+                    standalone_query,
+                    query_variants,
+                )
+                retrieved = fused
+                latency_ms = (time.time() - t0) * 1000
+
+                if not api_key or not api_key.strip():
+                    error = MISSING_KEY_ERROR
+
+                results_for_llm = sorted(
+                    retrieved,
+                    key=lambda r: (r[0].filename, r[0].page, r[0].chunk_id),
+                )
+                results_ui = retrieved
+                set_activity("Fusing results with RRF", f"{len(retrieved)} chunk{'' if len(retrieved) == 1 else 's'} · {latency_ms:.0f} ms")
+
+            if not error:
+                # ---- Step 3: order context ----
+                set_activity("Ordering context", "by document, page and chunk")
+                # ---- Step 4: generate ----
+                set_activity("Writing answer", model)
+
+            if not retrieved:
+                st.markdown(FALLBACK_ANSWER)
+                answer = FALLBACK_ANSWER
+            elif not api_key or not api_key.strip():
+                error = MISSING_KEY_ERROR
+            else:
+                first_token = True
                 for token in stream_answer(
                     api_key,
                     model,
                     build_messages(question, results_for_llm, state.chunks),
                 ):
+                    if first_token:
+                        # The streaming text is the indicator now.
+                        activity_placeholder.empty()
+                        first_token = False
                     full_answer += token
                     answer_placeholder.markdown(
-                        format_citations(full_answer),
+                        format_citations(full_answer)
+                        + '<span class="stream-caret"></span>',
                         unsafe_allow_html=True,
                     )
-                answer = full_answer
-            except Exception as exc:
-                error = str(exc)
-
-            if error:
-                pipeline.update(
-                    label="RAG pipeline failed",
-                    state="error",
-                    expanded=True,
+                answer = normalize_answer(full_answer)
+                # Final render without the streaming caret.
+                answer_placeholder.markdown(
+                    format_citations(answer),
+                    unsafe_allow_html=True,
                 )
-            else:
-                pipeline.update(
-                    label="RAG pipeline complete",
-                    state="complete",
-                    expanded=False,
-                )
+                if not answer.strip():
+                    error = "The model returned an empty answer. Try again or switch models."
 
-        # Handle errors after pipeline
+            activity_placeholder.empty()
+
+        except Exception as exc:
+            error = str(exc)
+            activity_placeholder.empty()
+
+        # ---- Error handling ----
         if error:
-            st.warning(f"OpenRouter request failed: {error}")
-            render_sources_grid(retrieved, expanded=True)
+            if error == MISSING_KEY_ERROR:
+                st.warning(error)
+                note = f"_{error} Retrieved sources are shown below._"
+            else:
+                st.warning(f"OpenRouter request failed: {error}")
+                note = f"_The API request failed ({error}). Retrieved sources are shown below._"
+            if results_ui:
+                render_sources_panel(results_ui, expanded=True)
             state.messages.append(
                 {
                     "role": "assistant",
-                    "content": f"_The API request failed ({error}). Retrieved sources are shown below._",
-                    "sources": retrieved,
+                    "content": note,
+                    "sources": results_ui,
                     "sources_expanded": True,
                     "ts": datetime.now().strftime("%H:%M"),
                 }
             )
             st.markdown(
-                f'<span class="ts-caption">{datetime.now().strftime("%H:%M")}</span>',
+                f'<div class="ts-caption">{datetime.now().strftime("%H:%M")}</div>',
                 unsafe_allow_html=True,
             )
             return
 
-        # Sources grid (RRF score order)
-        render_sources_grid(retrieved)
+        # ---- Sources panel ----
+        sources_expanded = False
+        if results_ui:
+            # Auto-expand sources when the LLM couldn't find an answer,
+            # so users can see what WAS retrieved even if the model refused.
+            sources_expanded = answer.strip() == FALLBACK_ANSWER
+            render_sources_panel(results_ui, expanded=sources_expanded)
 
-        # Persist assistant message (raw text; citations formatted on render)
+        # When LLM refused to answer but chunks were retrieved, show a note
+        # with the retrieved chunk count so users know what was found.
+        if results_ui and answer.strip() == FALLBACK_ANSWER:
+            st.info(
+                f"Retrieved {len(results_ui)} relevant chunk(s) from your documents, "
+                "but the model couldn't synthesize an answer from them. "
+                "Expand Sources below to see the retrieved passages."
+            )
+
+        # ---- Persist assistant message (raw text; citations formatted on render) ----
         state.messages.append(
             {
                 "role": "assistant",
                 "content": answer,
-                "sources": retrieved,
+                "sources": results_ui,
+                "sources_expanded": sources_expanded,
                 "ts": datetime.now().strftime("%H:%M"),
             }
         )
+        render_message_actions(answer, "live", state)
         st.markdown(
-            f'<span class="ts-caption">{datetime.now().strftime("%H:%M")}</span>',
+            f'<div class="ts-caption">{datetime.now().strftime("%H:%M")}</div>',
             unsafe_allow_html=True,
         )
 

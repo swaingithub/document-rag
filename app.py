@@ -43,21 +43,20 @@ BM25_B = 0.75
 FALLBACK_ANSWER = "I could not find the answer to that in the uploaded documents."
 MISSING_KEY_ERROR = "Missing OpenRouter API key. Add it in the sidebar or set OPENROUTER_API_KEY."
 
-SYSTEM_PROMPT = """You are a document question-answering assistant. Answer strictly from the CONTEXT supplied by the user.
+SYSTEM_PROMPT = f"""You are a document question-answering assistant. Answer strictly from the CONTEXT supplied by the user.
 
 Rules:
 1. Use ONLY the CONTEXT. Do not use outside knowledge and do not guess.
 2. After every claim, add an inline citation in the exact format [Filename, Page X], taking the filename and page number from the context headers.
-3. If the CONTEXT does not contain the answer, reply only with: I could not find the answer to that in the uploaded documents.
+3. If the CONTEXT does not contain the answer, reply only with: {FALLBACK_ANSWER}
 4. If sources disagree, say so and cite both.
 
-Answer style (Claude-like and compact):
-- Open with a one-sentence direct answer, then the supporting detail. Never restate the question or add filler.
-- Structure longer answers with short bold labels or at most 2-3 markdown headings (## / ###).
-- Use tight bullet lists for steps, features, or tradeoffs; use a small table only when comparing several items.
-- When the context evaluates an option, include a compact "Pros" and "Cons" bullet list. Never invent pros or cons the context does not support.
-- Keep paragraphs to 1-3 sentences, avoid excess blank lines, and make every sentence add information.
-- Write mostly in your own words; short quotes are fine."""
+Answer style (clean, scannable, Gemini-like):
+- Start directly with the answer in the first sentence. Never restate the question or add filler.
+- Use clean bullet points with **bold lead-ins** for key concepts, steps, or comparisons.
+- Use short, natural paragraphs (2-3 sentences max) and Markdown tables when comparing multiple items.
+- Use at most 2-3 clear ### headings for longer multi-part answers.
+- Write clearly in your own words; use brief quotes only when exact phrasing matters."""
 
 REWRITE_SYSTEM_PROMPT = """You are a query intelligence assistant. Given a conversation history and a new user question, produce a JSON object with:
 1. "standalone_query": a typo-corrected, self-contained search query that resolves pronouns and follow-ups (e.g., "explain the second one" -> "explain Experienced Artist in the music analogy").
@@ -75,11 +74,11 @@ Respond ONLY with valid JSON, no markdown fences, no extra text."""
 ANIMATION_CSS = """
 <style>
 /* ============================================================
-   Claude-inspired warm dark theme
+   Gemini-inspired clean dark theme + crisp sans-serif prose
    ============================================================ */
 .stApp {
-  background: #1F1E1D;
-  color: #E8E6E1;
+  background: #131314;
+  color: #E3E3E3;
 }
 
 /* Hide Streamlit chrome */
@@ -94,7 +93,7 @@ footer,
 
 /* Layout */
 .main .block-container {
-  max-width: 760px;
+  max-width: 780px;
   margin: 0 auto;
   padding-top: 1.6rem;
   padding-bottom: 5.5rem;
@@ -102,26 +101,33 @@ footer,
 
 /* Typography */
 html, body, [class*="css"] {
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
 }
 
+.app-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 4px 0;
+}
 .app-title {
   font-size: 1.55rem;
   font-weight: 600;
-  letter-spacing: -0.015em;
-  margin: 0 0 4px 0;
-  color: #F4F2ED;
+  letter-spacing: -0.02em;
+  margin: 0;
+  color: #F0F4F9;
 }
 .app-subtitle {
-  font-size: 0.84rem;
-  color: #A8A29A;
+  font-size: 0.85rem;
+  color: #9AA0A6;
   margin: 0 0 16px 0;
 }
 .empty-state {
   text-align: center;
-  color: #D8D4CC;
-  font-family: ui-serif, Georgia, "Times New Roman", serif;
-  font-size: 1.4rem;
+  color: #E3E3E3;
+  font-size: 1.45rem;
+  font-weight: 500;
+  letter-spacing: -0.02em;
   margin: 8vh 0 1.25rem 0;
 }
 
@@ -130,209 +136,311 @@ html, body, [class*="css"] {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 0.7rem;
-  color: #7E786F;
+  font-size: 0.72rem;
+  color: #8E918F;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  margin: 0 0 12px 0;
+  margin: 0 0 16px 0;
 }
-.kpi-row b { color: #A8A29A; font-weight: 500; }
-.kpi-sep { color: #4A4741; }
+.kpi-row b { color: #C4C7C5; font-weight: 500; }
+.kpi-sep { color: #444746; }
 
 /* Sidebar */
 [data-testid="stSidebar"] {
-  background: #191816 !important;
-  border-right: 1px solid #2E2C29;
+  background: #1E1F20 !important;
+  border-right: 1px solid #2D2E30;
 }
-[data-testid="stSidebar"] * { color: #D8D4CC; }
+[data-testid="stSidebar"] * { color: #E3E3E3; }
 [data-testid="stSidebar"] h2,
 [data-testid="stSidebar"] h3 {
-  font-size: 0.7rem !important;
+  font-size: 0.72rem !important;
   text-transform: uppercase;
   letter-spacing: 0.08em;
-  color: #A8A29A !important;
+  color: #9AA0A6 !important;
   font-weight: 600 !important;
 }
 [data-testid="stSidebar"] .stButton { margin-bottom: 4px; }
 
 /* Buttons */
 .stButton > button {
-  border-radius: 8px !important;
-  border: 1px solid #3A3835 !important;
+  border-radius: 10px !important;
+  border: 1px solid #3C4043 !important;
   background: transparent !important;
-  color: #E8E6E1 !important;
-  font-size: 0.82rem !important;
-  padding: 0.42rem 0.9rem !important;
+  color: #E3E3E3 !important;
+  font-size: 0.84rem !important;
+  padding: 0.44rem 0.95rem !important;
   transition: background 0.15s ease, border-color 0.15s ease !important;
 }
 .stButton > button:hover {
-  background: #2D2C29 !important;
-  border-color: #4A4741 !important;
+  background: #282A2C !important;
+  border-color: #5F6368 !important;
 }
 .stButton > button[kind="primary"] {
-  background: #D97757 !important;
-  border-color: #D97757 !important;
-  color: #1F1E1D !important;
+  background: #1E2530 !important;
+  border-color: #32445C !important;
+  color: #A8C7FA !important;
+  font-weight: 500 !important;
 }
 .stButton > button[kind="primary"]:hover {
-  background: #E08A6D !important;
-  border-color: #E08A6D !important;
+  background: #26303F !important;
+  border-color: #A8C7FA !important;
 }
 
-/* Inputs */
+/* Inputs: one clean border, no focus ring */
 .stTextInput input, .stTextArea textarea {
-  background: #262522 !important;
-  border: 1px solid #3A3835 !important;
-  border-radius: 8px !important;
-  color: #E8E6E1 !important;
+  background: transparent !important;
+  border: none !important;
+  color: #E3E3E3 !important;
+  box-shadow: none !important;
+  outline: none !important;
 }
-.stTextInput input:focus, .stTextArea textarea:focus {
-  border-color: #D97757 !important;
+.stTextInput div[data-baseweb="input"],
+.stTextArea div[data-baseweb="textarea"] {
+  background: #131314 !important;
+  border: 1px solid #3C4043 !important;
+  border-radius: 10px !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
+.stTextInput div[data-baseweb="base-input"],
+.stTextArea div[data-baseweb="base-input"] {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
+.stTextInput div[data-baseweb="input"]:focus,
+.stTextInput div[data-baseweb="input"]:focus-within,
+.stTextInput div[data-baseweb="base-input"]:focus-within,
+.stTextArea div[data-baseweb="textarea"]:focus,
+.stTextArea div[data-baseweb="textarea"]:focus-within,
+.stTextInput input:focus,
+.stTextArea textarea:focus {
+  border-color: #3C4043 !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
+.stTextInput button {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  color: #9AA0A6 !important;
+}
+/* Streamlit 1.68 react-aria input root (the element that actually draws the border) */
+[data-testid="stTextInputRootElement"],
+[data-testid="stTextAreaRootElement"] {
+  background: #131314 !important;
+  border: 1px solid #3C4043 !important;
+  border-radius: 10px !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
+[data-testid="stTextInputRootElement"]:focus-within,
+[data-testid="stTextAreaRootElement"]:focus-within {
+  border-color: #3C4043 !important;
+  box-shadow: none !important;
+}
+[data-testid="stTextInputField"],
+[data-testid="stTextAreaField"] {
+  border: none !important;
+  outline: none !important;
   box-shadow: none !important;
 }
 
 /* File uploader */
 [data-testid="stFileUploaderDropzone"] {
-  background: #262522 !important;
-  border: 1px dashed #3A3835 !important;
-  border-radius: 10px !important;
+  background: #131314 !important;
+  border: 1px dashed #3C4043 !important;
+  border-radius: 12px !important;
 }
 [data-testid="stFileUploaderDropzone"]:hover {
-  border-color: #D97757 !important;
+  border-color: #A8C7FA !important;
+}
+/* File chips: drop the light icon tile */
+[data-testid="stFileChip"] > div:first-child {
+  background: transparent !important;
+  color: #9AA0A6 !important;
 }
 
 /* Alerts */
 .stAlert, .stSuccess, .stWarning, .stError {
-  border-radius: 10px !important;
-  border: 1px solid #3A3835 !important;
-  background: #262522 !important;
+  border-radius: 12px !important;
+  border: 1px solid #3C4043 !important;
+  background: #1E1F20 !important;
 }
 
 /* Chat messages */
 [data-testid="stChatMessage"] {
   background: transparent !important;
   border: none !important;
-  padding: 0.05rem 0 0.3rem 0 !important;
+  padding: 0.15rem 0 0.45rem 0 !important;
 }
 [data-testid^="stChatMessageAvatar"] { display: none !important; }
 
-/* Assistant prose: Claude-like serif, compact rhythm */
+/* Assistant prose: Gemini-style clean sans-serif */
 [data-testid="stChatMessage"] .stMarkdown p,
 [data-testid="stChatMessage"] .stMarkdown li,
 [data-testid="stChatMessage"] .stMarkdown h1,
 [data-testid="stChatMessage"] .stMarkdown h2,
 [data-testid="stChatMessage"] .stMarkdown h3 {
-  font-family: ui-serif, Georgia, "Times New Roman", serif;
-  color: #EDEAE4;
-  line-height: 1.62;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  color: #E3E3E3;
+  line-height: 1.65;
 }
 [data-testid="stChatMessage"] .stMarkdown p {
-  font-size: 1rem;
-  margin: 0.28rem 0;
+  font-size: 0.96rem;
+  margin: 0.35rem 0;
+}
+[data-testid="stChatMessage"] .stMarkdown strong {
+  color: #F8F9FA;
+  font-weight: 600;
 }
 [data-testid="stChatMessage"] .stMarkdown h1 {
-  font-size: 1.3rem;
-  margin: 0.55rem 0 0.2rem 0;
+  font-size: 1.24rem;
+  font-weight: 600;
+  margin: 0.7rem 0 0.25rem 0;
 }
 [data-testid="stChatMessage"] .stMarkdown h2 {
-  font-size: 1.14rem;
-  margin: 0.5rem 0 0.18rem 0;
+  font-size: 1.1rem;
+  font-weight: 600;
+  margin: 0.6rem 0 0.22rem 0;
 }
 [data-testid="stChatMessage"] .stMarkdown h3 {
-  font-size: 1.02rem;
-  margin: 0.45rem 0 0.15rem 0;
+  font-size: 0.98rem;
+  font-weight: 600;
+  margin: 0.5rem 0 0.18rem 0;
+  color: #A8C7FA;
 }
 [data-testid="stChatMessage"] .stMarkdown ul,
 [data-testid="stChatMessage"] .stMarkdown ol {
-  margin: 0.2rem 0 0.35rem 0;
-  padding-left: 1.2rem;
+  margin: 0.25rem 0 0.45rem 0;
+  padding-left: 1.3rem;
 }
-[data-testid="stChatMessage"] .stMarkdown li { margin: 0.06rem 0; }
+[data-testid="stChatMessage"] .stMarkdown li {
+  font-size: 0.95rem;
+  margin: 0.16rem 0;
+}
 [data-testid="stChatMessage"] .stMarkdown table {
-  margin: 0.35rem 0;
-  font-size: 0.85rem;
+  margin: 0.45rem 0;
+  font-size: 0.86rem;
+  border-collapse: collapse;
 }
 [data-testid="stChatMessage"] .stMarkdown th,
 [data-testid="stChatMessage"] .stMarkdown td {
-  padding: 4px 8px;
+  padding: 6px 10px;
+  border: 1px solid #333537;
 }
-[data-testid="stChatMessage"] .stMarkdown code { font-size: 0.82em; }
-[data-testid="stChatMessage"] .stMarkdown hr { margin: 0.5rem 0; }
+[data-testid="stChatMessage"] .stMarkdown code {
+  font-size: 0.84em;
+  background: #1E1F20;
+  padding: 1px 5px;
+  border-radius: 5px;
+}
+[data-testid="stChatMessage"] .stMarkdown hr { margin: 0.6rem 0; border-color: #2D2E30; }
 
 /* User bubble */
 .user-bubble {
-  background: #2D2C29;
-  border: 1px solid #3A3835;
-  border-radius: 16px;
-  padding: 8px 13px;
+  background: #282A2C;
+  border: 1px solid #3C4043;
+  border-radius: 18px 18px 4px 18px;
+  padding: 9px 15px;
   margin-left: auto;
   width: fit-content;
   max-width: 85%;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
-  font-size: 0.93rem;
-  line-height: 1.45;
-  color: #F1EEE8;
+  font-size: 0.94rem;
+  line-height: 1.5;
+  color: #F0F4F9;
 }
 
 /* Timestamps */
 .ts-caption {
   font-size: 0.66rem;
-  color: #6E685F;
-  margin: 0 0 2px 0;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  color: #747775;
+  margin: 2px 0 4px 0;
 }
 
-/* Sources expander */
+/* Expanders: slim pill header instead of a full-width box */
 [data-testid="stExpander"] {
   border: none !important;
   background: transparent !important;
   margin: 0 !important;
 }
-[data-testid="stExpander"] summary {
-  font-size: 0.76rem !important;
-  color: #A8A29A !important;
-  padding: 3px 0 !important;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+[data-testid="stExpander"] details,
+[data-testid="stExpanderDetails"] {
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
 }
-[data-testid="stExpander"] summary:hover { color: #E8E6E1 !important; }
+[data-testid="stExpander"] summary {
+  width: fit-content !important;
+  border: 1px solid #2D2E30 !important;
+  border-radius: 999px !important;
+  background: #1A1B1C !important;
+  padding: 3px 12px !important;
+  font-size: 0.75rem !important;
+  color: #9AA0A6 !important;
+  transition: all 0.15s ease !important;
+}
+[data-testid="stExpander"] summary:hover {
+  color: #E3E3E3 !important;
+  border-color: #5F6368 !important;
+}
+[data-testid="stExpander"] summary p {
+  font-size: 0.75rem !important;
+  margin: 0 !important;
+}
+[data-testid="stExpander"] summary svg {
+  width: 14px !important;
+  height: 14px !important;
+}
 
 /* Source cards */
 .source-card {
-  background: #262522;
-  border: 1px solid #33312D;
-  border-radius: 10px;
+  background: #141516;
+  border: 1px solid #26282B;
+  border-radius: 8px;
   padding: 10px 12px;
-  margin: 4px 0;
-  transition: border-color 0.15s ease;
+  margin: 6px 0;
+  transition: border-color 0.15s ease, background 0.15s ease;
 }
-.source-card:hover { border-color: #4A4741; }
+.source-card:hover {
+  border-color: #5F6368;
+  background: #17181A;
+}
 .source-head {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: wrap;
   font-size: 0.78rem;
-  color: #D8D4CC;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  color: #E3E3E3;
 }
+.source-name { font-weight: 500; }
 .source-score {
   margin-left: auto;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.66rem;
-  color: #7E786F;
+  color: #747775;
 }
 .source-text {
   margin-top: 6px;
-  font-size: 0.8rem;
-  color: #A8A29A;
+  font-size: 0.78rem;
+  color: #9AA0A6;
   white-space: pre-wrap;
-  line-height: 1.5;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  line-height: 1.55;
+  max-height: 7.5rem;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.source-text::-webkit-scrollbar { width: 6px; }
+.source-text::-webkit-scrollbar-thumb {
+  background: #2D2E30;
+  border-radius: 3px;
 }
 .page-badge {
-  background: #1F1E1D;
-  border: 1px solid #3A3835;
-  color: #A8A29A;
-  border-radius: 6px;
+  background: #131314;
+  border: 1px solid #3C4043;
+  color: #A8C7FA;
+  border-radius: 4px;
   padding: 1px 6px;
   font-size: 0.66rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -342,33 +450,32 @@ html, body, [class*="css"] {
 /* Citation pills */
 .cite-pill {
   display: inline-block;
-  background: #2A2926;
-  border: 1px solid #3A3835;
-  color: #B9B3A9;
-  border-radius: 5px;
-  padding: 0 5px;
-  font-size: 0.7rem;
+  background: #1E2530;
+  border: 1px solid #32445C;
+  color: #A8C7FA;
+  border-radius: 6px;
+  padding: 0 6px;
+  font-size: 0.71rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   margin: 0 2px;
   vertical-align: baseline;
   white-space: nowrap;
 }
 
-/* Minimal activity line (Claude/Codex style) */
+/* Minimal activity line */
 .activity {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 1px 0 7px 0;
-  font-size: 0.8rem;
-  color: #A8A29A;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  padding: 2px 0 8px 0;
+  font-size: 0.82rem;
+  color: #9AA0A6;
 }
 .activity-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #D97757;
+  background: #A8C7FA;
   animation: activityPulse 1.2s ease-in-out infinite;
 }
 @keyframes activityPulse {
@@ -376,22 +483,21 @@ html, body, [class*="css"] {
   50%      { opacity: 1; transform: scale(1); }
 }
 .activity-detail {
-  color: #6E685F;
-  font-size: 0.7rem;
+  color: #747775;
+  font-size: 0.72rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   margin-left: 2px;
 }
 
 /* Chat composer */
 [data-testid="stChatInput"] {
-  background: #262522 !important;
-  border: 1px solid #3A3835 !important;
-  border-radius: 14px !important;
-  padding: 2px 4px !important;
+  background: #1E1F20 !important;
+  border: 1px solid #3C4043 !important;
+  border-radius: 24px !important;
+  padding: 3px 6px !important;
   box-shadow: none !important;
   outline: none !important;
 }
-/* Single field: strip every nested border, outline and shadow. */
 [data-testid="stChatInput"] *,
 [data-testid="stChatInput"] *:focus,
 [data-testid="stChatInput"] *:focus-visible {
@@ -400,58 +506,52 @@ html, body, [class*="css"] {
   box-shadow: none !important;
 }
 [data-testid="stChatInput"]:focus-within {
-  border-color: #4A4741 !important;
+  border-color: #3C4043 !important;
+}
+/* Inner wrappers draw a warmer rounded background that looks like a 2nd ring.
+   Only divs are cleared, so the submit button keeps its accent. */
+[data-testid="stChatInput"] div {
+  background: transparent !important;
 }
 [data-testid="stChatInput"] textarea {
   background: transparent !important;
-  color: #E8E6E1 !important;
+  color: #E3E3E3 !important;
   font-size: 0.94rem !important;
 }
 [data-testid="stChatInputSubmitButton"] {
-  background: #D97757 !important;
-  color: #1F1E1D !important;
+  background: #A8C7FA !important;
+  color: #062E6F !important;
   border: none !important;
-  border-radius: 10px !important;
+  border-radius: 50% !important;
 }
 [data-testid="stChatInputSubmitButton"]:hover {
-  background: #E08A6D !important;
+  background: #C2D7FC !important;
 }
 
-/* Action buttons (scoped by container key) */
-[class*="st-key-actions_"] .stButton > button {
-  width: 26px !important;
-  height: 26px !important;
-  min-height: 26px !important;
-  padding: 0 !important;
-  border: 1px solid transparent !important;
-  background: transparent !important;
-  color: #7E786F !important;
-  font-size: 0.9rem !important;
-  border-radius: 6px !important;
-  transition: all 0.15s ease !important;
-}
-[class*="st-key-actions_"] .stButton > button:hover {
-  background: #2D2C29 !important;
-  color: #E8E6E1 !important;
+/* Action row */
+[class*="st-key-actions_"] {
+  gap: 0 !important;
+  align-items: center !important;
 }
 .action-btn {
   background: transparent;
   border: 1px solid transparent;
-  color: #7E786F;
-  font-size: 0.85rem;
-  width: 26px;
-  height: 26px;
+  color: #C4C7C5;
+  width: 30px;
+  height: 30px;
   padding: 0;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  border-radius: 6px;
+  border-radius: 8px;
   cursor: pointer;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+  opacity: 0.85;
+  transition: all 0.15s ease;
 }
 .action-btn:hover {
-  color: #E8E6E1;
-  background: #2D2C29;
+  opacity: 1;
+  color: #FFFFFF;
+  background: #282A2C;
 }
 
 /* Streaming caret */
@@ -463,7 +563,7 @@ html, body, [class*="css"] {
   display: inline-block;
   width: 2px;
   height: 1.05em;
-  background: #D97757;
+  background: #A8C7FA;
   margin-left: 2px;
   vertical-align: -2px;
   animation: caretBlink 1s step-end infinite;
@@ -474,27 +574,16 @@ html, body, [class*="css"] {
   display: flex;
   justify-content: space-between;
   gap: 8px;
-  padding: 3px 0;
+  padding: 4px 0;
   font-size: 0.78rem;
-  color: #D8D4CC;
-  border-bottom: 1px solid #2A2926;
+  color: #E3E3E3;
+  border-bottom: 1px solid #2D2E30;
 }
 .doc-item:last-child { border-bottom: none; }
 .doc-count {
-  color: #7E786F;
+  color: #8E918F;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.7rem;
-}
-
-/* Message actions: fade in on hover */
-[class*="st-key-actions_"] .stButton > button,
-[class*="st-key-actions_"] .action-btn {
-  opacity: 0.65;
-  transition: opacity 0.15s ease;
-}
-[class*="st-key-actions_"]:hover .stButton > button,
-[class*="st-key-actions_"]:hover .action-btn {
-  opacity: 1;
 }
 
 /* KaTeX */
@@ -508,9 +597,24 @@ html, body, [class*="css"] {
 }
 
 /* Rhythm */
-.main [data-testid="stVerticalBlock"] { gap: 0.22rem !important; }
+.main [data-testid="stVerticalBlock"] { gap: 0.24rem !important; }
 .element-container:empty { display: none !important; }
-.stDivider > div { border-color: #2E2C29 !important; margin: 0.35rem 0 !important; }
+.stDivider > div { border-color: #2D2E30 !important; margin: 0.4rem 0 !important; }
+
+/* Remove focus rings everywhere */
+*:focus,
+*:focus-visible,
+*:focus-within {
+  outline: none !important;
+  box-shadow: none !important;
+}
+.stTextInput input:focus,
+.stTextArea textarea:focus,
+[data-testid="stChatInput"]:focus-within,
+[data-testid="stFileUploaderDropzone"]:focus,
+[data-testid="stFileUploaderDropzone"]:focus-within {
+  border-color: #3C4043 !important;
+}
 </style>
 """
 
@@ -1006,12 +1110,17 @@ def render_kpi_strip(state) -> None:
 
 
 def render_source_card(chunk: Chunk, score: float) -> None:
+    score_html = (
+        f'<span class="source-score">{score:.3f}</span>'
+        if abs(score - 1.0) > 1e-9
+        else ""
+    )
     st.markdown(
         f'<div class="source-card">'
         f'<div class="source-head">'
-        f'<span>{html.escape(chunk.filename)}</span>'
+        f'<span class="source-name">{html.escape(chunk.filename)}</span>'
         f'<span class="page-badge">Page {chunk.page}</span>'
-        f'<span class="source-score">score {score:.3f}</span>'
+        f'{score_html}'
         f'</div>'
         f'<div class="source-text">{html.escape(chunk.text)}</div>'
         f'</div>',
@@ -1020,12 +1129,27 @@ def render_source_card(chunk: Chunk, score: float) -> None:
 
 
 def render_sources_panel(retrieved: list[tuple[Chunk, float]], expanded: bool = False) -> None:
-    count = len(retrieved)
-    with st.expander(f"Sources ({count})", expanded=expanded):
-        cols = st.columns(2)
-        for i, (chunk, score) in enumerate(retrieved):
-            with cols[i % 2]:
-                render_source_card(chunk, score)
+    with st.expander(f"Sources ({len(retrieved)})", expanded=expanded):
+        for chunk, score in retrieved:
+            render_source_card(chunk, score)
+
+
+COPY_SVG = (
+    '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
+    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+    '<rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>'
+    '<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>'
+)
+CHECK_SVG = (
+    '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#A8C7FA" '
+    'stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">'
+    '<polyline points="20 6 9 17 4 12"></polyline></svg>'
+)
+SPARKLE_SVG = (
+    '<svg width="22" height="22" viewBox="0 0 24 24" fill="none">'
+    '<path d="M12 2L14.5 9.5L22 12L14.5 14.5L12 22L9.5 14.5L2 12L9.5 9.5L12 2Z" '
+    'fill="#A8C7FA"/></svg>'
+)
 
 
 def render_copy_button(text: str) -> None:
@@ -1036,48 +1160,34 @@ def render_copy_button(text: str) -> None:
     execCommand for older browsers.
     """
     payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    check_svg_attr = html.escape(CHECK_SVG, quote=True)
+    copy_js = (
+        "var b=this;"
+        "var t=new TextDecoder().decode(Uint8Array.from(atob('{payload}'),"
+        "function(c){{return c.charCodeAt(0)}}));"
+        "function ok(){{b.innerHTML='{check}';b.title='Copied'}}"
+        "function fb(){{var a=document.createElement('textarea');a.value=t;"
+        "a.style.position='fixed';a.style.opacity='0';document.body.appendChild(a);"
+        "a.focus();a.select();"
+        "try{{document.execCommand('copy');ok()}}catch(e){{}}a.remove()}}"
+        "if(navigator.clipboard){{navigator.clipboard.writeText(t).then(ok).catch(fb)}}"
+        "else{{fb()}}"
+    ).format(payload=payload, check=check_svg_attr)
     st.markdown(
-        '<button class="action-btn" title="Copy answer" '
-        'onclick="var b=this;(function(t){'
-        "if(navigator.clipboard){navigator.clipboard.writeText(t)}"
-        "else{var a=document.createElement('textarea');a.value=t;"
-        "document.body.appendChild(a);a.select();document.execCommand('copy');a.remove()}"
-        "b.innerText='✓';b.title='Copied'"
-        f"}})(atob('{payload}'))\">⧉</button>",
+        f'<button class="action-btn" title="Copy answer" '
+        f'onclick="{copy_js}">{COPY_SVG}</button>',
         unsafe_allow_html=True,
     )
 
 
-def retry_last(state: AppState) -> None:
-    """Drop the last answer and re-ask its question."""
-    while state.messages and state.messages[-1]["role"] == "assistant":
-        state.messages.pop()
-    if state.messages and state.messages[-1]["role"] == "user":
-        st.session_state["pending_question"] = state.messages.pop()["content"]
-    st.rerun()
-
-
-def edit_last(state: AppState) -> None:
-    """Load the last question into an editable draft."""
-    last_user = next((m for m in reversed(state.messages) if m["role"] == "user"), None)
-    if last_user:
-        st.session_state["edit_draft"] = last_user["content"]
-    st.rerun()
-
-
-def render_message_actions(text: str, key_prefix: str, state: AppState) -> None:
-    # The container key becomes a CSS class (st-key-actions_<prefix>) that
-    # reliably scopes the icon-button styling in every Streamlit version.
-    with st.container(key=f"actions_{key_prefix}"):
-        col_copy, col_retry, col_edit, _ = st.columns([1, 1, 1, 15])
-        with col_copy:
-            render_copy_button(text)
-        with col_retry:
-            if st.button("↻", key=f"retry_{key_prefix}", help="Retry this question"):
-                retry_last(state)
-        with col_edit:
-            if st.button("✎", key=f"edit_{key_prefix}", help="Edit this question"):
-                edit_last(state)
+def render_message_actions(text: str, key_prefix: str) -> None:
+    with st.container(
+        key=f"actions_{key_prefix}",
+        horizontal=True,
+        gap="small",
+        vertical_alignment="center",
+    ):
+        render_copy_button(text)
 
 
 # ---------------------------------------------------------------------------
@@ -1090,7 +1200,7 @@ def main() -> None:
 
     # ---- Header ----
     st.markdown(
-        '<h1 class="app-title">Document Q&A</h1>'
+        f'<div class="app-header">{SPARKLE_SVG}<h1 class="app-title">Document Q&A</h1></div>'
         '<p class="app-subtitle">Ask questions across your PDF, DOCX and TXT files. '
         'Retrieval runs locally with BM25; answers are written by a free OpenRouter model.</p>',
         unsafe_allow_html=True,
@@ -1107,7 +1217,12 @@ def main() -> None:
             accept_multiple_files=True,
             help="Text-based PDFs only - scanned PDFs need OCR first.",
         )
-        if st.button("Index documents", type="primary", disabled=not files):
+        if st.button(
+            "Index documents",
+            type="primary",
+            icon=":material/upload_file:",
+            disabled=not files,
+        ):
             added, errors = add_documents(files)
             for error in errors:
                 st.error(error)
@@ -1127,7 +1242,11 @@ def main() -> None:
                     )
 
         st.divider()
-        if st.button("Clear documents", disabled=not state.chunks):
+        if st.button(
+            "Clear documents",
+            icon=":material/delete_outline:",
+            disabled=not state.chunks,
+        ):
             reset_documents()
             st.rerun()
 
@@ -1147,21 +1266,10 @@ def main() -> None:
 
     assert state.index is not None
 
-    if not state.messages:
-        st.markdown(
-            '<div class="empty-state">What would you like to know?</div>',
-            unsafe_allow_html=True,
-        )
-        if not st.session_state.get("pending_question"):
-            suggestions = (
-                "Summarize the documents",
-                "What are the key topics?",
-                "How many pages are indexed?",
-            )
-            for suggestion in suggestions:
-                if st.button(suggestion, key=f"suggest_{suggestion}"):
-                    st.session_state["pending_question"] = suggestion
-                    st.rerun()
+    # Reserve the empty-state slot now, but fill it only after we know this
+    # run has no submitted question (typed, retried, or suggested).
+    empty_placeholder = st.empty()
+    pending_question = st.session_state.pop("pending_question", None)
 
     # ---- Render chat history strictly once ----
     for idx, message in enumerate(state.messages):
@@ -1189,31 +1297,29 @@ def main() -> None:
                 render_sources_panel(sources, expanded=sources_expanded)
             # Actions only on the most recent, non-empty assistant answer
             if role == "assistant" and idx == len(state.messages) - 1 and raw_content.strip():
-                render_message_actions(raw_content, f"hist_{idx}", state)
+                render_message_actions(raw_content, f"hist_{idx}")
 
-    # ---- Edit mode: show a prefilled draft instead of the chat input ----
-    draft = st.session_state.pop("edit_draft", None)
-    if draft is not None:
-        edited = st.text_area("Edit your question", value=draft, height=80)
-        col_send, col_cancel, _ = st.columns([1, 1, 6])
-        if col_send.button("Send", type="primary"):
-            if edited.strip():
-                # Replace the turn being edited instead of appending a new one.
-                while state.messages and state.messages[-1]["role"] == "assistant":
-                    state.messages.pop()
-                if state.messages and state.messages[-1]["role"] == "user":
-                    state.messages.pop()
-                st.session_state["pending_question"] = edited.strip()
-                st.rerun()
-        if col_cancel.button("Cancel"):
-            st.rerun()
-        return
-
-    # ---- New query (typed, retried, or resubmitted) ----
+    # ---- New query ----
     question = st.chat_input("Ask anything about your documents...")
     if not question:
-        question = st.session_state.pop("pending_question", None)
+        question = pending_question
+
     if not question:
+        if not state.messages:
+            with empty_placeholder.container():
+                st.markdown(
+                    '<div class="empty-state">What would you like to know?</div>',
+                    unsafe_allow_html=True,
+                )
+                suggestions = (
+                    "Summarize the documents",
+                    "What are the key topics?",
+                    "How many pages are indexed?",
+                )
+                for suggestion in suggestions:
+                    if st.button(suggestion, key=f"suggest_{suggestion}"):
+                        st.session_state["pending_question"] = suggestion
+                        st.rerun()
         return
 
     # Append user message and render it once
@@ -1272,6 +1378,7 @@ def main() -> None:
             # ---- Step 2: retrieve / route by intent ----
             set_activity("Searching chunks", f"intent: {intent}")
             t0 = time.time()
+            messages: list[dict] | None = None
 
             if intent == "metadata":
                 file_info: dict[str, dict] = {}
@@ -1342,11 +1449,10 @@ def main() -> None:
                 error = MISSING_KEY_ERROR
             else:
                 first_token = True
-                for token in stream_answer(
-                    api_key,
-                    model,
-                    build_messages(question, results_for_llm, state.chunks),
-                ):
+                llm_messages = messages or build_messages(
+                    question, results_for_llm, state.chunks
+                )
+                for token in stream_answer(api_key, model, llm_messages):
                     if first_token:
                         # The streaming text is the indicator now.
                         activity_placeholder.empty()
@@ -1424,7 +1530,7 @@ def main() -> None:
                 "ts": datetime.now().strftime("%H:%M"),
             }
         )
-        render_message_actions(answer, "live", state)
+        render_message_actions(answer, "live")
         st.markdown(
             f'<div class="ts-caption">{datetime.now().strftime("%H:%M")}</div>',
             unsafe_allow_html=True,

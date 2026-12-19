@@ -873,6 +873,62 @@ LIGHT_CSS = """
 [data-testid="stChatMessage"] .stMarkdown pre {
   border-color: #E5E7EB !important;
 }
+
+/* Native light color scheme for browser-drawn widgets */
+.stApp, .stApp * { color-scheme: light; }
+
+/* Buttons rendered outside .stButton wrappers */
+[data-testid="stBaseButton-secondary"],
+[data-testid="stBaseButton-minimal"],
+[data-testid="stBaseButton-headerNoPadding"],
+[data-testid="stBaseButton-tertiary"] {
+  background: #FFFFFF !important;
+  border-color: #D1D5DB !important;
+  color: #111827 !important;
+}
+[data-testid="stBaseButton-secondary"]:hover,
+[data-testid="stBaseButton-minimal"]:hover,
+[data-testid="stBaseButton-headerNoPadding"]:hover,
+[data-testid="stBaseButton-tertiary"]:hover {
+  background: #F3F4F6 !important;
+  border-color: #9CA3AF !important;
+}
+
+/* Selectboxes and their dropdown menus */
+[data-testid="stSelectbox"] [role="group"],
+[data-testid="stSelectbox"] [role="combobox"] {
+  background: #FFFFFF !important;
+  border: 1px solid #D1D5DB !important;
+  color: #111827 !important;
+}
+[data-testid="stSelectbox"] [role="group"]:focus-within {
+  border-color: #2563EB !important;
+}
+[data-testid="stSelectbox"] input,
+[data-testid="stSelectbox"] [role="combobox"] {
+  color: #111827 !important;
+}
+[role="listbox"] {
+  background: #FFFFFF !important;
+  border: 1px solid #E5E7EB !important;
+  color: #111827 !important;
+}
+[role="option"] {
+  background: #FFFFFF !important;
+  color: #111827 !important;
+}
+[role="option"]:hover,
+[role="option"][aria-selected="true"] {
+  background: #F3F4F6 !important;
+  color: #111827 !important;
+}
+
+/* Tooltips */
+[role="tooltip"] {
+  background: #FFFFFF !important;
+  color: #111827 !important;
+  border: 1px solid #E5E7EB !important;
+}
 </style>
 """
 

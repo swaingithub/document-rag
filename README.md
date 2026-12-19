@@ -55,6 +55,22 @@ export OPENROUTER_API_KEY="sk-or-..."
 streamlit run app.py
 ```
 
+## Model Providers
+
+Choose a provider in the sidebar (or set its environment variable). Any OpenAI-compatible endpoint works.
+
+| Provider | Base URL | Env var | Local |
+|---|---|---|---|
+| OpenRouter (default) | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | no |
+| OpenAI | `https://api.openai.com/v1` | `OPENAI_API_KEY` | no |
+| Groq | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` | no |
+| Together AI | `https://api.together.xyz/v1` | `TOGETHER_API_KEY` | no |
+| DeepSeek | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` | no |
+| Mistral | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` | no |
+| Ollama | `http://localhost:11434/v1` | none needed | yes |
+| LM Studio | `http://localhost:1234/v1` | none needed | yes |
+| Custom | your endpoint | `OPENAI_API_KEY` | depends |
+
 ## Architecture
 
 ```
@@ -68,7 +84,7 @@ Docs URL → Fetch + crawl (urllib) → sections ────────┤
          metadata → file inventory answer
          summary  → opening + sampled chunks
          qa       → Multi-Query BM25 + RRF fusion → top 6 chunks
-     → OpenRouter LLM (openrouter/free) → grounded answer with [Filename, Page X] citations
+     → Configured LLM (OpenAI-compatible) → grounded answer with [Filename, Page X] citations
      → Sources panel + chat history
 ```
 

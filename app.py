@@ -827,6 +827,15 @@ hr { border-color: #E5E7EB !important; }
   color: #000000 !important;
   border: 1px solid #E5E7EB !important;
 }
+[data-testid="stAlertContainer"] {
+  background: #FFFFFF !important;
+  color: #000000 !important;
+  border: 1px solid #E5E7EB !important;
+}
+[data-testid="stAlertContainer"] *,
+[data-testid^="stAlertContent"] * {
+  color: #000000 !important;
+}
 
 [data-testid="stFileUploaderDropzone"] {
   background: #FFFFFF !important;

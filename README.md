@@ -8,10 +8,10 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 
 | Layer | Tech | Role |
 |---|---|---|
-| UI | Streamlit | Claude-inspired dark chat UI, live streaming, source cards, copy/retry/edit |
+| UI | Streamlit | Dark chat UI, live streaming, source cards, copy answer |
 | Extraction | `pypdf`, `python-docx` | PDF page-by-page text, DOCX paragraphs/tables, plain TXT |
 | Web ingestion | stdlib `urllib` + `HTMLParser` | Fetch docs URLs, crawl same-path pages, section-aware chunks, SSRF guard, robots.txt |
-| Chunking | Custom word splitter | 350 words per chunk, 60-word overlap; tracks `filename`, `page`, `chunk_id` |
+| Chunking | Custom word splitter | 350 words per chunk, 60-word overlap; tracks `filename`, `page`, `chunk_id`, `url`, `section` |
 | Retrieval | NumPy BM25 | Okapi BM25 + Multi-Query BM25 + Reciprocal Rank Fusion (RRF) |
 | Generation | OpenRouter (`openrouter/free`) | Free LLM for grounded, cited answers via OpenAI-compatible API |
 | Query Intelligence | OpenRouter | Typo normalization, follow-up/pronoun resolution, intent routing (`metadata` / `summary` / `qa`) |
@@ -23,15 +23,15 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 - **Documentation URLs**: index any public docs page (one per line); crawls up to 12 same-path pages, extracts headings and sections, and shows the source URL under each citation
 - **BM25 retrieval**: Top-K lexical search, no embeddings, no model downloads
 - **Multi-Query BM25 + RRF**: Query variants fused with Reciprocal Rank Fusion for better recall on conceptual questions
-- **Intent routing**: `metadata` (file inventory, page counts), `summary` (frontmatter + sampled chunks), `qa` (targeted questions)
+- **Intent routing**: `metadata` (file inventory, page counts), `summary` (opening + sampled chunks), `qa` (targeted questions)
 - **Strict grounding**: Answers only from retrieved chunks; the exact fallback sentence is enforced when the model refuses
 - **Inline citations**: `[Filename, Page X]` styled as monospace badges after every claim
-- **Source cards**: retrieved chunks with filename, page badge, chunk ID, and BM25/RRF score
-- **Live pipeline UI**: one synchronized status card showing rewrite → intent/retrieval → fusion/ordering → generation
+- **Source cards**: retrieved chunks with filename, page badge, source URL/section, and retrieval score
+- **Live activity line**: shows rewrite → retrieval → fusion → generation, then clears as the answer streams
 - **Follow-up awareness**: Query rewriter resolves pronouns and references across chat turns
-- **Answer style**: direct lead sentence, compact structure, and Pros/Cons bullets when the documents evaluate an option
-- **Message actions**: copy, retry, and edit the last answer
-- **Warm dark UI**: Claude-inspired typography (serif answers), single terracotta accent, compact spacing, hidden Streamlit chrome
+- **Answer style**: direct lead sentence, scannable bullets, tables for comparisons, at most 2-3 headings
+- **Copy answer**: one-click copy of the latest response
+- **Dark UI**: Gemini-inspired sans-serif, light-blue accent, compact spacing, hidden Streamlit chrome
 
 ## Quick Start
 
@@ -64,7 +64,7 @@ Docs URL → Fetch + crawl (urllib) → sections ────────┤
      → Query Rewrite (typo fix, pronoun resolution, intent routing)
      → Intent Router:
          metadata → file inventory answer
-         summary  → frontmatter + sampled chunks
+         summary  → opening + sampled chunks
          qa       → Multi-Query BM25 + RRF fusion → top 6 chunks
      → OpenRouter LLM (openrouter/free) → grounded answer with [Filename, Page X] citations
      → Sources panel + chat history
@@ -75,7 +75,7 @@ Docs URL → Fetch + crawl (urllib) → sections ────────┤
 | Question | Intent | What happens |
 |---|---|---|
 | "How many pages are in this file?" | `metadata` | File inventory from chunk metadata |
-| "Summarize this document" | `summary` | Frontmatter + sampled chunks across the book |
+| "Summarize this document" | `summary` | Opening + sampled chunks across the document |
 | "How does the Adam optimizer update learning rates?" | `qa` | Multi-Query BM25 + RRF; grounded refusal if not in docs |
 | "Explain the second one" (follow-up) | `qa` | Query rewriter resolves "the second one" using chat history |
 
@@ -84,6 +84,11 @@ Docs URL → Fetch + crawl (urllib) → sections ────────┤
 - Python 3.10+
 - `streamlit`, `openai`, `numpy`, `pypdf`, `python-docx`
 - An OpenRouter API key (free tier, no credit card required)
+
+## Notes
+
+- URL ingestion works for public, server-rendered documentation pages. JavaScript-only pages, login-gated pages, and paywalls are not supported.
+- Indexing a URL respects `robots.txt`, caps each page at 2 MB, and crawls at most 12 same-path pages per URL.
 
 ## License
 

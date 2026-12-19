@@ -3,7 +3,7 @@ import threading
 from functools import partial
 
 import app
-from app import AppState
+from storage import AppState
 
 
 def test_ssrf_guard():

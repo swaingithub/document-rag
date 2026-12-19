@@ -4,6 +4,7 @@ __pycache__/
 .chroma_db/
 rag_store.json
 rag_app.log
+.streamlit/secrets.toml
 *.env
 .DS_Store
 .ipynb_checkpoints

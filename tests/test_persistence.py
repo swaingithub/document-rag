@@ -1,5 +1,5 @@
-import app
-from app import AppState, BM25Index, Chunk
+from retrieval import BM25Index, Chunk
+from storage import AppState, load_state, save_state
 
 
 def test_roundtrip(tmp_path):
@@ -18,8 +18,8 @@ def test_roundtrip(tmp_path):
         }
     ]
 
-    app.save_state(state, theme="Light", path=path)
-    loaded = app.load_state(path=path)
+    save_state(state, theme="Light", path=path)
+    loaded = load_state(path=path)
 
     assert loaded is not None
     loaded_state, theme = loaded
@@ -34,8 +34,8 @@ def test_roundtrip(tmp_path):
 def test_corrupt_store_is_ignored(tmp_path):
     path = tmp_path / "bad.json"
     path.write_text("{not json")
-    assert app.load_state(path=path) is None
+    assert load_state(path=path) is None
 
 
 def test_missing_store(tmp_path):
-    assert app.load_state(path=tmp_path / "nope.json") is None
+    assert load_state(path=tmp_path / "nope.json") is None

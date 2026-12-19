@@ -1,5 +1,11 @@
-import app
-from app import BM25Index, Chunk, rrf_fusion, select_summary_chunks
+from retrieval import (
+    BM25Index,
+    Chunk,
+    rerank,
+    rrf_fusion,
+    select_summary_chunks,
+    tokenize,
+)
 
 
 def make_chunks():
@@ -12,7 +18,7 @@ def make_chunks():
 
 
 def test_tokenize_normalizes_plurals():
-    assert app.tokenize("meals expenses policies") == ["meal", "expense", "policy"]
+    assert tokenize("meals expenses policies") == ["meal", "expense", "policy"]
 
 
 def test_bm25_ranks_matching_chunk_first():
@@ -38,6 +44,16 @@ def test_rrf_rewards_chunks_found_by_multiple_queries():
     fused = rrf_fusion(BM25Index.build(chunks), "alpha", ["beta", "gamma"])
     assert fused[0][0].filename == "b.txt"
     assert fused[0][0].chunk_id == 1
+
+
+def test_reranker_prefers_exact_phrase_and_coverage():
+    chunks = [
+        Chunk("the optimizer uses momentum and adaptive rates", "a.txt", 1, 0),
+        Chunk("Adam optimizer adaptive learning rates per parameter", "b.txt", 1, 0),
+    ]
+    candidates = [(chunks[0], 0.05), (chunks[1], 0.04)]
+    out = rerank("Adam optimizer adaptive learning rates", candidates, 2)
+    assert out[0][0].filename == "b.txt"
 
 
 def test_summary_selection_sorted_deduped_and_capped():

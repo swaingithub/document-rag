@@ -57,8 +57,10 @@ pip install -r requirements.txt
 #    OpenRouter (default, free tier): https://openrouter.ai/keys
 #    Or use OpenAI, Groq, Together, DeepSeek, Mistral, or a local Ollama/LM Studio.
 
-# 4. Run
+# 4. Provide the key (env var or .streamlit/secrets.toml)
 export OPENROUTER_API_KEY="sk-or-..."
+
+# 5. Run
 streamlit run app.py
 ```
 
@@ -77,6 +79,8 @@ Choose a provider in the sidebar (or set its environment variable). Any OpenAI-c
 | Ollama | `http://localhost:11434/v1` | none needed | yes |
 | LM Studio | `http://localhost:1234/v1` | none needed | yes |
 | Custom | your endpoint | `OPENAI_API_KEY` | depends |
+
+On Streamlit Cloud, add the key under **Settings → Secrets**. Locally, copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` (gitignored) or export the env var.
 
 ## Architecture
 
@@ -152,7 +156,11 @@ For 10k documents and 100 users: move chunks to a vector store (Chroma/pgvector)
 ## Project Layout
 
 ```
-app.py               Streamlit UI, LLM calls, query routing, main flow
+app.py               Streamlit entrypoint: ingestion, session state, main flow
+retrieval.py         Chunk model, BM25, RRF fusion, lexical reranker
+storage.py           JSON persistence for chunks/chat/theme
+llm.py               Providers, prompts, query planning, streaming
+ui.py                Theme CSS + reusable UI pieces
 text_utils.py        citation formatting + LaTeX normalization (pure)
 telemetry.py         stdlib logging + per-session metrics
 eval_retrieval.py    Hit@k / MRR evaluation harness

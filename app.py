@@ -13,13 +13,19 @@ from __future__ import annotations
 import base64
 import html
 import io
+import ipaddress
 import json
 import os
 import re
+import socket
 import time
+import urllib.request
+import urllib.robotparser
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from pathlib import Path
 from datetime import datetime
+from urllib.parse import urldefrag, urljoin, urlparse
 
 import numpy as np
 import streamlit as st
@@ -39,6 +45,12 @@ RRF_K = 60
 FUSED_TOP_K = 6
 BM25_K1 = 1.5
 BM25_B = 0.75
+
+# Web documentation ingestion
+FETCH_TIMEOUT = 10
+MAX_PAGE_BYTES = 2_000_000
+MAX_CRAWL_PAGES = 12
+USER_AGENT = "DocumentQA/1.0 (+local RAG app)"
 
 FALLBACK_ANSWER = "I could not find the answer to that in the uploaded documents."
 MISSING_KEY_ERROR = "Missing OpenRouter API key. Add it in the sidebar or set OPENROUTER_API_KEY."
@@ -436,6 +448,12 @@ html, body, [class*="css"] {
   background: #2D2E30;
   border-radius: 3px;
 }
+.source-url {
+  margin-top: 3px;
+  font-size: 0.68rem;
+  color: #747775;
+  word-break: break-all;
+}
 .page-badge {
   background: #131314;
   border: 1px solid #3C4043;
@@ -627,6 +645,8 @@ class Chunk:
     filename: str
     page: int
     chunk_id: int = 0
+    url: str = ""
+    section: str = ""
 
 
 @dataclass
@@ -889,6 +909,270 @@ def chunk_pages(pages: list[tuple[int, str]], filename: str) -> list[Chunk]:
 
 
 # ---------------------------------------------------------------------------
+# Web documentation ingestion (stdlib only)
+# ---------------------------------------------------------------------------
+SKIP_TAGS = {
+    "script", "style", "noscript", "nav", "header", "footer", "aside",
+    "form", "svg", "button", "select", "option", "iframe",
+}
+BLOCK_TAGS = {
+    "p", "div", "section", "article", "main", "li", "ul", "ol", "br", "pre",
+    "table", "tr", "td", "th", "blockquote", "dd", "dt", "figure", "figcaption",
+}
+
+
+class DocsHTMLParser(HTMLParser):
+    """Extract a title, readable sections and links from documentation HTML."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.title = ""
+        self.links: list[str] = []
+        self.sections: list[tuple[str, str]] = []
+        self._skip = 0
+        self._in_title = False
+        self._heading_tag: str | None = None
+        self._heading_parts: list[str] = []
+        self._heading = ""
+        self._body: list[str] = []
+
+    def _flush(self) -> None:
+        body = re.sub(r"\s+", " ", " ".join(self._body)).strip()
+        if body:
+            self.sections.append((self._heading or "Introduction", body))
+        self._body = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in SKIP_TAGS:
+            self._skip += 1
+            return
+        if self._skip:
+            return
+        if tag == "title":
+            self._in_title = True
+        elif tag in ("h1", "h2", "h3", "h4"):
+            self._flush()
+            self._heading_tag = tag
+            self._heading_parts = []
+        elif tag == "a":
+            href = dict(attrs).get("href")
+            if href:
+                self.links.append(href)
+        elif tag in BLOCK_TAGS:
+            self._body.append(" ")
+
+    def handle_endtag(self, tag):
+        if tag in SKIP_TAGS:
+            self._skip = max(0, self._skip - 1)
+            return
+        if self._skip:
+            return
+        if tag == "title":
+            self._in_title = False
+        elif tag == self._heading_tag:
+            self._heading = re.sub(r"\s+", " ", " ".join(self._heading_parts)).strip()
+            self._heading_tag = None
+        elif tag in BLOCK_TAGS:
+            self._body.append(" ")
+
+    def handle_data(self, data):
+        if self._skip:
+            return
+        if self._in_title:
+            self.title += data
+        elif self._heading_tag:
+            self._heading_parts.append(data)
+        else:
+            self._body.append(data)
+
+    def close(self):
+        super().close()
+        self._flush()
+        self.title = re.sub(r"\s+", " ", self.title).strip()
+
+
+def is_public_url(url: str) -> bool:
+    """Block localhost, private and link-local targets (SSRF guard)."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(
+            parsed.hostname,
+            parsed.port or (443 if parsed.scheme == "https" else 80),
+        )
+    except (socket.gaierror, OSError):
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return False
+    return True
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_public_url(newurl):
+            raise ValueError("Redirect to a non-public URL blocked.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_url(url: str, allow_private: bool = False) -> tuple[str, str, bytes]:
+    """Fetch a URL with size/time limits. Returns (final_url, content_type, data)."""
+    if not allow_private and not is_public_url(url):
+        raise ValueError("Only public http/https URLs are allowed.")
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    opener = urllib.request.build_opener(
+        *([] if allow_private else [_SafeRedirectHandler()])
+    )
+    with opener.open(request, timeout=FETCH_TIMEOUT) as response:
+        final_url = response.geturl()
+        content_type = (response.headers.get("Content-Type") or "").lower()
+        data = response.read(MAX_PAGE_BYTES + 1)[:MAX_PAGE_BYTES]
+    return final_url, content_type, data
+
+
+_ROBOTS_CACHE: dict[str, urllib.robotparser.RobotFileParser | None] = {}
+
+
+def robots_allowed(url: str) -> bool:
+    parsed = urlparse(url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    if origin not in _ROBOTS_CACHE:
+        parser = urllib.robotparser.RobotFileParser()
+        parser.set_url(f"{origin}/robots.txt")
+        try:
+            parser.read()
+        except Exception:
+            parser = None
+        _ROBOTS_CACHE[origin] = parser
+    parser = _ROBOTS_CACHE[origin]
+    return True if parser is None else parser.can_fetch(USER_AGENT, url)
+
+
+def source_label(url: str, title: str) -> str:
+    title = re.sub(r"\s+", " ", title).strip()
+    if title and len(title) <= 60:
+        return title
+    parsed = urlparse(url)
+    return f"{parsed.netloc}{parsed.path.rstrip('/') or '/'}"[:60]
+
+
+def _store_chunk(state: "AppState", known: set, chunk: Chunk) -> int:
+    key = (chunk.url or chunk.filename, chunk.page, chunk.text)
+    if key in known:
+        return 0
+    state.chunks.append(chunk)
+    known.add(key)
+    return 1
+
+
+def index_urls(
+    urls: list[str],
+    max_pages: int = MAX_CRAWL_PAGES,
+    allow_private: bool = False,
+) -> tuple[int, list[str]]:
+    """Fetch documentation URLs, crawl same-path links, and index sections."""
+    state = get_state()
+    known = {(c.url or c.filename, c.page, c.text) for c in state.chunks}
+    added = 0
+    errors: list[str] = []
+    queue: list[str] = []
+    prefixes: list[tuple[str, str]] = []
+
+    for raw in urls:
+        url = raw.strip()
+        if not url:
+            continue
+        if not url.startswith(("http://", "https://")):
+            errors.append(f"{url}: only http/https URLs are supported")
+            continue
+        queue.append(url)
+        parsed = urlparse(url)
+        prefix = parsed.path.rsplit("/", 1)[0] + "/" if "/" in parsed.path else "/"
+        prefixes.append((parsed.netloc, prefix))
+
+    visited: set[str] = set()
+    while queue and len(visited) < max_pages:
+        url = urldefrag(queue.pop(0))[0]
+        if url in visited:
+            continue
+        visited.add(url)
+        if not allow_private and not is_public_url(url):
+            errors.append(f"{url}: only public URLs are allowed")
+            continue
+        if not robots_allowed(url):
+            errors.append(f"{url}: blocked by robots.txt")
+            continue
+        try:
+            final_url, content_type, data = fetch_url(url, allow_private=allow_private)
+        except Exception as exc:
+            errors.append(f"{url}: {exc}")
+            continue
+
+        suffix = Path(urlparse(final_url).path).suffix.lower()
+        is_html = "html" in content_type or (
+            not content_type and suffix in ("", ".html", ".htm")
+        )
+
+        if is_html:
+            charset_match = re.search(r"charset=([\w-]+)", content_type)
+            charset = charset_match.group(1) if charset_match else "utf-8"
+            parser = DocsHTMLParser()
+            parser.feed(data.decode(charset, errors="replace"))
+            parser.close()
+            label = source_label(final_url, parser.title)
+
+            for section_idx, (heading, body) in enumerate(parser.sections, start=1):
+                for chunk in chunk_pages(
+                    [(section_idx, f"{heading}\n{body}")], label
+                ):
+                    chunk.url = final_url
+                    chunk.section = heading
+                    added += _store_chunk(state, known, chunk)
+
+            if len(visited) < max_pages:
+                for href in parser.links:
+                    link = urldefrag(urljoin(final_url, href))[0]
+                    if link in visited or link in queue:
+                        continue
+                    parsed_link = urlparse(link)
+                    if parsed_link.scheme not in ("http", "https"):
+                        continue
+                    if any(
+                        parsed_link.netloc == netloc
+                        and parsed_link.path.startswith(prefix)
+                        for netloc, prefix in prefixes
+                    ):
+                        queue.append(link)
+
+        elif suffix == ".pdf" or "pdf" in content_type:
+            name = urlparse(final_url).path.rsplit("/", 1)[-1] or "document.pdf"
+            for page_number, page_text in extract_pages(name, data):
+                for chunk in chunk_pages([(page_number, page_text)], name):
+                    chunk.url = final_url
+                    added += _store_chunk(state, known, chunk)
+
+        else:
+            name = urlparse(final_url).path.rsplit("/", 1)[-1] or final_url
+            text = data.decode("utf-8", errors="replace")
+            for chunk in chunk_pages([(1, text)], name):
+                chunk.url = final_url
+                added += _store_chunk(state, known, chunk)
+
+    if added:
+        state.index = BM25Index.build(state.chunks)
+    return added, errors
+
+
+# ---------------------------------------------------------------------------
 # Session state
 # ---------------------------------------------------------------------------
 @dataclass
@@ -1016,7 +1300,7 @@ def build_meta_header(chunks: list[Chunk]) -> str:
     for c in chunks:
         file_pages[c.filename] = max(file_pages.get(c.filename, 0), c.page)
     files = ", ".join(f"{name} ({pages} pages)" for name, pages in file_pages.items())
-    return f"Uploaded files: {files}.\n\n"
+    return f"Indexed sources: {files}.\n\n"
 
 
 def build_messages(question: str, retrieved: list[tuple[Chunk, float]], all_chunks: list[Chunk]) -> list[dict]:
@@ -1115,6 +1399,10 @@ def render_source_card(chunk: Chunk, score: float) -> None:
         if abs(score - 1.0) > 1e-9
         else ""
     )
+    url_html = ""
+    if chunk.url:
+        section = f"{html.escape(chunk.section)} · " if chunk.section else ""
+        url_html = f'<div class="source-url">{section}{html.escape(chunk.url)}</div>'
     st.markdown(
         f'<div class="source-card">'
         f'<div class="source-head">'
@@ -1122,6 +1410,7 @@ def render_source_card(chunk: Chunk, score: float) -> None:
         f'<span class="page-badge">Page {chunk.page}</span>'
         f'{score_html}'
         f'</div>'
+        f'{url_html}'
         f'<div class="source-text">{html.escape(chunk.text)}</div>'
         f'</div>',
         unsafe_allow_html=True,
@@ -1228,6 +1517,27 @@ def main() -> None:
                 st.error(error)
             if added:
                 st.success(f"Indexed {added} new chunks.")
+
+        st.divider()
+        st.subheader("Documentation URL")
+        url_input = st.text_area(
+            "URLs (one per line)",
+            placeholder="https://docs.python.org/3/library/json.html",
+            height=80,
+            label_visibility="collapsed",
+        )
+        if st.button(
+            "Index URLs",
+            icon=":material/link:",
+            disabled=not url_input.strip(),
+        ):
+            with st.spinner("Fetching documentation ..."):
+                added, errors = index_urls(url_input.splitlines())
+            for error in errors:
+                st.error(error)
+            if added:
+                st.success(f"Indexed {added} chunks from URLs.")
+        st.caption("Crawls up to 12 pages under the same docs path.")
 
         if state.chunks:
             file_counts: dict[str, int] = {}

@@ -10,6 +10,7 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 |---|---|---|
 | UI | Streamlit | Claude-inspired dark chat UI, live streaming, source cards, copy/retry/edit |
 | Extraction | `pypdf`, `python-docx` | PDF page-by-page text, DOCX paragraphs/tables, plain TXT |
+| Web ingestion | stdlib `urllib` + `HTMLParser` | Fetch docs URLs, crawl same-path pages, section-aware chunks, SSRF guard, robots.txt |
 | Chunking | Custom word splitter | 350 words per chunk, 60-word overlap; tracks `filename`, `page`, `chunk_id` |
 | Retrieval | NumPy BM25 | Okapi BM25 + Multi-Query BM25 + Reciprocal Rank Fusion (RRF) |
 | Generation | OpenRouter (`openrouter/free`) | Free LLM for grounded, cited answers via OpenAI-compatible API |
@@ -19,6 +20,7 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 ## Features
 
 - **Multi-file upload**: PDF, DOCX, TXT — indexed with deduplication
+- **Documentation URLs**: index any public docs page (one per line); crawls up to 12 same-path pages, extracts headings and sections, and shows the source URL under each citation
 - **BM25 retrieval**: Top-K lexical search, no embeddings, no model downloads
 - **Multi-Query BM25 + RRF**: Query variants fused with Reciprocal Rank Fusion for better recall on conceptual questions
 - **Intent routing**: `metadata` (file inventory, page counts), `summary` (frontmatter + sampled chunks), `qa` (targeted questions)
@@ -54,7 +56,10 @@ streamlit run app.py
 ## Architecture
 
 ```
-Upload → Extract (pypdf / python-docx / TXT) → Chunk (350w / 60w overlap)
+Upload files → Extract (pypdf / python-docx / TXT) ─┐
+Docs URL → Fetch + crawl (urllib) → sections ────────┤
+                                                    ↓
+                              Chunk (350w / 60w overlap)
      → BM25 Index (NumPy)
      → Query Rewrite (typo fix, pronoun resolution, intent routing)
      → Intent Router:

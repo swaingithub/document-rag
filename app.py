@@ -716,6 +716,16 @@ html, body, [class*="css"] {
   margin: 0 auto !important;
   display: flex !important;
 }
+/* Sources: reveal Show less only while the list is scrolled down. */
+[class*="st-key-sources_scroll_"] .stButton {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease;
+}
+[class*="st-key-sources_scroll_"].scrolled .stButton {
+  opacity: 1;
+  pointer-events: auto;
+}
 
 /* Sources toggle pill */
 [class*="st-key-sources_toggle_"] .stButton > button {
@@ -1963,6 +1973,32 @@ def render_sources_panel(
         ):
             st.session_state[open_key] = False
             st.rerun()
+
+    # Reveal the sticky Show less only after the sources list is scrolled.
+    st.html(
+        f"""
+        <script>
+        (function() {{
+          const root = document.querySelector('.st-key-sources_scroll_{key_prefix}');
+          if (!root) return;
+          const scroller = [root, ...root.querySelectorAll('*')].find(el => {{
+            const o = getComputedStyle(el).overflowY;
+            return (o === 'auto' || o === 'scroll') && el.scrollHeight > el.clientHeight;
+          }}) || root;
+          const update = () => {{
+            if (scroller.scrollTop > 8) root.classList.add('scrolled');
+            else root.classList.remove('scrolled');
+          }};
+          if (!root.dataset.scrollBound) {{
+            scroller.addEventListener('scroll', update, {{ passive: true }});
+            root.dataset.scrollBound = '1';
+          }}
+          update();
+        }})();
+        </script>
+        """,
+        unsafe_allow_javascript=True,
+    )
 
 
 COPY_SVG = (

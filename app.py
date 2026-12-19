@@ -987,9 +987,17 @@ hr { border-color: #E5E7EB !important; }
 [data-testid="stSpinnerIcon"] {
   color: #000000 !important;
 }
+[data-testid="stSpinnerIcon"],
 [data-testid="stSpinnerIcon"] * {
   stroke: #000000 !important;
   fill: #000000 !important;
+  border-color: #000000 !important;
+}
+
+/* Chat composer bar */
+[data-testid="stBottom"],
+[data-testid="stBottomBlockContainer"] {
+  background: #F7F7F5 !important;
 }
 
 /* Selected file chips: light surface, no white ring around remove */

@@ -804,6 +804,18 @@ LIGHT_CSS = """
   border-color: #2563EB !important;
 }
 .stTextInput input, .stTextArea textarea { color: #111827 !important; }
+.stTextInput input::placeholder,
+.stTextArea textarea::placeholder,
+[data-testid="stChatInput"] textarea::placeholder {
+  color: #9CA3AF !important;
+  opacity: 1 !important;
+}
+hr { border-color: #E5E7EB !important; }
+[data-testid="stAlert"] {
+  background: #FFFFFF !important;
+  color: #111827 !important;
+  border: 1px solid #E5E7EB !important;
+}
 
 [data-testid="stFileUploaderDropzone"] {
   background: #FFFFFF !important;

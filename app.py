@@ -785,13 +785,13 @@ LIGHT_CSS = """
 }
 [data-testid="stBaseButton-primary"]:disabled,
 [data-testid="stSidebar"] [data-testid="stBaseButton-primary"]:disabled {
-  background: #E5E7EB !important;
+  background: #F3F4F6 !important;
   border-color: #E5E7EB !important;
-  color: #9CA3AF !important;
+  color: #6B7280 !important;
 }
 [data-testid="stBaseButton-primary"]:disabled *,
 [data-testid="stSidebar"] [data-testid="stBaseButton-primary"]:disabled * {
-  color: #9CA3AF !important;
+  color: #6B7280 !important;
 }
 
 [data-testid="stTextInputRootElement"],

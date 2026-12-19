@@ -697,21 +697,39 @@ html, body, [class*="css"] {
   border-color: #3C4043 !important;
 }
 
-/* Long-answer scroll area with a sticky "Show less" control */
-[class*="st-key-answer_scroll_"] {
+/* Scrollable answer / sources with a sticky "Show less" control */
+[class*="st-key-answer_scroll_"],
+[class*="st-key-sources_scroll_"] {
   border: none !important;
 }
-[class*="st-key-answer_scroll_"] .stButton {
+[class*="st-key-answer_scroll_"] .stButton,
+[class*="st-key-sources_scroll_"] .stButton {
   position: sticky;
   bottom: 0;
   z-index: 5;
   padding-top: 10px;
   background: linear-gradient(180deg, rgba(19, 19, 20, 0), #131314 45%);
 }
-[class*="st-key-answer_scroll_"] .stButton > button {
+[class*="st-key-answer_scroll_"] .stButton > button,
+[class*="st-key-sources_scroll_"] .stButton > button {
   width: auto !important;
   margin: 0 auto !important;
   display: flex !important;
+}
+
+/* Sources toggle pill */
+[class*="st-key-sources_toggle_"] .stButton > button {
+  width: fit-content !important;
+  border-radius: 999px !important;
+  padding: 3px 12px !important;
+  font-size: 0.75rem !important;
+  background: #1A1B1C !important;
+  border: 1px solid #2D2E30 !important;
+  color: #9AA0A6 !important;
+}
+[class*="st-key-sources_toggle_"] .stButton > button:hover {
+  border-color: #5F6368 !important;
+  color: #E3E3E3 !important;
 }
 
 /* Professional code blocks */
@@ -917,8 +935,19 @@ hr { border-color: #E5E7EB !important; }
 .kpi-row b { color: #000000 !important; }
 .kpi-sep { color: #D1D5DB !important; }
 
-[class*="st-key-answer_scroll_"] .stButton {
+[class*="st-key-answer_scroll_"] .stButton,
+[class*="st-key-sources_scroll_"] .stButton {
   background: linear-gradient(180deg, rgba(247, 247, 245, 0), #F7F7F5 45%) !important;
+}
+[class*="st-key-sources_toggle_"] .stButton > button {
+  background: #FFFFFF !important;
+  border: 1px solid #E5E7EB !important;
+  color: #000000 !important;
+}
+[class*="st-key-sources_toggle_"] .stButton > button:hover {
+  background: #F3F4F6 !important;
+  border-color: #9CA3AF !important;
+  color: #000000 !important;
 }
 
 /* Keep code blocks dark for contrast; just soften the frame */
@@ -1899,10 +1928,41 @@ def render_source_card(chunk: Chunk, score: float) -> None:
     )
 
 
-def render_sources_panel(retrieved: list[tuple[Chunk, float]], expanded: bool = False) -> None:
-    with st.expander(f"Sources ({len(retrieved)})", expanded=expanded):
+def render_sources_panel(
+    retrieved: list[tuple[Chunk, float]],
+    expanded: bool = False,
+    key_prefix: str = "misc",
+) -> None:
+    """Custom collapsible sources list with a sticky Show less control."""
+    open_key = f"sources_open_{key_prefix}"
+    is_open = st.session_state.get(open_key, expanded)
+
+    with st.container(key=f"sources_toggle_{key_prefix}"):
+        if st.button(
+            f"Sources ({len(retrieved)})",
+            key=f"sources_toggle_btn_{key_prefix}",
+            icon=(
+                ":material/keyboard_arrow_up:"
+                if is_open
+                else ":material/keyboard_arrow_down:"
+            ),
+        ):
+            st.session_state[open_key] = not is_open
+            st.rerun()
+
+    if not is_open:
+        return
+
+    with st.container(height=360, key=f"sources_scroll_{key_prefix}"):
         for chunk, score in retrieved:
             render_source_card(chunk, score)
+        if st.button(
+            "Show less",
+            icon=":material/keyboard_arrow_up:",
+            key=f"sources_less_{key_prefix}",
+        ):
+            st.session_state[open_key] = False
+            st.rerun()
 
 
 COPY_SVG = (
@@ -2172,7 +2232,11 @@ def main() -> None:
                     unsafe_allow_html=True,
                 )
             if sources:
-                render_sources_panel(sources, expanded=sources_expanded)
+                render_sources_panel(
+                    sources,
+                    expanded=sources_expanded,
+                    key_prefix=f"hist_{idx}",
+                )
             # Actions only on the most recent, non-empty assistant answer
             if role == "assistant" and idx == len(state.messages) - 1 and raw_content.strip():
                 render_message_actions(raw_content, f"hist_{idx}")
@@ -2370,7 +2434,7 @@ def main() -> None:
                 st.warning(f"OpenRouter request failed: {error}")
                 note = f"_The API request failed ({error}). Retrieved sources are shown below._"
             if results_ui:
-                render_sources_panel(results_ui, expanded=True)
+                render_sources_panel(results_ui, expanded=True, key_prefix="error")
             state.messages.append(
                 {
                     "role": "assistant",
@@ -2392,7 +2456,11 @@ def main() -> None:
             # Auto-expand sources when the LLM couldn't find an answer,
             # so users can see what WAS retrieved even if the model refused.
             sources_expanded = answer.strip() == FALLBACK_ANSWER
-            render_sources_panel(results_ui, expanded=sources_expanded)
+            render_sources_panel(
+                results_ui,
+                expanded=sources_expanded,
+                key_prefix="live",
+            )
 
         # When LLM refused to answer but chunks were retrieved, show a note
         # with the retrieved chunk count so users know what was found.

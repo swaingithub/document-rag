@@ -437,7 +437,7 @@ html, body, [class*="css"] {
 .ts-caption {
   font-size: 0.66rem;
   color: #747775;
-  margin: 2px 0 6px 0;
+  margin: 2px 0 0 0;
   line-height: 1.2;
 }
 .ts-caption.user-ts {
@@ -625,6 +625,12 @@ html, body, [class*="css"] {
 [class*="st-key-actions_"] {
   gap: 0 !important;
   align-items: center !important;
+  min-height: 0 !important;
+}
+[class*="st-key-actions_"] [data-testid="stElementContainer"] {
+  margin: 0 !important;
+  padding: 0 !important;
+  min-height: 0 !important;
 }
 .action-btn {
   background: transparent;
@@ -880,7 +886,7 @@ hr { border-color: #E5E7EB !important; }
   color: #000000 !important;
 }
 
-.ts-caption, .ts-caption:hover { color: #9CA3AF !important; }
+.stApp .ts-caption, .stApp .ts-caption:hover { color: #6B7280 !important; }
 
 [data-testid="stExpander"] summary { color: #6B7280 !important; }
 [data-testid="stExpander"] summary:hover { color: #000000 !important; }
@@ -906,7 +912,7 @@ hr { border-color: #E5E7EB !important; }
 }
 
 .activity { color: #6B7280 !important; }
-.activity-dot { background: #2563EB !important; }
+.stApp .activity-dot { background: #2563EB !important; }
 .activity-detail { color: #9CA3AF !important; }
 
 [data-testid="stChatInput"] {
@@ -1706,6 +1712,8 @@ def _message_to_dict(message: dict) -> dict:
         ]
     if message.get("sources_expanded"):
         data["sources_expanded"] = True
+    if message.get("is_error"):
+        data["is_error"] = True
     return data
 
 
@@ -1724,6 +1732,8 @@ def _message_from_dict(data: dict) -> dict:
         ]
     if data.get("sources_expanded"):
         message["sources_expanded"] = True
+    if data.get("is_error"):
+        message["is_error"] = True
     return message
 
 
@@ -2371,7 +2381,12 @@ def main() -> None:
                     key_prefix=f"hist_{idx}",
                 )
             # Actions only on the most recent, non-empty assistant answer
-            if role == "assistant" and idx == len(state.messages) - 1 and raw_content.strip():
+            if (
+                role == "assistant"
+                and idx == len(state.messages) - 1
+                and raw_content.strip()
+                and not message.get("is_error")
+            ):
                 render_message_actions(raw_content, f"hist_{idx}")
 
             # Timestamp belongs to its own message, at the bottom.
@@ -2587,6 +2602,7 @@ def main() -> None:
                     "content": note,
                     "sources": results_ui,
                     "sources_expanded": True,
+                    "is_error": True,
                     "ts": datetime.now().strftime("%H:%M"),
                 }
             )

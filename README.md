@@ -20,6 +20,7 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 ## Features
 
 - **Any model provider**: pick OpenRouter, OpenAI, Groq, Together, DeepSeek, Mistral, local Ollama/LM Studio, or enter a custom base URL
+- **Session persistence**: indexed chunks, chat history and theme are saved to `rag_store.json` and restored after a reload
 - **Multi-file upload**: PDF, DOCX, TXT — indexed with deduplication
 - **Documentation URLs**: index any public docs page (one per line); crawls up to 12 same-path pages, extracts headings and sections, and shows the source URL under each citation
 - **BM25 retrieval**: Top-K lexical search, no embeddings, no model downloads
@@ -122,6 +123,15 @@ python eval_retrieval.py --docs ./docs --questions eval_questions.json --k 4
 ```
 
 `expected_page` is optional. The script prints per-question hit/rank and a final **Hit@k** and **MRR** summary.
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q
+```
+
+The suite covers BM25/RRF ranking, chunking and metadata, LaTeX normalization, query fast-path heuristics, URL crawling (SSRF guard, HTML parsing, local server), and state persistence.
 
 ## Requirements
 

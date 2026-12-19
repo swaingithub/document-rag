@@ -109,6 +109,9 @@ REWRITE_HISTORY_CHARS = 400
 BM25_K1 = 1.5
 BM25_B = 0.75
 
+# Local persistence (gitignored). No API keys are ever written here.
+STORE_PATH = Path("./rag_store.json")
+
 # Web documentation ingestion
 FETCH_TIMEOUT = 10
 MAX_PAGE_BYTES = 2_000_000
@@ -1668,15 +1671,115 @@ class AppState:
     messages: list[dict] = field(default_factory=list)
 
 
+def _chunk_to_dict(chunk: Chunk) -> dict:
+    return {
+        "text": chunk.text,
+        "filename": chunk.filename,
+        "page": chunk.page,
+        "chunk_id": chunk.chunk_id,
+        "url": chunk.url,
+        "section": chunk.section,
+    }
+
+
+def _chunk_from_dict(data: dict) -> Chunk:
+    return Chunk(
+        text=data.get("text", ""),
+        filename=data.get("filename", ""),
+        page=int(data.get("page", 1)),
+        chunk_id=int(data.get("chunk_id", 0)),
+        url=data.get("url", ""),
+        section=data.get("section", ""),
+    )
+
+
+def _message_to_dict(message: dict) -> dict:
+    data = {
+        "role": message.get("role", "assistant"),
+        "content": message.get("content", ""),
+        "ts": message.get("ts", ""),
+    }
+    if message.get("sources"):
+        data["sources"] = [
+            {"chunk": _chunk_to_dict(chunk), "score": float(score)}
+            for chunk, score in message["sources"]
+        ]
+    if message.get("sources_expanded"):
+        data["sources_expanded"] = True
+    return data
+
+
+def _message_from_dict(data: dict) -> dict:
+    message = {
+        "role": data.get("role", "assistant"),
+        "content": data.get("content", ""),
+        "ts": data.get("ts", ""),
+    }
+    sources = data.get("sources") or []
+    if sources:
+        message["sources"] = [
+            (_chunk_from_dict(item["chunk"]), float(item.get("score", 0.0)))
+            for item in sources
+            if item.get("chunk")
+        ]
+    if data.get("sources_expanded"):
+        message["sources_expanded"] = True
+    return message
+
+
+def save_state(state: AppState, theme: str = "Dark", path: Path = STORE_PATH) -> None:
+    """Atomically persist chunks + chat history (never credentials)."""
+    payload = {
+        "version": 1,
+        "theme": theme,
+        "chunks": [_chunk_to_dict(c) for c in state.chunks],
+        "messages": [_message_to_dict(m) for m in state.messages],
+    }
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def load_state(path: Path = STORE_PATH) -> tuple[AppState, str] | None:
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        chunks = [_chunk_from_dict(c) for c in payload.get("chunks", [])]
+        messages = [_message_from_dict(m) for m in payload.get("messages", [])]
+        state = AppState(chunks=chunks, messages=messages)
+        if chunks:
+            state.index = BM25Index.build(chunks)
+        return state, payload.get("theme", "Dark")
+    except Exception:
+        return None
+
+
 def get_state() -> AppState:
     if "rag_state" not in st.session_state:
-        st.session_state.rag_state = AppState()
+        loaded = load_state()
+        if loaded is None:
+            st.session_state.rag_state = AppState()
+        else:
+            loaded_state, theme = loaded
+            st.session_state.rag_state = loaded_state
+            if "theme" not in st.session_state:
+                st.session_state["theme"] = theme
     state = st.session_state.rag_state
     # Repair empty assistant turns persisted by earlier app versions.
     for message in state.messages:
         if message.get("role") == "assistant" and not message.get("content", "").strip():
             message["content"] = FALLBACK_ANSWER
     return state
+
+
+def persist_state() -> None:
+    save_state(get_state(), st.session_state.get("theme", "Dark"))
+
+
+def add_message(state: AppState, message: dict) -> None:
+    state.messages.append(message)
+    persist_state()
 
 
 def add_documents(files) -> tuple[int, list[str]]:
@@ -2103,11 +2206,11 @@ def render_message_actions(text: str, key_prefix: str) -> None:
 # ---------------------------------------------------------------------------
 def main() -> None:
     st.set_page_config(page_title="Document Q&A", page_icon=":material/description:", layout="wide")
+    state = get_state()
     st.session_state.setdefault("theme", "Dark")
     st.markdown(ANIMATION_CSS, unsafe_allow_html=True)
     if st.session_state["theme"] == "Light":
         st.markdown(LIGHT_CSS, unsafe_allow_html=True)
-    state = get_state()
 
     # ---- Header ----
     st.markdown(
@@ -2138,6 +2241,7 @@ def main() -> None:
             for error in errors:
                 st.error(error)
             if added:
+                persist_state()
                 st.success(f"Indexed {added} new chunks.")
 
         st.divider()
@@ -2166,6 +2270,7 @@ def main() -> None:
             for error in errors:
                 st.error(error)
             if added:
+                persist_state()
                 st.success(f"Indexed {added} chunks from URLs.")
         st.caption(
             "Uses the docs sitemap and same-scope links, honours robots.txt, "
@@ -2191,6 +2296,7 @@ def main() -> None:
             disabled=not state.chunks,
         ):
             reset_documents()
+            persist_state()
             st.rerun()
 
         st.divider()
@@ -2226,6 +2332,7 @@ def main() -> None:
             icon=":material/dark_mode:" if is_light else ":material/light_mode:",
         ):
             st.session_state["theme"] = "Dark" if is_light else "Light"
+            persist_state()
             st.rerun()
 
     if not state.chunks:
@@ -2299,7 +2406,7 @@ def main() -> None:
         return
 
     # Append user message and render it once
-    state.messages.append(
+    add_message(state, 
         {"role": "user", "content": question, "ts": datetime.now().strftime("%H:%M")}
     )
     with st.chat_message("user"):
@@ -2474,7 +2581,7 @@ def main() -> None:
                 note = f"_The API request failed ({error}). Retrieved sources are shown below._"
             if results_ui:
                 render_sources_panel(results_ui, expanded=True, key_prefix="error")
-            state.messages.append(
+            add_message(state, 
                 {
                     "role": "assistant",
                     "content": note,
@@ -2511,7 +2618,7 @@ def main() -> None:
             )
 
         # ---- Persist assistant message (raw text; citations formatted on render) ----
-        state.messages.append(
+        add_message(state, 
             {
                 "role": "assistant",
                 "content": answer,

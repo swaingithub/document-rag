@@ -627,8 +627,8 @@ html, body, [class*="css"] {
   background: transparent;
   border: 1px solid transparent;
   color: #C4C7C5;
-  width: 30px;
-  height: 30px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   display: inline-flex;
   align-items: center;
@@ -1998,7 +1998,12 @@ def render_sources_panel(
     key_prefix: str = "misc",
 ) -> None:
     """Collapsible sources list; the pill toggles it open and closed."""
-    open_key = f"sources_open_{key_prefix}"
+    # Fingerprint the sources so one message's open/closed state cannot leak
+    # into another message that reuses the same render index.
+    fingerprint = abs(
+        hash(tuple((c.filename, c.page, c.chunk_id) for c, _ in retrieved))
+    ) % 10_000_000
+    open_key = f"sources_open_{key_prefix}_{fingerprint}"
     is_open = st.session_state.get(open_key, expanded)
 
     with st.container(key=f"sources_toggle_{key_prefix}"):

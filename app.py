@@ -776,12 +776,23 @@ LIGHT_CSS = """
 
 /* Primary buttons keep their own foreground; the sidebar color reset must not
    turn their icons dark. Disabled primaries get a quiet neutral surface. */
-[data-testid="stSidebar"] [data-testid="stBaseButton-primary"] {
+[data-testid="stSidebar"] [data-testid="stBaseButton-primary"],
+[data-testid="stSidebar"] [data-testid="stBaseButton-primary"]:hover,
+.stButton > button[kind="primary"],
+.stButton > button[kind="primary"]:hover {
   background: #2563EB !important;
   border-color: #2563EB !important;
 }
-[data-testid="stSidebar"] [data-testid="stBaseButton-primary"] * {
+[data-testid="stSidebar"] [data-testid="stBaseButton-primary"] *,
+[data-testid="stSidebar"] [data-testid="stBaseButton-primary"]:hover *,
+.stButton > button[kind="primary"] *,
+.stButton > button[kind="primary"]:hover * {
   color: #FFFFFF !important;
+}
+[data-testid="stSidebar"] [data-testid="stBaseButton-primary"]:hover,
+.stButton > button[kind="primary"]:hover {
+  background: #1D4ED8 !important;
+  border-color: #1D4ED8 !important;
 }
 [data-testid="stBaseButton-primary"]:disabled,
 [data-testid="stSidebar"] [data-testid="stBaseButton-primary"]:disabled {
@@ -845,7 +856,7 @@ hr { border-color: #E5E7EB !important; }
   color: #000000 !important;
 }
 
-.ts-caption { color: #9CA3AF !important; }
+.ts-caption, .ts-caption:hover { color: #9CA3AF !important; }
 
 [data-testid="stExpander"] summary { color: #6B7280 !important; }
 [data-testid="stExpander"] summary:hover { color: #000000 !important; }

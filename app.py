@@ -1000,6 +1000,21 @@ hr { border-color: #E5E7EB !important; }
   background: #F7F7F5 !important;
 }
 
+/* Sources / expander pill */
+.stApp [data-testid="stExpander"] summary {
+  background: #FFFFFF !important;
+  border: 1px solid #E5E7EB !important;
+  color: #000000 !important;
+}
+.stApp [data-testid="stExpander"] summary * {
+  color: #000000 !important;
+  fill: #000000 !important;
+}
+.stApp [data-testid="stExpander"] summary:hover {
+  background: #F3F4F6 !important;
+  border-color: #9CA3AF !important;
+}
+
 /* Selected file chips: light surface, no white ring around remove */
 [data-testid="stFileChip"] {
   background: #FFFFFF !important;

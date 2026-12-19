@@ -6,6 +6,8 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
+
 from retrieval import BM25Index, Chunk
 from telemetry import Metrics
 
@@ -18,6 +20,9 @@ class AppState:
     index: BM25Index | None = None
     messages: list[dict] = field(default_factory=list)
     metrics: Metrics = field(default_factory=Metrics)
+    embeddings: np.ndarray | None = None
+    embedded_chunks: int = 0
+    embedding_model: str = ""
 
 def _chunk_to_dict(chunk: Chunk) -> dict:
     return {
@@ -80,9 +85,13 @@ def save_state(state: AppState, theme: str = "Dark", path: Path = STORE_PATH) ->
     payload = {
         "version": 1,
         "theme": theme,
+        "embedding_model": state.embedding_model,
         "chunks": [_chunk_to_dict(c) for c in state.chunks],
         "messages": [_message_to_dict(m) for m in state.messages],
     }
+    if state.embeddings is not None and len(state.embeddings):
+        # Vectors are large: keep them in a sidecar NumPy file.
+        np.save(path.with_suffix(".embeddings.npy"), state.embeddings)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     tmp.replace(path)
@@ -94,9 +103,22 @@ def load_state(path: Path = STORE_PATH) -> tuple[AppState, str] | None:
         payload = json.loads(path.read_text(encoding="utf-8"))
         chunks = [_chunk_from_dict(c) for c in payload.get("chunks", [])]
         messages = [_message_from_dict(m) for m in payload.get("messages", [])]
-        state = AppState(chunks=chunks, messages=messages)
+        state = AppState(
+            chunks=chunks,
+            messages=messages,
+            embedding_model=payload.get("embedding_model", ""),
+        )
         if chunks:
             state.index = BM25Index.build(chunks)
+        emb_path = path.with_suffix(".embeddings.npy")
+        if emb_path.exists() and chunks:
+            try:
+                embeddings = np.load(emb_path)
+                if len(embeddings) == len(chunks):
+                    state.embeddings = embeddings
+                    state.embedded_chunks = len(embeddings)
+            except Exception:
+                pass
         return state, payload.get("theme", "Dark")
     except Exception:
         return None

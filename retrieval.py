@@ -115,6 +115,26 @@ class BM25Index:
             if scores[i] > 0
         ]
 
+def fuse_rankings(
+    rankings: list[list[Chunk]],
+    rrf_k: int = RRF_K,
+    top_k: int = FUSED_TOP_K,
+) -> list[tuple[Chunk, float]]:
+    """Reciprocal Rank Fusion over any number of ranked chunk lists."""
+    chunk_scores: dict[tuple[str, int, int], tuple[Chunk, float]] = {}
+    for ranking in rankings:
+        for rank, chunk in enumerate(ranking, start=1):
+            key = (chunk.filename, chunk.page, chunk.chunk_id)
+            rrf = 1.0 / (rrf_k + rank)
+            if key not in chunk_scores:
+                chunk_scores[key] = (chunk, rrf)
+            else:
+                _, existing = chunk_scores[key]
+                chunk_scores[key] = (chunk, existing + rrf)
+    fused = sorted(chunk_scores.values(), key=lambda x: x[1], reverse=True)
+    return fused[:top_k]
+
+
 def rrf_fusion(
     index: BM25Index,
     standalone_query: str,
@@ -123,23 +143,35 @@ def rrf_fusion(
     rrf_k: int = RRF_K,
     fused_top_k: int = FUSED_TOP_K,
 ) -> list[tuple[Chunk, float]]:
-    """Run BM25 on the standalone query and each variant, fuse with Reciprocal Rank Fusion."""
+    """Run BM25 on the standalone query and each variant, fuse with RRF."""
     queries = [standalone_query] + [v for v in query_variants if v and v != standalone_query]
-    chunk_scores: dict[tuple[str, int, int], tuple[Chunk, float]] = {}
+    rankings = [
+        [chunk for chunk, _score in index.search(q, top_k=top_k_per_query)]
+        for q in queries
+    ]
+    return fuse_rankings(rankings, rrf_k=rrf_k, top_k=fused_top_k)
 
-    for q in queries:
-        results = index.search(q, top_k=top_k_per_query)
-        for rank, (chunk, _score) in enumerate(results, start=1):
-            key = (chunk.filename, chunk.page, chunk.chunk_id)
-            rrf = 1.0 / (rrf_k + rank)
-            if key not in chunk_scores:
-                chunk_scores[key] = (chunk, rrf)
-            else:
-                _, existing = chunk_scores[key]
-                chunk_scores[key] = (chunk, existing + rrf)
 
-    fused = sorted(chunk_scores.values(), key=lambda x: x[1], reverse=True)
-    return fused[:fused_top_k]
+def dense_ranking(
+    query_embedding: np.ndarray,
+    chunk_embeddings: np.ndarray,
+    chunks: list[Chunk],
+    top_k: int = BM25_TOP_K,
+) -> list[Chunk]:
+    """Cosine-similarity ranking for hybrid retrieval (embeddings are optional)."""
+    if (
+        chunk_embeddings is None
+        or len(chunk_embeddings) != len(chunks)
+        or len(chunks) == 0
+    ):
+        return []
+    query = np.asarray(query_embedding, dtype=np.float32)
+    matrix = np.asarray(chunk_embeddings, dtype=np.float32)
+    query_norm = np.linalg.norm(query) or 1.0
+    matrix_norms = np.linalg.norm(matrix, axis=1, keepdims=True) + 1e-9
+    sims = (matrix / matrix_norms) @ (query / query_norm)
+    order = np.argsort(-sims)[:top_k]
+    return [chunks[int(i)] for i in order if sims[i] > 0]
 
 def rerank(
     query: str,

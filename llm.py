@@ -274,3 +274,22 @@ def stream_answer(
     for part in stream:
         if part.choices and part.choices[0].delta.content:
             yield part.choices[0].delta.content
+
+
+def embed_texts(
+    api_key: str,
+    model: str,
+    texts: list[str],
+    base_url: str = OPENROUTER_BASE_URL,
+    batch_size: int = 64,
+) -> list[list[float]]:
+    """Embed texts with any OpenAI-compatible /embeddings endpoint."""
+    from openai import OpenAI
+
+    client = OpenAI(base_url=base_url, api_key=api_key)
+    vectors: list[list[float]] = []
+    for start in range(0, len(texts), batch_size):
+        batch = texts[start : start + batch_size]
+        response = client.embeddings.create(model=model, input=batch)
+        vectors.extend(item.embedding for item in response.data)
+    return vectors

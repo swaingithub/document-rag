@@ -1,6 +1,10 @@
+import numpy as np
+
 from retrieval import (
     BM25Index,
     Chunk,
+    dense_ranking,
+    fuse_rankings,
     rerank,
     rrf_fusion,
     select_summary_chunks,
@@ -54,6 +58,22 @@ def test_reranker_prefers_exact_phrase_and_coverage():
     candidates = [(chunks[0], 0.05), (chunks[1], 0.04)]
     out = rerank("Adam optimizer adaptive learning rates", candidates, 2)
     assert out[0][0].filename == "b.txt"
+
+
+def test_dense_ranking_by_cosine():
+    chunks = [Chunk("a", "a.txt", 1, 0), Chunk("b", "b.txt", 1, 0)]
+    embeddings = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    query = np.array([0.9, 0.1], dtype=np.float32)
+    ranked = dense_ranking(query, embeddings, chunks, top_k=2)
+    assert ranked[0].filename == "a.txt"
+
+
+def test_fuse_rankings_promotes_shared_chunk():
+    a = Chunk("a", "a.txt", 1, 0)
+    b = Chunk("b", "b.txt", 1, 0)
+    c = Chunk("c", "c.txt", 1, 0)
+    fused = fuse_rankings([[a, b], [b, c]])
+    assert fused[0][0].filename == "b.txt"
 
 
 def test_summary_selection_sorted_deduped_and_capped():

@@ -24,6 +24,7 @@ from pathlib import Path
 from datetime import datetime
 from urllib.parse import urldefrag, urljoin, urlparse
 
+import numpy as np
 import streamlit as st
 from docx import Document
 from pypdf import PdfReader
@@ -33,6 +34,7 @@ from llm import (
     PROVIDERS,
     SYSTEM_PROMPT,
     build_messages,
+    embed_texts,
     get_api_key,
     plan_query,
     rewrite_question,
@@ -41,6 +43,8 @@ from llm import (
 from retrieval import (
     BM25Index,
     Chunk,
+    dense_ranking,
+    fuse_rankings,
     rerank,
     rrf_fusion,
     select_summary_chunks,
@@ -549,6 +553,23 @@ def add_message(state: AppState, message: dict) -> None:
     persist_state()
 
 
+def update_embeddings(api_key: str, base_url: str, model: str) -> int:
+    """Embed any newly indexed chunks (enables dense hybrid retrieval)."""
+    state = get_state()
+    pending = state.chunks[state.embedded_chunks :]
+    if not pending:
+        return 0
+    vectors = embed_texts(api_key, model, [c.text for c in pending], base_url=base_url)
+    matrix = np.asarray(vectors, dtype=np.float32)
+    state.embeddings = (
+        matrix if state.embeddings is None else np.vstack([state.embeddings, matrix])
+    )
+    state.embedded_chunks = len(state.chunks)
+    state.embedding_model = model
+    persist_state()
+    return len(pending)
+
+
 def add_documents(files) -> tuple[int, list[str]]:
     state = get_state()
     known = {(c.filename, c.page, c.text) for c in state.chunks}
@@ -578,6 +599,9 @@ def reset_documents() -> None:
     state.chunks = []
     state.index = None
     state.messages = []
+    state.embeddings = None
+    state.embedded_chunks = 0
+    state.embedding_model = ""
 
 
 # ---------------------------------------------------------------------------
@@ -753,6 +777,35 @@ def main() -> None:
             key=f"api_key_{provider}",
             help=f"Optional if {preset['env']} is set in the environment.",
         )
+        embedding_model = st.text_input(
+            "Embedding model (optional)",
+            value=state.embedding_model,
+            key=f"embed_model_{provider}",
+            help="Enables hybrid (BM25 + dense) retrieval. Example: text-embedding-3-small.",
+        )
+        if st.button(
+            "Build embeddings",
+            icon=":material/scatter_plot:",
+            disabled=not (embedding_model.strip() and state.chunks),
+        ):
+            embed_key = (
+                get_api_key(api_key_input, preset["env"])
+                or get_secret(preset["env"])
+                or ("local" if preset["local"] else None)
+            )
+            if not embed_key:
+                st.error("Missing API key for embeddings.")
+            else:
+                try:
+                    with st.spinner("Embedding chunks ..."):
+                        made = update_embeddings(
+                            embed_key, base_url, embedding_model.strip()
+                        )
+                    st.success(
+                        f"Embedded {made} chunks." if made else "Embeddings are up to date."
+                    )
+                except Exception as exc:
+                    st.warning(f"Embedding failed; using BM25 only: {exc}")
         st.caption(
             "Works with any OpenAI-compatible API: OpenRouter, OpenAI, Groq, "
             "Together, DeepSeek, Mistral, Ollama, LM Studio, or a custom endpoint."
@@ -861,6 +914,7 @@ def main() -> None:
     # Local providers (Ollama, LM Studio) accept any non-empty key.
     effective_key = api_key or ("local" if preset["local"] else None)
     has_key = effective_key is not None
+    embed_model = (embedding_model or "").strip() or state.embedding_model
 
     # ---- Assistant turn ----
     with st.chat_message("assistant"):
@@ -954,6 +1008,32 @@ def main() -> None:
                     standalone_query,
                     query_variants,
                 )
+                # Optional dense half of hybrid retrieval.
+                if (
+                    state.embeddings is not None
+                    and len(state.embeddings) == len(state.chunks)
+                    and embed_model
+                    and has_key
+                ):
+                    try:
+                        query_vector = np.asarray(
+                            embed_texts(
+                                effective_key,
+                                embed_model,
+                                [standalone_query],
+                                base_url=base_url,
+                            )[0],
+                            dtype=np.float32,
+                        )
+                        dense = dense_ranking(
+                            query_vector, state.embeddings, state.chunks
+                        )
+                        if dense:
+                            fused = fuse_rankings(
+                                [[c for c, _ in fused], dense]
+                            )
+                    except Exception:
+                        pass
                 retrieved = rerank(standalone_query, fused)
                 latency_ms = (time.time() - t0) * 1000
 

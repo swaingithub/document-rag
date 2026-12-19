@@ -31,6 +31,29 @@ def test_roundtrip(tmp_path):
     assert loaded_state.index is not None
 
 
+def test_embeddings_roundtrip(tmp_path):
+    import numpy as np
+
+    path = tmp_path / "store.json"
+    chunks = [
+        Chunk("first text", "doc.pdf", 1, 0),
+        Chunk("second text", "doc.pdf", 2, 0),
+    ]
+    state = AppState(chunks=chunks, embedding_model="test-embed")
+    state.embeddings = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    state.embedded_chunks = 2
+
+    save_state(state, path=path)
+    loaded = load_state(path=path)
+
+    assert loaded is not None
+    loaded_state, _theme = loaded
+    assert loaded_state.embedding_model == "test-embed"
+    assert loaded_state.embeddings is not None
+    assert np.allclose(loaded_state.embeddings, state.embeddings)
+    assert loaded_state.embedded_chunks == 2
+
+
 def test_corrupt_store_is_ignored(tmp_path):
     path = tmp_path / "bad.json"
     path.write_text("{not json")

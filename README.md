@@ -14,7 +14,7 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 | Extraction | `pypdf`, `python-docx` | PDF page-by-page text, DOCX paragraphs/tables, plain TXT |
 | Web ingestion | stdlib `urllib` + `HTMLParser` | Fetch docs URLs, crawl same-path pages, section-aware chunks, SSRF guard, robots.txt |
 | Chunking | Custom word splitter | 350 words per chunk, 60-word overlap; tracks `filename`, `page`, `chunk_id`, `url`, `section` |
-| Retrieval | NumPy BM25 | Okapi BM25 + Multi-Query BM25 + Reciprocal Rank Fusion (RRF) |
+| Retrieval | NumPy BM25 | Okapi BM25 + Multi-Query BM25 + RRF + optional dense hybrid (embeddings) + lexical reranker |
 | Generation | OpenAI-compatible API | Works with OpenRouter, OpenAI, Groq, Together, DeepSeek, Mistral, Ollama, LM Studio, or any compatible endpoint |
 | Query Intelligence | Configured LLM | Typo normalization, follow-up/pronoun resolution, intent routing (`metadata` / `summary` / `qa`) |
 | Math rendering | Streamlit KaTeX | LaTeX is normalized (`\[..\]`, `[..]`, bare environments) and rendered properly |
@@ -27,6 +27,8 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 - **Documentation URLs**: index any public docs page (one per line); crawls up to 12 same-path pages, extracts headings and sections, and shows the source URL under each citation
 - **BM25 retrieval**: Top-K lexical search, no embeddings, no model downloads
 - **Multi-Query BM25 + RRF**: Query variants fused with Reciprocal Rank Fusion for better recall on conceptual questions
+- **Optional dense hybrid**: build embeddings from any OpenAI-compatible embeddings endpoint; dense and BM25 rankings are fused with RRF, then reranked
+- **Lexical reranker**: boosts exact phrases, query-term coverage and section/title matches at no model cost
 - **Rewrite fast-path**: self-contained first questions skip the rewrite LLM call (one less round-trip, fewer tokens)
 - **Retrieval evaluation**: `eval_retrieval.py` reports Hit@k and MRR on your own question set
 - **Intent routing**: `metadata` (file inventory, page counts), `summary` (opening + sampled chunks), `qa` (targeted questions)

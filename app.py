@@ -63,7 +63,7 @@ Rules:
 3. If the CONTEXT does not contain the answer, reply only with: {FALLBACK_ANSWER}
 4. If sources disagree, say so and cite both.
 
-Answer style (clean, scannable, Gemini-like):
+Answer style (clean and scannable):
 - Start directly with the answer in the first sentence. Never restate the question or add filler.
 - Use clean bullet points with **bold lead-ins** for key concepts, steps, or comparisons.
 - Use short, natural paragraphs (2-3 sentences max) and Markdown tables when comparing multiple items.
@@ -86,7 +86,7 @@ Respond ONLY with valid JSON, no markdown fences, no extra text."""
 ANIMATION_CSS = """
 <style>
 /* ============================================================
-   Gemini-inspired clean dark theme + crisp sans-serif prose
+   Clean dark theme + crisp sans-serif prose
    ============================================================ */
 .stApp {
   background: #131314;
@@ -288,7 +288,7 @@ html, body, [class*="css"] {
 }
 [data-testid^="stChatMessageAvatar"] { display: none !important; }
 
-/* Assistant prose: Gemini-style clean sans-serif */
+/* Assistant prose: clean sans-serif */
 [data-testid="stChatMessage"] .stMarkdown p,
 [data-testid="stChatMessage"] .stMarkdown li,
 [data-testid="stChatMessage"] .stMarkdown h1,

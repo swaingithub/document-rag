@@ -741,28 +741,28 @@ LIGHT_CSS = """
 /* ============================================================
    Light theme overrides
    ============================================================ */
-.stApp { background: #F7F7F5 !important; color: #1F2937 !important; }
-.app-title { color: #111827 !important; }
+.stApp { background: #F7F7F5 !important; color: #000000 !important; }
+.app-title { color: #000000 !important; }
 .app-subtitle { color: #6B7280 !important; }
-.empty-state { color: #374151 !important; }
+.empty-state { color: #000000 !important; }
 
 [data-testid="stSidebar"] {
   background: #F0EFEA !important;
   border-right: 1px solid #E5E3DE !important;
 }
-[data-testid="stSidebar"] * { color: #1F2937 !important; }
+[data-testid="stSidebar"] * { color: #000000 !important; }
 [data-testid="stSidebar"] h2,
 [data-testid="stSidebar"] h3 { color: #6B7280 !important; }
 
 .stButton > button {
   background: #FFFFFF !important;
   border: 1px solid #D1D5DB !important;
-  color: #111827 !important;
+  color: #000000 !important;
 }
 .stButton > button:hover {
   background: #F3F4F6 !important;
   border-color: #9CA3AF !important;
-  color: #111827 !important;
+  color: #000000 !important;
 }
 .stButton > button[kind="primary"] {
   background: #2563EB !important;
@@ -787,11 +787,11 @@ LIGHT_CSS = """
 [data-testid="stSidebar"] [data-testid="stBaseButton-primary"]:disabled {
   background: #F3F4F6 !important;
   border-color: #E5E7EB !important;
-  color: #6B7280 !important;
+  color: #000000 !important;
 }
 [data-testid="stBaseButton-primary"]:disabled *,
 [data-testid="stSidebar"] [data-testid="stBaseButton-primary"]:disabled * {
-  color: #6B7280 !important;
+  color: #000000 !important;
 }
 
 [data-testid="stTextInputRootElement"],
@@ -803,7 +803,7 @@ LIGHT_CSS = """
 [data-testid="stTextAreaRootElement"]:focus-within {
   border-color: #2563EB !important;
 }
-.stTextInput input, .stTextArea textarea { color: #111827 !important; }
+.stTextInput input, .stTextArea textarea { color: #000000 !important; }
 .stTextInput input::placeholder,
 .stTextArea textarea::placeholder,
 [data-testid="stChatInput"] textarea::placeholder {
@@ -813,7 +813,7 @@ LIGHT_CSS = """
 hr { border-color: #E5E7EB !important; }
 [data-testid="stAlert"] {
   background: #FFFFFF !important;
-  color: #111827 !important;
+  color: #000000 !important;
   border: 1px solid #E5E7EB !important;
 }
 
@@ -826,38 +826,38 @@ hr { border-color: #E5E7EB !important; }
 .stAlert, .stSuccess, .stWarning, .stError {
   background: #FFFFFF !important;
   border: 1px solid #E5E7EB !important;
-  color: #111827 !important;
+  color: #000000 !important;
 }
 
 [data-testid="stChatMessage"] .stMarkdown p,
 [data-testid="stChatMessage"] .stMarkdown li,
 [data-testid="stChatMessage"] .stMarkdown h1,
 [data-testid="stChatMessage"] .stMarkdown h2,
-[data-testid="stChatMessage"] .stMarkdown h3 { color: #1F2937 !important; }
+[data-testid="stChatMessage"] .stMarkdown h3 { color: #000000 !important; }
 [data-testid="stChatMessage"] .stMarkdown h3 { color: #1D4ED8 !important; }
-[data-testid="stChatMessage"] .stMarkdown strong { color: #111827 !important; }
+[data-testid="stChatMessage"] .stMarkdown strong { color: #000000 !important; }
 [data-testid="stChatMessage"] .stMarkdown th,
 [data-testid="stChatMessage"] .stMarkdown td { border-color: #E5E7EB !important; }
 
 .user-bubble {
   background: #FFFFFF !important;
   border: 1px solid #E5E7EB !important;
-  color: #111827 !important;
+  color: #000000 !important;
 }
 
 .ts-caption { color: #9CA3AF !important; }
 
 [data-testid="stExpander"] summary { color: #6B7280 !important; }
-[data-testid="stExpander"] summary:hover { color: #111827 !important; }
+[data-testid="stExpander"] summary:hover { color: #000000 !important; }
 
 .source-card {
   background: #FFFFFF !important;
   border: 1px solid #E5E7EB !important;
 }
 .source-card:hover { border-color: #BFDBFE !important; background: #FAFAF9 !important; }
-.source-head { color: #111827 !important; }
+.source-head { color: #000000 !important; }
 .source-score, .source-url { color: #9CA3AF !important; }
-.source-text { color: #4B5563 !important; }
+.source-text { color: #000000 !important; }
 .page-badge {
   background: #F3F4F6 !important;
   border: 1px solid #E5E7EB !important;
@@ -879,22 +879,22 @@ hr { border-color: #E5E7EB !important; }
   border: 1px solid #D1D5DB !important;
 }
 [data-testid="stChatInput"]:focus-within { border-color: #2563EB !important; }
-[data-testid="stChatInput"] textarea { color: #111827 !important; }
+[data-testid="stChatInput"] textarea { color: #000000 !important; }
 [data-testid="stChatInputSubmitButton"] {
   background: #2563EB !important;
   color: #FFFFFF !important;
 }
 
 .action-btn { color: #6B7280 !important; }
-.action-btn:hover { color: #111827 !important; background: #F3F4F6 !important; }
+.action-btn:hover { color: #000000 !important; background: #F3F4F6 !important; }
 
-.doc-item { color: #374151 !important; border-bottom: 1px solid #E5E7EB !important; }
+.doc-item { color: #000000 !important; border-bottom: 1px solid #E5E7EB !important; }
 .doc-count { color: #9CA3AF !important; }
 
 .stDivider > div { border-color: #E5E7EB !important; }
 
 .kpi-row { color: #6B7280 !important; }
-.kpi-row b { color: #111827 !important; }
+.kpi-row b { color: #000000 !important; }
 .kpi-sep { color: #D1D5DB !important; }
 
 [class*="st-key-answer_scroll_"] .stButton {
@@ -916,7 +916,7 @@ hr { border-color: #E5E7EB !important; }
 [data-testid="stBaseButton-tertiary"] {
   background: #FFFFFF !important;
   border-color: #D1D5DB !important;
-  color: #111827 !important;
+  color: #000000 !important;
 }
 [data-testid="stBaseButton-secondary"]:hover,
 [data-testid="stBaseButton-minimal"]:hover,
@@ -931,34 +931,34 @@ hr { border-color: #E5E7EB !important; }
 [data-testid="stSelectbox"] [role="combobox"] {
   background: #FFFFFF !important;
   border: 1px solid #D1D5DB !important;
-  color: #111827 !important;
+  color: #000000 !important;
 }
 [data-testid="stSelectbox"] [role="group"]:focus-within {
   border-color: #2563EB !important;
 }
 [data-testid="stSelectbox"] input,
 [data-testid="stSelectbox"] [role="combobox"] {
-  color: #111827 !important;
+  color: #000000 !important;
 }
 [role="listbox"] {
   background: #FFFFFF !important;
   border: 1px solid #E5E7EB !important;
-  color: #111827 !important;
+  color: #000000 !important;
 }
 [role="option"] {
   background: #FFFFFF !important;
-  color: #111827 !important;
+  color: #000000 !important;
 }
 [role="option"]:hover,
 [role="option"][aria-selected="true"] {
   background: #F3F4F6 !important;
-  color: #111827 !important;
+  color: #000000 !important;
 }
 
 /* Tooltips */
 [role="tooltip"] {
   background: #FFFFFF !important;
-  color: #111827 !important;
+  color: #000000 !important;
   border: 1px solid #E5E7EB !important;
 }
 </style>

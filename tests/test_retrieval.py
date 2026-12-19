@@ -11,6 +11,10 @@ def make_chunks():
     ]
 
 
+def test_tokenize_normalizes_plurals():
+    assert app.tokenize("meals expenses policies") == ["meal", "expense", "policy"]
+
+
 def test_bm25_ranks_matching_chunk_first():
     index = BM25Index.build(make_chunks())
     hits = index.search("alpha", top_k=4)

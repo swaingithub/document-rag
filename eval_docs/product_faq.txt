@@ -1,0 +1,7 @@
+Acme Docs Product FAQ
+
+Pricing: Starter is free; Pro is 19 USD per month; Enterprise is custom.
+Refunds: annual plans can be refunded within 30 days of purchase.
+Support: support is available Monday to Friday, 9am to 6pm US Eastern time.
+API limits: the free tier allows 60 requests per minute and 10,000 requests per day.
+Data retention: deleted documents are purged after 30 days.

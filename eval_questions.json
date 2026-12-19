@@ -1,0 +1,16 @@
+[
+  {"question": "How many paid leave days do employees get?", "expected_file": "handbook.txt"},
+  {"question": "What is the daily meal expense limit?", "expected_file": "handbook.txt"},
+  {"question": "How many days per week can employees work remotely?", "expected_file": "handbook.txt"},
+  {"question": "How often must passwords be rotated?", "expected_file": "handbook.txt"},
+  {"question": "How much is the laptop budget?", "expected_file": "handbook.txt"},
+  {"question": "How much does the Pro plan cost?", "expected_file": "product_faq.txt"},
+  {"question": "What is the refund window for annual plans?", "expected_file": "product_faq.txt"},
+  {"question": "When is support available?", "expected_file": "product_faq.txt"},
+  {"question": "What is the free tier API rate limit?", "expected_file": "product_faq.txt"},
+  {"question": "How long are deleted documents retained?", "expected_file": "product_faq.txt"},
+  {"question": "How does the Adam optimizer adapt learning rates?", "expected_file": "dataset_notes.txt"},
+  {"question": "What is a Gaussian mixture model?", "expected_file": "dataset_notes.txt"},
+  {"question": "What does PCA maximize?", "expected_file": "dataset_notes.txt"},
+  {"question": "What does a support vector machine find?", "expected_file": "dataset_notes.txt"}
+]

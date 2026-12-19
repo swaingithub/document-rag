@@ -1,5 +1,7 @@
 # Lightweight Document Q&A (RAG)
 
+[![tests](https://github.com/swaingithub/document-rag/actions/workflows/tests.yml/badge.svg)](https://github.com/swaingithub/document-rag/actions/workflows/tests.yml)
+
 Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, ask questions in plain English, and get grounded answers with inline `[Filename, Page X]` citations — all running locally with no GPU, no PyTorch, and no local model downloads.
 
 **Live app:** https://document-rag-app.streamlit.app/
@@ -123,6 +125,29 @@ python eval_retrieval.py --docs ./docs --questions eval_questions.json --k 4
 ```
 
 `expected_page` is optional. The script prints per-question hit/rank and a final **Hit@k** and **MRR** summary.
+
+Current result on the included 14-question set (`eval_docs/` + `eval_questions.json`):
+
+```
+Hit@4: 1.00   MRR: 1.00
+```
+
+This is a small sanity set, not a benchmark. Swapping in your own documents gives a meaningful number.
+
+## Design Decisions
+
+- **BM25 before embeddings** — zero model downloads, deterministic, strong on exact terminology. `rrf_fusion()` is the seam where hybrid retrieval can be added later.
+- **Multi-query + RRF** — rank fusion needs no score normalization and is robust across query variants.
+- **Chunk sizes** — 350/60 words for files keeps sections coherent; 220/40 for web docs trades context for precision and fewer prompt tokens.
+- **Page/section metadata** — every citation stays verifiable, and source cards show the URL and section.
+- **Strict grounding** — the prompt forbids outside knowledge, and the app enforces the exact fallback sentence.
+- **Intent routing** — metadata and summary questions bypass BM25 because they need structure, not keyword luck.
+- **Rewrite fast-path** — self-contained first questions skip the rewrite LLM call.
+- **Safety** — public http(s) only, private-IP blocking, redirect validation, `robots.txt`, 2 MB/page, and page caps.
+- **Persistence** — local JSON store; credentials are never written.
+
+### Scale plan
+For 10k documents and 100 users: move chunks to a vector store (Chroma/pgvector), queue URL crawls, cache rewrites, rate-limit per user, add tracing/metrics, and run the UI stateless behind a shared store.
 
 ## Development
 

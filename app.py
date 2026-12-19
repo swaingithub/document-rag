@@ -1145,9 +1145,18 @@ STOPWORDS = frozenset(
 CITATION_RE = re.compile(r"\[\s*([^\[\]]+?)\s*,\s*Page\s*(\d+)\s*\]")
 
 
+def _stem(token: str) -> str:
+    """Light plural normalization so 'meals' matches 'meal' and 'policies' 'policy'."""
+    if len(token) > 4 and token.endswith("ies"):
+        return token[:-3] + "y"
+    if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
+        return token[:-1]
+    return token
+
+
 def tokenize(text: str) -> list[str]:
     return [
-        token
+        _stem(token)
         for token in TOKEN_PATTERN.findall(text.lower())
         if token not in STOPWORDS
     ]

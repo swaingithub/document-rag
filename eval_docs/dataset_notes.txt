@@ -1,0 +1,9 @@
+Machine Learning Notes
+
+Adam optimizer: Adam keeps exponential moving averages of the gradient (first moment) and squared gradient (second moment), and divides the update by the square root of the second moment, which gives each parameter an adaptive learning rate. Bias correction is applied early in training.
+
+Gaussian mixture models: a GMM represents a distribution as a weighted sum of Gaussian components, fitted with expectation maximization.
+
+PCA: principal component analysis projects data onto orthogonal directions that maximize explained variance; it is often used for dimensionality reduction and visualization.
+
+SVM: a support vector machine finds the maximum-margin separating hyperplane and can use kernels for non-linear boundaries.

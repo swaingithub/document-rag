@@ -10,7 +10,6 @@ Run:  streamlit run app.py
 
 from __future__ import annotations
 
-import base64
 import html
 import io
 import ipaddress
@@ -21,6 +20,8 @@ import socket
 import time
 import urllib.request
 import urllib.robotparser
+import uuid
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
@@ -107,7 +108,11 @@ BM25_B = 0.75
 # Web documentation ingestion
 FETCH_TIMEOUT = 10
 MAX_PAGE_BYTES = 2_000_000
-MAX_CRAWL_PAGES = 12
+MAX_CRAWL_PAGES = 30
+MAX_SITEMAP_URLS = 300
+WEB_CHUNK_WORDS = 220
+WEB_CHUNK_OVERLAP = 40
+CRAWL_DELAY = 0.15
 USER_AGENT = "DocumentQA/1.0 (+local RAG app)"
 
 FALLBACK_ANSWER = "I could not find the answer to that in the uploaded documents."
@@ -951,13 +956,18 @@ def chunk_words(words: list[str], size: int, overlap: int) -> list[list[str]]:
     return [words[start : start + size] for start in range(0, len(words), step) if words[start : start + size]]
 
 
-def chunk_pages(pages: list[tuple[int, str]], filename: str) -> list[Chunk]:
+def chunk_pages(
+    pages: list[tuple[int, str]],
+    filename: str,
+    size: int = CHUNK_WORDS,
+    overlap: int = CHUNK_OVERLAP_WORDS,
+) -> list[Chunk]:
     chunks: list[Chunk] = []
     for page_number, text in pages:
         words = text.split()
         if not words:
             continue
-        for idx, piece in enumerate(chunk_words(words, CHUNK_WORDS, CHUNK_OVERLAP_WORDS)):
+        for idx, piece in enumerate(chunk_words(words, size, overlap)):
             body = " ".join(piece).strip()
             if body:
                 chunks.append(
@@ -1132,18 +1142,56 @@ def _store_chunk(state: "AppState", known: set, chunk: Chunk) -> int:
     return 1
 
 
+def discover_sitemap_urls(
+    origin: str, prefix: str, allow_private: bool = False
+) -> list[str]:
+    """Find docs pages under a path using /sitemap.xml (one index level)."""
+    found: list[str] = []
+    pending = [f"{origin}/sitemap.xml"]
+    seen_maps: set[str] = set()
+
+    while pending and len(seen_maps) < 4 and len(found) < MAX_SITEMAP_URLS:
+        sitemap_url = pending.pop(0)
+        if sitemap_url in seen_maps:
+            continue
+        seen_maps.add(sitemap_url)
+        try:
+            _, _ctype, data = fetch_url(sitemap_url, allow_private=allow_private)
+            root = ET.fromstring(data.decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+        locs = [
+            el.text.strip()
+            for el in root.iter()
+            if el.tag.endswith("loc") and el.text
+        ]
+        if root.tag.endswith("sitemapindex"):
+            pending.extend(locs[:3])
+        else:
+            for loc in locs:
+                if urlparse(loc).path.startswith(prefix):
+                    found.append(loc)
+                if len(found) >= MAX_SITEMAP_URLS:
+                    break
+    return found
+
+
 def index_urls(
     urls: list[str],
     max_pages: int = MAX_CRAWL_PAGES,
     allow_private: bool = False,
 ) -> tuple[int, list[str]]:
-    """Fetch documentation URLs, crawl same-path links, and index sections."""
+    """Fetch documentation URLs, crawl their docs scope, and index sections.
+
+    Coverage comes from the seed page, its sitemap and same-scope links.
+    Web chunks are smaller than file chunks to keep prompt tokens low.
+    """
     state = get_state()
     known = {(c.url or c.filename, c.page, c.text) for c in state.chunks}
     added = 0
     errors: list[str] = []
     queue: list[str] = []
-    prefixes: list[tuple[str, str]] = []
+    scopes: list[tuple[str, str, str]] = []  # scheme, netloc, path prefix
 
     for raw in urls:
         url = raw.strip()
@@ -1152,10 +1200,25 @@ def index_urls(
         if not url.startswith(("http://", "https://")):
             errors.append(f"{url}: only http/https URLs are supported")
             continue
-        queue.append(url)
         parsed = urlparse(url)
-        prefix = parsed.path.rsplit("/", 1)[0] + "/" if "/" in parsed.path else "/"
-        prefixes.append((parsed.netloc, prefix))
+        segments = [s for s in parsed.path.split("/") if s]
+        if parsed.path.endswith("/"):
+            prefix = parsed.path
+        elif len(segments) >= 2:
+            # /3/library/json.html -> /3/ ; /docs/guide/intro -> /docs/
+            prefix = f"/{segments[0]}/"
+        else:
+            prefix = "/"
+        scopes.append((parsed.scheme, parsed.netloc, prefix))
+        queue.append(url)
+
+    # Sitemaps widen coverage without blindly following every link.
+    for scheme, netloc, prefix in scopes:
+        for page in discover_sitemap_urls(
+            f"{scheme}://{netloc}", prefix, allow_private=allow_private
+        ):
+            if page not in queue:
+                queue.append(page)
 
     visited: set[str] = set()
     while queue and len(visited) < max_pages:
@@ -1169,6 +1232,7 @@ def index_urls(
         if not robots_allowed(url):
             errors.append(f"{url}: blocked by robots.txt")
             continue
+        time.sleep(CRAWL_DELAY)  # be polite to the docs server
         try:
             final_url, content_type, data = fetch_url(url, allow_private=allow_private)
         except Exception as exc:
@@ -1189,8 +1253,13 @@ def index_urls(
             label = source_label(final_url, parser.title)
 
             for section_idx, (heading, body) in enumerate(parser.sections, start=1):
+                if len(body.split()) < 5:
+                    continue  # skip nav / stub sections
                 for chunk in chunk_pages(
-                    [(section_idx, f"{heading}\n{body}")], label
+                    [(section_idx, f"{heading}\n{body}")],
+                    label,
+                    size=WEB_CHUNK_WORDS,
+                    overlap=WEB_CHUNK_OVERLAP,
                 ):
                     chunk.url = final_url
                     chunk.section = heading
@@ -1202,12 +1271,13 @@ def index_urls(
                     if link in visited or link in queue:
                         continue
                     parsed_link = urlparse(link)
-                    if parsed_link.scheme not in ("http", "https"):
+                    if parsed_link.scheme not in ("http", "https") or parsed_link.query:
                         continue
                     if any(
-                        parsed_link.netloc == netloc
+                        parsed_link.scheme == scheme
+                        and parsed_link.netloc == netloc
                         and parsed_link.path.startswith(prefix)
-                        for netloc, prefix in prefixes
+                        for scheme, netloc, prefix in scopes
                     ):
                         queue.append(link)
 
@@ -1218,12 +1288,17 @@ def index_urls(
                     chunk.url = final_url
                     added += _store_chunk(state, known, chunk)
 
-        else:
+        elif "text/plain" in content_type or suffix in (".txt", ".md", ".rst", ".text"):
             name = urlparse(final_url).path.rsplit("/", 1)[-1] or final_url
             text = data.decode("utf-8", errors="replace")
             for chunk in chunk_pages([(1, text)], name):
                 chunk.url = final_url
                 added += _store_chunk(state, known, chunk)
+
+        else:
+            errors.append(
+                f"{url}: skipped unsupported content type ({content_type or 'unknown'})"
+            )
 
     if added:
         state.index = BM25Index.build(state.chunks)
@@ -1368,7 +1443,10 @@ def build_meta_header(chunks: list[Chunk]) -> str:
     file_pages: dict[str, int] = {}
     for c in chunks:
         file_pages[c.filename] = max(file_pages.get(c.filename, 0), c.page)
-    files = ", ".join(f"{name} ({pages} pages)" for name, pages in file_pages.items())
+    items = list(file_pages.items())
+    files = ", ".join(f"{name} ({pages} pages)" for name, pages in items[:10])
+    if len(items) > 10:
+        files += f", and {len(items) - 10} more sources"
     return f"Indexed sources: {files}.\n\n"
 
 
@@ -1511,30 +1589,45 @@ SPARKLE_SVG = (
 
 
 def render_copy_button(text: str) -> None:
-    """A clipboard button that works without a custom component.
+    """Clipboard button whose script runs in the main document.
 
-    The text is base64-encoded so it is safe inside the HTML attribute; the
-    inline handler copies it with the Clipboard API and falls back to
-    execCommand for older browsers.
+    st.html(unsafe_allow_javascript=True) executes the handler in the app's
+    own page, so the Clipboard API works with a real user gesture and has an
+    execCommand fallback for restricted contexts.
     """
-    payload = base64.b64encode(text.encode("utf-8")).decode("ascii")
-    check_svg_attr = html.escape(CHECK_SVG, quote=True)
-    copy_js = (
-        "var b=this;"
-        "var t=new TextDecoder().decode(Uint8Array.from(atob('{payload}'),"
-        "function(c){{return c.charCodeAt(0)}}));"
-        "function ok(){{b.innerHTML='{check}';b.title='Copied'}}"
-        "function fb(){{var a=document.createElement('textarea');a.value=t;"
-        "a.style.position='fixed';a.style.opacity='0';document.body.appendChild(a);"
-        "a.focus();a.select();"
-        "try{{document.execCommand('copy');ok()}}catch(e){{}}a.remove()}}"
-        "if(navigator.clipboard){{navigator.clipboard.writeText(t).then(ok).catch(fb)}}"
-        "else{{fb()}}"
-    ).format(payload=payload, check=check_svg_attr)
-    st.markdown(
-        f'<button class="action-btn" title="Copy answer" '
-        f'onclick="{copy_js}">{COPY_SVG}</button>',
-        unsafe_allow_html=True,
+    text_js = json.dumps(text).replace("<", "\\u003c")
+    check_js = json.dumps(CHECK_SVG).replace("<", "\\u003c")
+    uid = f"copy-{uuid.uuid4().hex[:8]}"
+    st.html(
+        f"""
+        <button id="{uid}" class="action-btn" title="Copy answer">{COPY_SVG}</button>
+        <script>
+          const btn = document.getElementById('{uid}');
+          const text = {text_js};
+          const check = {check_js};
+          btn.addEventListener('click', async () => {{
+            let copied = false;
+            try {{
+              await navigator.clipboard.writeText(text);
+              copied = true;
+            }} catch (err) {{
+              const area = document.createElement('textarea');
+              area.value = text;
+              area.style.position = 'fixed';
+              area.style.opacity = '0';
+              document.body.appendChild(area);
+              area.select();
+              try {{ copied = document.execCommand('copy'); }} catch (e) {{}}
+              area.remove();
+            }}
+            if (copied) {{
+              btn.innerHTML = check;
+              btn.title = 'Copied';
+            }}
+          }});
+        </script>
+        """,
+        unsafe_allow_javascript=True,
     )
 
 
@@ -1595,18 +1688,29 @@ def main() -> None:
             height=80,
             label_visibility="collapsed",
         )
+        max_pages = st.selectbox(
+            "Max pages per URL",
+            [10, 25, 50, 100],
+            index=1,
+            help="Crawls the docs scope discovered from the seed URL, sitemap and links.",
+        )
         if st.button(
             "Index URLs",
             icon=":material/link:",
             disabled=not url_input.strip(),
         ):
             with st.spinner("Fetching documentation ..."):
-                added, errors = index_urls(url_input.splitlines())
+                added, errors = index_urls(
+                    url_input.splitlines(), max_pages=max_pages
+                )
             for error in errors:
                 st.error(error)
             if added:
                 st.success(f"Indexed {added} chunks from URLs.")
-        st.caption("Crawls up to 12 pages under the same docs path.")
+        st.caption(
+            "Uses the docs sitemap and same-scope links, honours robots.txt, "
+            "and indexes compact section chunks."
+        )
 
         if state.chunks:
             file_counts: dict[str, int] = {}

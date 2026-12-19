@@ -24,6 +24,8 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 - **Documentation URLs**: index any public docs page (one per line); crawls up to 12 same-path pages, extracts headings and sections, and shows the source URL under each citation
 - **BM25 retrieval**: Top-K lexical search, no embeddings, no model downloads
 - **Multi-Query BM25 + RRF**: Query variants fused with Reciprocal Rank Fusion for better recall on conceptual questions
+- **Rewrite fast-path**: self-contained first questions skip the rewrite LLM call (one less round-trip, fewer tokens)
+- **Retrieval evaluation**: `eval_retrieval.py` reports Hit@k and MRR on your own question set
 - **Intent routing**: `metadata` (file inventory, page counts), `summary` (opening + sampled chunks), `qa` (targeted questions)
 - **Strict grounding**: Answers only from retrieved chunks; the exact fallback sentence is enforced when the model refuses
 - **Inline citations**: `[Filename, Page X]` styled as monospace badges after every claim
@@ -98,6 +100,28 @@ Docs URL → Fetch + crawl (urllib) → sections ────────┤
 | "Summarize this document" | `summary` | Opening + sampled chunks across the document |
 | "How does the Adam optimizer update learning rates?" | `qa` | Multi-Query BM25 + RRF; grounded refusal if not in docs |
 | "Explain the second one" (follow-up) | `qa` | Query rewriter resolves "the second one" using chat history |
+
+## Evaluation
+
+Measure retrieval quality without calling an LLM:
+
+```bash
+# built-in demo
+python eval_retrieval.py --demo
+
+# your documents + questions
+python eval_retrieval.py --docs ./docs --questions eval_questions.json --k 4
+```
+
+`eval_questions.json`:
+```json
+[
+  {"question": "How many leave days?", "expected_file": "handbook.pdf", "expected_page": 12},
+  {"question": "What is the expense limit?", "expected_file": "handbook.pdf"}
+]
+```
+
+`expected_page` is optional. The script prints per-question hit/rank and a final **Hit@k** and **MRR** summary.
 
 ## Requirements
 

@@ -10,6 +10,7 @@ Run:  streamlit run app.py
 
 from __future__ import annotations
 
+import difflib
 import html
 import io
 import ipaddress
@@ -1733,6 +1734,74 @@ def stream_answer(
             yield part.choices[0].delta.content
 
 
+FOLLOWUP_RE = re.compile(
+    r"\b(it|its|they|them|those|these|that one|this one|the (first|second|third|last) one|above|previous|earlier)\b",
+    re.IGNORECASE,
+)
+SUMMARY_WORDS = ("summarize", "summary", "overview", "tldr")
+METADATA_WORDS = ("page", "pages", "file", "files", "chunk", "chunks", "document", "documents")
+METADATA_CUES = ("how many", "count", "total", "indexed", "uploaded", "which file")
+
+
+def heuristic_intent(question: str) -> str:
+    """Cheap intent detection with typo tolerance (used to skip an LLM call)."""
+    q = question.lower()
+    words = re.findall(r"[a-z]+", q)
+
+    def has(word: str) -> bool:
+        return word in words or bool(
+            difflib.get_close_matches(word, words, n=1, cutoff=0.82)
+        )
+
+    if (
+        any(has(word) for word in SUMMARY_WORDS)
+        or "what is this about" in q
+        or "key topics" in q
+        or "main topics" in q
+    ):
+        return "summary"
+    if any(word in q for word in METADATA_WORDS) and any(cue in q for cue in METADATA_CUES):
+        return "metadata"
+    return "qa"
+
+
+def cheap_query_variants(question: str) -> list[str]:
+    """Two BM25 queries for RRF without paying for an LLM rewrite."""
+    variants = [question.strip()]
+    keywords = " ".join(tokenize(question))
+    if keywords and keywords.lower() != question.strip().lower():
+        variants.append(keywords)
+    return variants
+
+
+def plan_query(
+    question: str, history: list[dict], index: BM25Index
+) -> dict | None:
+    """Return a rewrite-free plan when the question is already self-contained."""
+    if history:
+        return None
+
+    intent = heuristic_intent(question)
+    if intent != "qa":
+        # Summary/metadata branches don't use the search query.
+        return {"standalone_query": question, "intent": intent, "query_variants": [question]}
+
+    if len(question.split()) < 5 or FOLLOWUP_RE.search(question):
+        return None
+
+    # Many unknown terms usually means a typo: let the LLM normalize them.
+    terms = tokenize(question)
+    unknown = sum(1 for term in terms if term not in index.idf)
+    if terms and unknown / len(terms) > 0.3:
+        return None
+
+    return {
+        "standalone_query": question,
+        "intent": "qa",
+        "query_variants": cheap_query_variants(question),
+    }
+
+
 def rewrite_question(
     question: str,
     history: list[dict],
@@ -2264,11 +2333,16 @@ def main() -> None:
         latency_ms = 0.0
 
         try:
-            # ---- Step 1: query rewrite ----
-            set_activity("Rewriting query", "resolving pronouns & typos")
-            rewrite = rewrite_question(
-                question, state.messages[:-1], effective_key, model, base_url
-            )
+            # ---- Step 1: query rewrite (skipped when already self-contained) ----
+            planned = plan_query(question, state.messages[:-1], state.index)
+            if planned is not None:
+                rewrite = planned
+                set_activity("Query ready", f"intent: {rewrite['intent']} · no rewrite needed")
+            else:
+                set_activity("Rewriting query", "resolving pronouns & typos")
+                rewrite = rewrite_question(
+                    question, state.messages[:-1], effective_key, model, base_url
+                )
             standalone_query = rewrite["standalone_query"]
             intent = rewrite["intent"]
             query_variants = rewrite["query_variants"]

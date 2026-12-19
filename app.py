@@ -972,6 +972,32 @@ hr { border-color: #E5E7EB !important; }
   color: #000000 !important;
   border: 1px solid #E5E7EB !important;
 }
+
+/* Loading spinner: dark on the light theme */
+[data-testid="stSpinner"],
+[data-testid="stSpinnerIcon"] {
+  color: #000000 !important;
+}
+[data-testid="stSpinnerIcon"] * {
+  stroke: #000000 !important;
+  fill: #000000 !important;
+}
+
+/* Selected file chips: light surface, no white ring around remove */
+[data-testid="stFileChip"] {
+  background: #FFFFFF !important;
+  border: 1px solid #E5E7EB !important;
+  color: #000000 !important;
+}
+[data-testid="stFileChip"] * { color: #000000 !important; }
+[data-testid="stFileChip"] > div:first-child { color: #6B7280 !important; }
+[data-testid="stFileChipDeleteBtn"] button,
+[data-testid="stFileChipDeleteBtn"] svg {
+  background: transparent !important;
+  border: none !important;
+  color: #6B7280 !important;
+  fill: #6B7280 !important;
+}
 </style>
 """
 

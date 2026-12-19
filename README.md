@@ -32,7 +32,9 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 - **Follow-up awareness**: Query rewriter resolves pronouns and references across chat turns
 - **Answer style**: direct lead sentence, scannable bullets, tables for comparisons, at most 2-3 headings
 - **Copy answer**: one-click copy of the latest response
-- **Dark UI**: clean sans-serif, light-blue accent, compact spacing, hidden Streamlit chrome
+- **Light/dark theme**: sidebar toggle with a full light palette
+- **Long-answer reader**: long answers scroll in a fixed-height area with a sticky Show less / Show more control
+- **Clean UI**: sans-serif prose, light-blue accent, compact spacing, hidden Streamlit chrome
 
 ## Quick Start
 

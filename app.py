@@ -696,6 +696,183 @@ html, body, [class*="css"] {
 [data-testid="stFileUploaderDropzone"]:focus-within {
   border-color: #3C4043 !important;
 }
+
+/* Long-answer scroll area with a sticky "Show less" control */
+[class*="st-key-answer_scroll_"] {
+  border: none !important;
+}
+[class*="st-key-answer_scroll_"] .stButton {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  padding-top: 10px;
+  background: linear-gradient(180deg, rgba(19, 19, 20, 0), #131314 45%);
+}
+[class*="st-key-answer_scroll_"] .stButton > button {
+  width: auto !important;
+  margin: 0 auto !important;
+  display: flex !important;
+}
+
+/* Professional code blocks */
+[data-testid="stChatMessage"] .stMarkdown pre {
+  background: #0F1113 !important;
+  border: 1px solid #2A2D35 !important;
+  border-radius: 10px !important;
+  padding: 12px 14px !important;
+  overflow-x: auto !important;
+  font-size: 0.82rem !important;
+  line-height: 1.5 !important;
+}
+[data-testid="stChatMessage"] .stMarkdown pre code {
+  background: transparent !important;
+  border: none !important;
+  padding: 0 !important;
+  font-size: 0.82rem !important;
+}
+</style>
+"""
+
+# ---------------------------------------------------------------------------
+# Light theme overrides
+# ---------------------------------------------------------------------------
+LIGHT_CSS = """
+<style>
+/* ============================================================
+   Light theme overrides
+   ============================================================ */
+.stApp { background: #F7F7F5 !important; color: #1F2937 !important; }
+.app-title { color: #111827 !important; }
+.app-subtitle { color: #6B7280 !important; }
+.empty-state { color: #374151 !important; }
+
+[data-testid="stSidebar"] {
+  background: #F0EFEA !important;
+  border-right: 1px solid #E5E3DE !important;
+}
+[data-testid="stSidebar"] * { color: #1F2937 !important; }
+[data-testid="stSidebar"] h2,
+[data-testid="stSidebar"] h3 { color: #6B7280 !important; }
+
+.stButton > button {
+  background: #FFFFFF !important;
+  border: 1px solid #D1D5DB !important;
+  color: #111827 !important;
+}
+.stButton > button:hover {
+  background: #F3F4F6 !important;
+  border-color: #9CA3AF !important;
+  color: #111827 !important;
+}
+.stButton > button[kind="primary"] {
+  background: #2563EB !important;
+  border-color: #2563EB !important;
+  color: #FFFFFF !important;
+}
+.stButton > button[kind="primary"]:hover {
+  background: #1D4ED8 !important;
+  border-color: #1D4ED8 !important;
+}
+
+[data-testid="stTextInputRootElement"],
+[data-testid="stTextAreaRootElement"] {
+  background: #FFFFFF !important;
+  border: 1px solid #D1D5DB !important;
+}
+[data-testid="stTextInputRootElement"]:focus-within,
+[data-testid="stTextAreaRootElement"]:focus-within {
+  border-color: #2563EB !important;
+}
+.stTextInput input, .stTextArea textarea { color: #111827 !important; }
+
+[data-testid="stFileUploaderDropzone"] {
+  background: #FFFFFF !important;
+  border: 1px dashed #D1D5DB !important;
+}
+[data-testid="stFileChip"] > div:first-child { color: #6B7280 !important; }
+
+.stAlert, .stSuccess, .stWarning, .stError {
+  background: #FFFFFF !important;
+  border: 1px solid #E5E7EB !important;
+  color: #111827 !important;
+}
+
+[data-testid="stChatMessage"] .stMarkdown p,
+[data-testid="stChatMessage"] .stMarkdown li,
+[data-testid="stChatMessage"] .stMarkdown h1,
+[data-testid="stChatMessage"] .stMarkdown h2,
+[data-testid="stChatMessage"] .stMarkdown h3 { color: #1F2937 !important; }
+[data-testid="stChatMessage"] .stMarkdown h3 { color: #1D4ED8 !important; }
+[data-testid="stChatMessage"] .stMarkdown strong { color: #111827 !important; }
+[data-testid="stChatMessage"] .stMarkdown th,
+[data-testid="stChatMessage"] .stMarkdown td { border-color: #E5E7EB !important; }
+
+.user-bubble {
+  background: #FFFFFF !important;
+  border: 1px solid #E5E7EB !important;
+  color: #111827 !important;
+}
+
+.ts-caption { color: #9CA3AF !important; }
+
+[data-testid="stExpander"] summary { color: #6B7280 !important; }
+[data-testid="stExpander"] summary:hover { color: #111827 !important; }
+
+.source-card {
+  background: #FFFFFF !important;
+  border: 1px solid #E5E7EB !important;
+}
+.source-card:hover { border-color: #BFDBFE !important; background: #FAFAF9 !important; }
+.source-head { color: #111827 !important; }
+.source-score, .source-url { color: #9CA3AF !important; }
+.source-text { color: #4B5563 !important; }
+.page-badge {
+  background: #F3F4F6 !important;
+  border: 1px solid #E5E7EB !important;
+  color: #2563EB !important;
+}
+
+.cite-pill {
+  background: #EFF6FF !important;
+  border: 1px solid #BFDBFE !important;
+  color: #1D4ED8 !important;
+}
+
+.activity { color: #6B7280 !important; }
+.activity-dot { background: #2563EB !important; }
+.activity-detail { color: #9CA3AF !important; }
+
+[data-testid="stChatInput"] {
+  background: #FFFFFF !important;
+  border: 1px solid #D1D5DB !important;
+}
+[data-testid="stChatInput"]:focus-within { border-color: #2563EB !important; }
+[data-testid="stChatInput"] textarea { color: #111827 !important; }
+[data-testid="stChatInputSubmitButton"] {
+  background: #2563EB !important;
+  color: #FFFFFF !important;
+}
+
+.action-btn { color: #6B7280 !important; }
+.action-btn:hover { color: #111827 !important; background: #F3F4F6 !important; }
+
+.doc-item { color: #374151 !important; border-bottom: 1px solid #E5E7EB !important; }
+.doc-count { color: #9CA3AF !important; }
+
+.stDivider > div { border-color: #E5E7EB !important; }
+
+.kpi-row { color: #6B7280 !important; }
+.kpi-row b { color: #111827 !important; }
+.kpi-sep { color: #D1D5DB !important; }
+
+[class*="st-key-answer_scroll_"] .stButton {
+  background: linear-gradient(180deg, rgba(247, 247, 245, 0), #F7F7F5 45%) !important;
+}
+
+/* Keep code blocks dark for contrast; just soften the frame */
+[data-testid="stChatMessage"] .stMarkdown pre {
+  border-color: #E5E7EB !important;
+}
 </style>
 """
 
@@ -1313,6 +1490,7 @@ class AppState:
     chunks: list[Chunk] = field(default_factory=list)
     index: BM25Index | None = None
     messages: list[dict] = field(default_factory=list)
+    collapsed: dict[int, bool] = field(default_factory=dict)
 
 
 def get_state() -> AppState:
@@ -1631,6 +1809,38 @@ def render_copy_button(text: str) -> None:
     )
 
 
+LONG_ANSWER_CHARS = 1200
+ANSWER_SCROLL_HEIGHT = 420
+
+
+def render_assistant_content(content: str, idx: int, state: AppState) -> None:
+    """Long answers scroll inside a fixed-height area with a sticky Show less."""
+    is_long = len(content) > LONG_ANSWER_CHARS
+    collapsed = state.collapsed.get(idx, False)
+
+    if is_long and not collapsed:
+        with st.container(height=ANSWER_SCROLL_HEIGHT, key=f"answer_scroll_{idx}"):
+            st.markdown(format_citations(content), unsafe_allow_html=True)
+            if st.button(
+                "Show less",
+                icon=":material/keyboard_arrow_up:",
+                key=f"show_less_{idx}",
+            ):
+                state.collapsed[idx] = True
+                st.rerun()
+    else:
+        shown = content[:LONG_ANSWER_CHARS] + " …" if is_long and collapsed else content
+        st.markdown(format_citations(shown), unsafe_allow_html=True)
+        if is_long and collapsed:
+            if st.button(
+                "Show more",
+                icon=":material/keyboard_arrow_down:",
+                key=f"show_more_{idx}",
+            ):
+                state.collapsed[idx] = False
+                st.rerun()
+
+
 def render_message_actions(text: str, key_prefix: str) -> None:
     with st.container(
         key=f"actions_{key_prefix}",
@@ -1646,7 +1856,10 @@ def render_message_actions(text: str, key_prefix: str) -> None:
 # ---------------------------------------------------------------------------
 def main() -> None:
     st.set_page_config(page_title="Document Q&A", page_icon=":material/description:", layout="wide")
+    st.session_state.setdefault("theme", "Dark")
     st.markdown(ANIMATION_CSS, unsafe_allow_html=True)
+    if st.session_state["theme"] == "Light":
+        st.markdown(LIGHT_CSS, unsafe_allow_html=True)
     state = get_state()
 
     # ---- Header ----
@@ -1759,6 +1972,15 @@ def main() -> None:
             "Together, DeepSeek, Mistral, Ollama, LM Studio, or a custom endpoint."
         )
 
+        st.divider()
+        is_light = st.session_state["theme"] == "Light"
+        if st.button(
+            "Dark mode" if is_light else "Light mode",
+            icon=":material/dark_mode:" if is_light else ":material/light_mode:",
+        ):
+            st.session_state["theme"] = "Dark" if is_light else "Light"
+            st.rerun()
+
     if not state.chunks:
         st.info("Upload and index documents in the sidebar, then ask a question below.")
         return
@@ -1786,7 +2008,7 @@ def main() -> None:
                     unsafe_allow_html=True,
                 )
             else:
-                st.markdown(content, unsafe_allow_html=True)
+                render_assistant_content(raw_content, idx, state)
             if ts:
                 st.markdown(
                     f'<div class="ts-caption">{ts}</div>',

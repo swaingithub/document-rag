@@ -13,12 +13,13 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 | Web ingestion | stdlib `urllib` + `HTMLParser` | Fetch docs URLs, crawl same-path pages, section-aware chunks, SSRF guard, robots.txt |
 | Chunking | Custom word splitter | 350 words per chunk, 60-word overlap; tracks `filename`, `page`, `chunk_id`, `url`, `section` |
 | Retrieval | NumPy BM25 | Okapi BM25 + Multi-Query BM25 + Reciprocal Rank Fusion (RRF) |
-| Generation | OpenRouter (`openrouter/free`) | Free LLM for grounded, cited answers via OpenAI-compatible API |
-| Query Intelligence | OpenRouter | Typo normalization, follow-up/pronoun resolution, intent routing (`metadata` / `summary` / `qa`) |
+| Generation | OpenAI-compatible API | Works with OpenRouter, OpenAI, Groq, Together, DeepSeek, Mistral, Ollama, LM Studio, or any compatible endpoint |
+| Query Intelligence | Configured LLM | Typo normalization, follow-up/pronoun resolution, intent routing (`metadata` / `summary` / `qa`) |
 | Math rendering | Streamlit KaTeX | LaTeX is normalized (`\[..\]`, `[..]`, bare environments) and rendered properly |
 
 ## Features
 
+- **Any model provider**: pick OpenRouter, OpenAI, Groq, Together, DeepSeek, Mistral, local Ollama/LM Studio, or enter a custom base URL
 - **Multi-file upload**: PDF, DOCX, TXT — indexed with deduplication
 - **Documentation URLs**: index any public docs page (one per line); crawls up to 12 same-path pages, extracts headings and sections, and shows the source URL under each citation
 - **BM25 retrieval**: Top-K lexical search, no embeddings, no model downloads
@@ -45,8 +46,9 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# 3. Get a free OpenRouter API key
-#    Sign in at https://openrouter.ai/keys (no credit card required)
+# 3. Get an API key from your provider
+#    OpenRouter (default, free tier): https://openrouter.ai/keys
+#    Or use OpenAI, Groq, Together, DeepSeek, Mistral, or a local Ollama/LM Studio.
 
 # 4. Run
 export OPENROUTER_API_KEY="sk-or-..."
@@ -83,7 +85,7 @@ Docs URL → Fetch + crawl (urllib) → sections ────────┤
 
 - Python 3.10+
 - `streamlit`, `openai`, `numpy`, `pypdf`, `python-docx`
-- An OpenRouter API key (free tier, no credit card required)
+- An API key for your chosen provider (local Ollama/LM Studio needs none)
 
 ## Notes
 

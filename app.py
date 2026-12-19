@@ -37,6 +37,64 @@ from pypdf import PdfReader
 # ---------------------------------------------------------------------------
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_MODEL = "openrouter/free"
+
+# Any OpenAI-compatible endpoint works: cloud or local.
+PROVIDERS: dict[str, dict] = {
+    "OpenRouter": {
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "openrouter/free",
+        "env": "OPENROUTER_API_KEY",
+        "local": False,
+    },
+    "OpenAI": {
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "env": "OPENAI_API_KEY",
+        "local": False,
+    },
+    "Groq": {
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "llama-3.3-70b-versatile",
+        "env": "GROQ_API_KEY",
+        "local": False,
+    },
+    "Together AI": {
+        "base_url": "https://api.together.xyz/v1",
+        "model": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        "env": "TOGETHER_API_KEY",
+        "local": False,
+    },
+    "DeepSeek": {
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+        "env": "DEEPSEEK_API_KEY",
+        "local": False,
+    },
+    "Mistral": {
+        "base_url": "https://api.mistral.ai/v1",
+        "model": "mistral-small-latest",
+        "env": "MISTRAL_API_KEY",
+        "local": False,
+    },
+    "Ollama (local)": {
+        "base_url": "http://localhost:11434/v1",
+        "model": "qwen3:8b",
+        "env": "OLLAMA_API_KEY",
+        "local": True,
+    },
+    "LM Studio (local)": {
+        "base_url": "http://localhost:1234/v1",
+        "model": "local-model",
+        "env": "LMSTUDIO_API_KEY",
+        "local": True,
+    },
+    "Custom": {
+        "base_url": "",
+        "model": "",
+        "env": "OPENAI_API_KEY",
+        "local": False,
+    },
+}
 CHUNK_WORDS = 350
 CHUNK_OVERLAP_WORDS = 60
 TOP_K = 4
@@ -53,7 +111,7 @@ MAX_CRAWL_PAGES = 12
 USER_AGENT = "DocumentQA/1.0 (+local RAG app)"
 
 FALLBACK_ANSWER = "I could not find the answer to that in the uploaded documents."
-MISSING_KEY_ERROR = "Missing OpenRouter API key. Add it in the sidebar or set OPENROUTER_API_KEY."
+MISSING_KEY_ERROR = "Missing API key. Add it in the sidebar or set the provider's API key environment variable."
 
 SYSTEM_PROMPT = f"""You are a document question-answering assistant. Answer strictly from the CONTEXT supplied by the user.
 
@@ -1227,15 +1285,20 @@ def reset_documents() -> None:
 # ---------------------------------------------------------------------------
 # LLM (OpenRouter, OpenAI-compatible)
 # ---------------------------------------------------------------------------
-def get_api_key(sidebar_value: str | None) -> str | None:
-    key = (sidebar_value or "").strip() or os.environ.get("OPENROUTER_API_KEY", "").strip()
+def get_api_key(sidebar_value: str | None, env_name: str = "OPENROUTER_API_KEY") -> str | None:
+    key = (sidebar_value or "").strip() or os.environ.get(env_name, "").strip()
     return key or None
 
 
-def stream_answer(api_key: str, model: str, messages: list[dict]):
+def stream_answer(
+    api_key: str,
+    model: str,
+    messages: list[dict],
+    base_url: str = OPENROUTER_BASE_URL,
+):
     from openai import OpenAI
 
-    client = OpenAI(base_url=OPENROUTER_BASE_URL, api_key=api_key)
+    client = OpenAI(base_url=base_url, api_key=api_key)
     stream = client.chat.completions.create(
         model=model,
         messages=messages,
@@ -1247,7 +1310,13 @@ def stream_answer(api_key: str, model: str, messages: list[dict]):
             yield part.choices[0].delta.content
 
 
-def rewrite_question(question: str, history: list[dict], api_key: str | None, model: str) -> dict:
+def rewrite_question(
+    question: str,
+    history: list[dict],
+    api_key: str | None,
+    model: str,
+    base_url: str = OPENROUTER_BASE_URL,
+) -> dict:
     """Use the LLM to rewrite the question into a standalone query, detect intent,
     and generate keyword variants. Falls back to raw QA on failure or missing key."""
     if not api_key or not api_key.strip():
@@ -1259,7 +1328,7 @@ def rewrite_question(question: str, history: list[dict], api_key: str | None, mo
 
     from openai import OpenAI
 
-    client = OpenAI(base_url=OPENROUTER_BASE_URL, api_key=api_key)
+    client = OpenAI(base_url=base_url, api_key=api_key)
 
     context_lines = []
     for m in history[-4:]:
@@ -1562,13 +1631,29 @@ def main() -> None:
 
         st.divider()
         st.subheader("Model")
-        api_key_input = st.text_input(
-            "OpenRouter API key",
-            type="password",
-            help="Optional if OPENROUTER_API_KEY is set in the environment.",
+        provider = st.selectbox("Provider", list(PROVIDERS.keys()))
+        preset = PROVIDERS[provider]
+        base_url = st.text_input(
+            "Base URL",
+            value=preset["base_url"],
+            key=f"base_url_{provider}",
+            help="Any OpenAI-compatible endpoint, cloud or local.",
         )
-        model = st.text_input("Model", value=DEFAULT_MODEL)
-        st.caption("Free router model by default. Get a key at openrouter.ai/keys")
+        model = st.text_input(
+            "Model",
+            value=preset["model"],
+            key=f"model_{provider}",
+        )
+        api_key_input = st.text_input(
+            "API key",
+            type="password",
+            key=f"api_key_{provider}",
+            help=f"Optional if {preset['env']} is set in the environment.",
+        )
+        st.caption(
+            "Works with any OpenAI-compatible API: OpenRouter, OpenAI, Groq, "
+            "Together, DeepSeek, Mistral, Ollama, LM Studio, or a custom endpoint."
+        )
 
     if not state.chunks:
         st.info("Upload and index documents in the sidebar, then ask a question below.")
@@ -1646,7 +1731,10 @@ def main() -> None:
             unsafe_allow_html=True,
         )
 
-    api_key = get_api_key(api_key_input)
+    api_key = get_api_key(api_key_input, preset["env"])
+    # Local providers (Ollama, LM Studio) accept any non-empty key.
+    effective_key = api_key or ("local" if preset["local"] else None)
+    has_key = effective_key is not None
 
     # ---- Assistant turn ----
     with st.chat_message("assistant"):
@@ -1680,7 +1768,9 @@ def main() -> None:
         try:
             # ---- Step 1: query rewrite ----
             set_activity("Rewriting query", "resolving pronouns & typos")
-            rewrite = rewrite_question(question, state.messages[:-1], api_key, model)
+            rewrite = rewrite_question(
+                question, state.messages[:-1], effective_key, model, base_url
+            )
             standalone_query = rewrite["standalone_query"]
             intent = rewrite["intent"]
             query_variants = rewrite["query_variants"]
@@ -1736,7 +1826,7 @@ def main() -> None:
                 retrieved = fused
                 latency_ms = (time.time() - t0) * 1000
 
-                if not api_key or not api_key.strip():
+                if not has_key:
                     error = MISSING_KEY_ERROR
 
                 results_for_llm = sorted(
@@ -1755,14 +1845,14 @@ def main() -> None:
             if not retrieved:
                 st.markdown(FALLBACK_ANSWER)
                 answer = FALLBACK_ANSWER
-            elif not api_key or not api_key.strip():
+            elif not has_key:
                 error = MISSING_KEY_ERROR
             else:
                 first_token = True
                 llm_messages = messages or build_messages(
                     question, results_for_llm, state.chunks
                 )
-                for token in stream_answer(api_key, model, llm_messages):
+                for token in stream_answer(effective_key, model, llm_messages, base_url):
                     if first_token:
                         # The streaming text is the indicator now.
                         activity_placeholder.empty()

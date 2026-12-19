@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 .chroma_db/
 rag_store.json
+rag_app.log
 *.env
 .DS_Store
 .ipynb_checkpoints

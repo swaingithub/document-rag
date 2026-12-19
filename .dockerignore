@@ -1,0 +1,10 @@
+.venv
+__pycache__
+*.pyc
+.git
+.github
+tests
+eval_docs
+rag_store.json
+rag_app.log
+.pytest_cache

@@ -29,6 +29,15 @@ from pathlib import Path
 from datetime import datetime
 from urllib.parse import urldefrag, urljoin, urlparse
 
+from telemetry import Metrics, get_logger
+from text_utils import (
+    CITATION_RE,
+    FALLBACK_ANSWER,
+    format_citations,
+    normalize_answer,
+    normalize_math,
+)
+
 import numpy as np
 import streamlit as st
 from docx import Document
@@ -122,7 +131,6 @@ WEB_CHUNK_OVERLAP = 40
 CRAWL_DELAY = 0.15
 USER_AGENT = "DocumentQA/1.0 (+local RAG app)"
 
-FALLBACK_ANSWER = "I could not find the answer to that in the uploaded documents."
 MISSING_KEY_ERROR = "Missing API key. Add it in the sidebar or set the provider's API key environment variable."
 
 SYSTEM_PROMPT = f"""You are a document question-answering assistant. Answer strictly from the CONTEXT supplied by the user.
@@ -707,6 +715,19 @@ html, body, [class*="css"] {
   outline: none !important;
   box-shadow: none !important;
 }
+
+/* Keyboard-only focus ring + reduced motion */
+*:focus-visible {
+  outline: 2px solid #A8C7FA !important;
+  outline-offset: 2px !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
 .stTextInput input:focus,
 .stTextArea textarea:focus,
 [data-testid="stChatInput"]:focus-within,
@@ -1142,7 +1163,6 @@ STOPWORDS = frozenset(
     this to was we were what when where which who why will with you your""".split()
 )
 
-CITATION_RE = re.compile(r"\[\s*([^\[\]]+?)\s*,\s*Page\s*(\d+)\s*\]")
 
 
 def _stem(token: str) -> str:
@@ -1167,129 +1187,6 @@ def term_frequencies(tokens: list[str]) -> dict[str, int]:
     for token in tokens:
         freqs[token] = freqs.get(token, 0) + 1
     return freqs
-
-
-def normalize_math(text: str) -> str:
-    """Convert the LaTeX variants models emit into $...$ / $$...$$ for KaTeX.
-
-    Existing math segments and TeX line-break spacing are protected first, so
-    they are never re-wrapped or corrupted.
-    """
-    protected: list[str] = []
-
-    def _protect(match: re.Match) -> str:
-        protected.append(match.group(0))
-        return f"\x00P{len(protected) - 1}\x00"
-
-    # TeX line-break spacing such as \\[2pt] must survive delimiter conversion.
-    text = re.sub(
-        r"\\\\\[\s*\d*\.?\d+\s*(?:pt|mm|cm|em|ex|in)\s*\]", _protect, text
-    )
-
-    # Standard delimiters.
-    text = re.sub(
-        r"\\\[(.*?)\\\]",
-        lambda m: f"$$\n{m.group(1).strip()}\n$$",
-        text,
-        flags=re.DOTALL,
-    )
-    text = re.sub(
-        r"\\\((.*?)\\\)",
-        lambda m: f"${m.group(1).strip()}$",
-        text,
-        flags=re.DOTALL,
-    )
-
-    # Protect already-valid math so the bare-delimiter rules cannot touch it.
-    text = re.sub(r"\$\$.*?\$\$", _protect, text, flags=re.DOTALL)
-    text = re.sub(r"\$[^$\n]+?\$", _protect, text)
-
-    # Bare environments, e.g. \begin{aligned} ... \end{aligned}.
-    text = re.sub(
-        r"(\\begin\{[a-zA-Z*]+\}.*?\\end\{[a-zA-Z*]+\})",
-        lambda m: f"\n$$\n{m.group(1)}\n$$\n",
-        text,
-        flags=re.DOTALL,
-    )
-
-    # Bare [ ... ] LaTeX (skip anything holding a protected segment).
-    def _bracket(match: re.Match) -> str:
-        body = match.group(1).strip()
-        if body.startswith("$"):
-            # Already math (e.g. an environment wrapped just above): drop the
-            # surrounding brackets instead of nesting delimiters.
-            return body
-        if "\x00" in body:
-            return match.group(0)
-        display = "\\begin" in body or "\n" in body or len(body) > 100
-        return f"$$\n{body}\n$$" if display else f"${body}$"
-
-    text = re.sub(
-        r"\[\s*([^\[\]]*?(?:\\|[_^])[^\[\]]*?)\s*\](?!\s*\()",
-        _bracket,
-        text,
-        flags=re.DOTALL,
-    )
-
-    # Bare ( ... ) inline LaTeX with a clear math signal.
-    def _paren(match: re.Match) -> str:
-        body = match.group(1).strip()
-        if "\x00" in body:
-            return match.group(0)
-        return f"${body}$"
-
-    text = re.sub(
-        r"\(\s*([^()\n]*?(?:\\|_(?=[^()\n]*[=^+]))[^()\n]*?)\s*\)",
-        _paren,
-        text,
-    )
-
-    for i, value in enumerate(protected):
-        text = text.replace(f"\x00P{i}\x00", value)
-    return text
-
-
-def format_citations(text: str) -> str:
-    """Style [Filename, Page X] citations and normalize LaTeX for KaTeX."""
-    citations: list[str] = []
-
-    def _keep(match: re.Match) -> str:
-        citations.append(
-            f'<span class="cite-pill">'
-            f'[{match.group(1).strip()}, Page {match.group(2)}]</span>'
-        )
-        return f"\x00C{len(citations) - 1}\x00"
-
-    # Protect citations so math normalization cannot mistake them for math.
-    text = CITATION_RE.sub(_keep, text)
-    text = re.sub(r"\](\s+)([,.\!?;:])", r"]\2", text)
-    text = normalize_math(text)
-    for i, span in enumerate(citations):
-        text = text.replace(f"\x00C{i}\x00", span)
-    # Tighten punctuation after the restored citation spans:
-    # "[file.pdf, Page 9] ." -> "[file.pdf, Page 9]."
-    text = re.sub(r"(</span>)\s+([,.\!?;:])", r"\1\2", text)
-    return text
-
-
-REFUSAL_PREFIXES = (
-    "i could not",
-    "i couldn't",
-    "i cannot",
-    "i can't",
-    "the context does not",
-    "the provided context does not",
-)
-
-
-def normalize_answer(text: str) -> str:
-    """Force the exact fallback sentence when the model refuses in its own words."""
-    stripped = text.strip()
-    if not stripped or CITATION_RE.search(stripped) or len(stripped) > 320:
-        return stripped
-    if stripped.lower().startswith(REFUSAL_PREFIXES):
-        return FALLBACK_ANSWER
-    return stripped
 
 
 # ---------------------------------------------------------------------------
@@ -1684,6 +1581,7 @@ class AppState:
     chunks: list[Chunk] = field(default_factory=list)
     index: BM25Index | None = None
     messages: list[dict] = field(default_factory=list)
+    metrics: Metrics = field(default_factory=Metrics)
 
 
 def _chunk_to_dict(chunk: Chunk) -> dict:
@@ -2263,6 +2161,18 @@ def main() -> None:
                 persist_state()
                 st.success(f"Indexed {added} new chunks.")
 
+        if state.metrics.queries:
+            with st.expander("Session metrics", expanded=False):
+                st.markdown(
+                    f'<div class="doc-item"><span>Queries</span>'
+                    f'<span class="doc-count">{state.metrics.queries}</span></div>'
+                    f'<div class="doc-item"><span>Avg retrieval</span>'
+                    f'<span class="doc-count">{state.metrics.avg_ms:.1f} ms</span></div>'
+                    f'<div class="doc-item"><span>Errors</span>'
+                    f'<span class="doc-count">{state.metrics.errors}</span></div>',
+                    unsafe_allow_html=True,
+                )
+
         st.divider()
         st.subheader("Documentation URL")
         url_input = st.text_area(
@@ -2594,6 +2504,15 @@ def main() -> None:
         except Exception as exc:
             error = str(exc)
             activity_placeholder.empty()
+
+        state.metrics.record(latency_ms, len(results_ui), error=bool(error))
+        get_logger().info(
+            "query intent=%s retrieved=%d latency_ms=%.1f error=%s",
+            intent,
+            len(results_ui),
+            latency_ms,
+            error or "none",
+        )
 
         # ---- Error handling ----
         if error:

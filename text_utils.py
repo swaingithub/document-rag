@@ -1,0 +1,135 @@
+"""Pure text helpers: citation styling and LaTeX normalization.
+
+Kept free of Streamlit so they can be unit-tested and reused.
+"""
+
+from __future__ import annotations
+
+import re
+
+FALLBACK_ANSWER = "I could not find the answer to that in the uploaded documents."
+
+CITATION_RE = re.compile(r"\[([^\[\]]+),\s*Page\s*(\d+)\]")
+
+
+def normalize_math(text: str) -> str:
+    """Convert the LaTeX variants models emit into $...$ / $$...$$ for KaTeX.
+
+    Existing math segments and TeX line-break spacing are protected first, so
+    they are never re-wrapped or corrupted.
+    """
+    protected: list[str] = []
+
+    def _protect(match: re.Match) -> str:
+        protected.append(match.group(0))
+        return f"\x00P{len(protected) - 1}\x00"
+
+    # TeX line-break spacing such as \\[2pt] must survive delimiter conversion.
+    text = re.sub(
+        r"\\\\\[\s*\d*\.?\d+\s*(?:pt|mm|cm|em|ex|in)\s*\]", _protect, text
+    )
+
+    # Standard delimiters.
+    text = re.sub(
+        r"\\\[(.*?)\\\]",
+        lambda m: f"$$\n{m.group(1).strip()}\n$$",
+        text,
+        flags=re.DOTALL,
+    )
+    text = re.sub(
+        r"\\\((.*?)\\\)",
+        lambda m: f"${m.group(1).strip()}$",
+        text,
+        flags=re.DOTALL,
+    )
+
+    # Protect already-valid math so the bare-delimiter rules cannot touch it.
+    text = re.sub(r"\$\$.*?\$\$", _protect, text, flags=re.DOTALL)
+    text = re.sub(r"\$[^$\n]+?\$", _protect, text)
+
+    # Bare environments, e.g. \begin{aligned} ... \end{aligned}.
+    text = re.sub(
+        r"(\\begin\{[a-zA-Z*]+\}.*?\\end\{[a-zA-Z*]+\})",
+        lambda m: f"\n$$\n{m.group(1)}\n$$\n",
+        text,
+        flags=re.DOTALL,
+    )
+
+    # Bare [ ... ] LaTeX (skip anything holding a protected segment).
+    def _bracket(match: re.Match) -> str:
+        body = match.group(1).strip()
+        if body.startswith("$"):
+            # Already math (e.g. an environment wrapped just above): drop the
+            # surrounding brackets instead of nesting delimiters.
+            return body
+        if "\x00" in body:
+            return match.group(0)
+        display = "\\begin" in body or "\n" in body or len(body) > 100
+        return f"$$\n{body}\n$$" if display else f"${body}$"
+
+    text = re.sub(
+        r"\[\s*([^\[\]]*?(?:\\|[_^])[^\[\]]*?)\s*\](?!\s*\()",
+        _bracket,
+        text,
+        flags=re.DOTALL,
+    )
+
+    # Bare ( ... ) inline LaTeX with a clear math signal.
+    def _paren(match: re.Match) -> str:
+        body = match.group(1).strip()
+        if "\x00" in body:
+            return match.group(0)
+        return f"${body}$"
+
+    text = re.sub(
+        r"\(\s*([^()\n]*?(?:\\|_(?=[^()\n]*[=^+]))[^()\n]*?)\s*\)",
+        _paren,
+        text,
+    )
+
+    for i, value in enumerate(protected):
+        text = text.replace(f"\x00P{i}\x00", value)
+    return text
+
+
+def format_citations(text: str) -> str:
+    """Style [Filename, Page X] citations and normalize LaTeX for KaTeX."""
+    citations: list[str] = []
+
+    def _keep(match: re.Match) -> str:
+        citations.append(
+            f'<span class="cite-pill">'
+            f'[{match.group(1).strip()}, Page {match.group(2)}]</span>'
+        )
+        return f"\x00C{len(citations) - 1}\x00"
+
+    # Protect citations so math normalization cannot mistake them for math.
+    text = CITATION_RE.sub(_keep, text)
+    text = re.sub(r"\](\s+)([,.\!?;:])", r"]\2", text)
+    text = normalize_math(text)
+    for i, span in enumerate(citations):
+        text = text.replace(f"\x00C{i}\x00", span)
+    # Tighten punctuation after the restored citation spans:
+    # "[file.pdf, Page 9] ." -> "[file.pdf, Page 9]."
+    text = re.sub(r"(</span>)\s+([,.\!?;:])", r"\1\2", text)
+    return text
+
+
+REFUSAL_PREFIXES = (
+    "i could not",
+    "i couldn't",
+    "i cannot",
+    "i can't",
+    "the context does not",
+    "the provided context does not",
+)
+
+
+def normalize_answer(text: str) -> str:
+    """Force the exact fallback sentence when the model refuses in its own words."""
+    stripped = text.strip()
+    if not stripped or CITATION_RE.search(stripped) or len(stripped) > 320:
+        return stripped
+    if stripped.lower().startswith(REFUSAL_PREFIXES):
+        return FALLBACK_ANSWER
+    return stripped

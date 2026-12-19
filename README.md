@@ -149,6 +149,29 @@ This is a small sanity set, not a benchmark. Swapping in your own documents give
 ### Scale plan
 For 10k documents and 100 users: move chunks to a vector store (Chroma/pgvector), queue URL crawls, cache rewrites, rate-limit per user, add tracing/metrics, and run the UI stateless behind a shared store.
 
+## Project Layout
+
+```
+app.py               Streamlit UI, LLM calls, query routing, main flow
+text_utils.py        citation formatting + LaTeX normalization (pure)
+telemetry.py         stdlib logging + per-session metrics
+eval_retrieval.py    Hit@k / MRR evaluation harness
+tests/               pytest suite
+eval_docs/           sample corpus for evaluation
+.github/workflows/   CI
+```
+
+Observability: each query is logged to `rag_app.log` (intent, retrieved count, latency, error), and the sidebar shows per-session query/latency/error metrics.
+
+## Docker
+
+```bash
+docker build -t document-rag .
+docker run -p 8501:8501 -e OPENROUTER_API_KEY="sk-or-..." document-rag
+```
+
+Then open http://localhost:8501.
+
 ## Development
 
 ```bash

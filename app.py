@@ -434,7 +434,12 @@ html, body, [class*="css"] {
 .ts-caption {
   font-size: 0.66rem;
   color: #747775;
-  margin: 2px 0 4px 0;
+  margin: 2px 0 6px 0;
+  line-height: 1.2;
+}
+.ts-caption.user-ts {
+  text-align: right;
+  padding-right: 2px;
 }
 
 /* Expanders: slim pill header instead of a full-width box */
@@ -2246,11 +2251,7 @@ def main() -> None:
                 )
             else:
                 st.markdown(content, unsafe_allow_html=True)
-            if ts:
-                st.markdown(
-                    f'<div class="ts-caption">{ts}</div>',
-                    unsafe_allow_html=True,
-                )
+
             if sources:
                 render_sources_panel(
                     sources,
@@ -2260,6 +2261,14 @@ def main() -> None:
             # Actions only on the most recent, non-empty assistant answer
             if role == "assistant" and idx == len(state.messages) - 1 and raw_content.strip():
                 render_message_actions(raw_content, f"hist_{idx}")
+
+            # Timestamp belongs to its own message, at the bottom.
+            if ts:
+                ts_class = "ts-caption user-ts" if role == "user" else "ts-caption"
+                st.markdown(
+                    f'<div class="{ts_class}">{ts}</div>',
+                    unsafe_allow_html=True,
+                )
 
     # ---- New query ----
     question = st.chat_input("Ask anything about your documents...")
@@ -2294,7 +2303,7 @@ def main() -> None:
             unsafe_allow_html=True,
         )
         st.markdown(
-            f'<div class="ts-caption">{datetime.now().strftime("%H:%M")}</div>',
+            f'<div class="ts-caption user-ts">{datetime.now().strftime("%H:%M")}</div>',
             unsafe_allow_html=True,
         )
 

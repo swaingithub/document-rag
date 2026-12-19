@@ -774,6 +774,26 @@ LIGHT_CSS = """
   border-color: #1D4ED8 !important;
 }
 
+/* Primary buttons keep their own foreground; the sidebar color reset must not
+   turn their icons dark. Disabled primaries get a quiet neutral surface. */
+[data-testid="stSidebar"] [data-testid="stBaseButton-primary"] {
+  background: #2563EB !important;
+  border-color: #2563EB !important;
+}
+[data-testid="stSidebar"] [data-testid="stBaseButton-primary"] * {
+  color: #FFFFFF !important;
+}
+[data-testid="stBaseButton-primary"]:disabled,
+[data-testid="stSidebar"] [data-testid="stBaseButton-primary"]:disabled {
+  background: #E5E7EB !important;
+  border-color: #E5E7EB !important;
+  color: #9CA3AF !important;
+}
+[data-testid="stBaseButton-primary"]:disabled *,
+[data-testid="stSidebar"] [data-testid="stBaseButton-primary"]:disabled * {
+  color: #9CA3AF !important;
+}
+
 [data-testid="stTextInputRootElement"],
 [data-testid="stTextAreaRootElement"] {
   background: #FFFFFF !important;

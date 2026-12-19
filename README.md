@@ -171,6 +171,10 @@ eval_docs/           sample corpus for evaluation
 
 Observability: each query is logged to `rag_app.log` (intent, retrieved count, latency, error), and the sidebar shows per-session query/latency/error metrics.
 
+More docs:
+- [Scaling plan](docs/SCALING.md)
+- [Deployment & recovery](docs/DEPLOYMENT.md)
+
 ## Docker
 
 ```bash

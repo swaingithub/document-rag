@@ -101,7 +101,10 @@ CHUNK_OVERLAP_WORDS = 60
 TOP_K = 4
 BM25_TOP_K = 8
 RRF_K = 60
-FUSED_TOP_K = 6
+FUSED_TOP_K = 4
+MAX_CONTEXT_CHARS = 1600
+MAX_ANSWER_TOKENS = 1500
+REWRITE_HISTORY_CHARS = 400
 BM25_K1 = 1.5
 BM25_B = 0.75
 
@@ -697,34 +700,9 @@ html, body, [class*="css"] {
   border-color: #3C4043 !important;
 }
 
-/* Scrollable answer / sources with a sticky "Show less" control */
-[class*="st-key-answer_scroll_"],
+/* Sources scroll area */
 [class*="st-key-sources_scroll_"] {
   border: none !important;
-}
-[class*="st-key-answer_scroll_"] .stButton,
-[class*="st-key-sources_scroll_"] .stButton {
-  position: sticky;
-  bottom: 0;
-  z-index: 5;
-  padding-top: 10px;
-  background: linear-gradient(180deg, rgba(19, 19, 20, 0), #131314 45%);
-}
-[class*="st-key-answer_scroll_"] .stButton > button,
-[class*="st-key-sources_scroll_"] .stButton > button {
-  width: auto !important;
-  margin: 0 auto !important;
-  display: flex !important;
-}
-/* Sources: reveal Show less only while the list is scrolled down. */
-[class*="st-key-sources_scroll_"] .stButton {
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.15s ease;
-}
-[class*="st-key-sources_scroll_"].scrolled .stButton {
-  opacity: 1;
-  pointer-events: auto;
 }
 
 /* Sources toggle pill */
@@ -945,10 +923,6 @@ hr { border-color: #E5E7EB !important; }
 .kpi-row b { color: #000000 !important; }
 .kpi-sep { color: #D1D5DB !important; }
 
-[class*="st-key-answer_scroll_"] .stButton,
-[class*="st-key-sources_scroll_"] .stButton {
-  background: linear-gradient(180deg, rgba(247, 247, 245, 0), #F7F7F5 45%) !important;
-}
 [class*="st-key-sources_toggle_"] .stButton > button {
   background: #FFFFFF !important;
   border: 1px solid #E5E7EB !important;
@@ -1686,7 +1660,6 @@ class AppState:
     chunks: list[Chunk] = field(default_factory=list)
     index: BM25Index | None = None
     messages: list[dict] = field(default_factory=list)
-    collapsed: dict[int, bool] = field(default_factory=dict)
 
 
 def get_state() -> AppState:
@@ -1752,6 +1725,7 @@ def stream_answer(
         model=model,
         messages=messages,
         temperature=0.0,
+        max_tokens=MAX_ANSWER_TOKENS,
         stream=True,
     )
     for part in stream:
@@ -1782,7 +1756,7 @@ def rewrite_question(
     context_lines = []
     for m in history[-4:]:
         role = m["role"]
-        content = m.get("content", "")
+        content = (m.get("content") or "")[:REWRITE_HISTORY_CHARS]
         context_lines.append(f"{role.upper()}: {content}")
     conversation = "\n".join(context_lines)
 
@@ -1824,10 +1798,16 @@ def build_meta_header(chunks: list[Chunk]) -> str:
     return f"Indexed sources: {files}.\n\n"
 
 
+def _clip_context(text: str) -> str:
+    if len(text) <= MAX_CONTEXT_CHARS:
+        return text
+    return text[:MAX_CONTEXT_CHARS].rsplit(" ", 1)[0] + " …"
+
+
 def build_messages(question: str, retrieved: list[tuple[Chunk, float]], all_chunks: list[Chunk]) -> list[dict]:
     meta = build_meta_header(all_chunks)
     context = "\n\n".join(
-        f"[{chunk.filename}, Page {chunk.page}]\n{chunk.text}"
+        f"[{chunk.filename}, Page {chunk.page}]\n{_clip_context(chunk.text)}"
         for chunk, _score in retrieved
     )
     return [
@@ -1943,7 +1923,7 @@ def render_sources_panel(
     expanded: bool = False,
     key_prefix: str = "misc",
 ) -> None:
-    """Custom collapsible sources list with a sticky Show less control."""
+    """Collapsible sources list; the pill toggles it open and closed."""
     open_key = f"sources_open_{key_prefix}"
     is_open = st.session_state.get(open_key, expanded)
 
@@ -1966,39 +1946,6 @@ def render_sources_panel(
     with st.container(height=360, key=f"sources_scroll_{key_prefix}"):
         for chunk, score in retrieved:
             render_source_card(chunk, score)
-        if st.button(
-            "Show less",
-            icon=":material/keyboard_arrow_up:",
-            key=f"sources_less_{key_prefix}",
-        ):
-            st.session_state[open_key] = False
-            st.rerun()
-
-    # Reveal the sticky Show less only after the sources list is scrolled.
-    st.html(
-        f"""
-        <script>
-        (function() {{
-          const root = document.querySelector('.st-key-sources_scroll_{key_prefix}');
-          if (!root) return;
-          const scroller = [root, ...root.querySelectorAll('*')].find(el => {{
-            const o = getComputedStyle(el).overflowY;
-            return (o === 'auto' || o === 'scroll') && el.scrollHeight > el.clientHeight;
-          }}) || root;
-          const update = () => {{
-            if (scroller.scrollTop > 8) root.classList.add('scrolled');
-            else root.classList.remove('scrolled');
-          }};
-          if (!root.dataset.scrollBound) {{
-            scroller.addEventListener('scroll', update, {{ passive: true }});
-            root.dataset.scrollBound = '1';
-          }}
-          update();
-        }})();
-        </script>
-        """,
-        unsafe_allow_javascript=True,
-    )
 
 
 COPY_SVG = (
@@ -2060,38 +2007,6 @@ def render_copy_button(text: str) -> None:
         """,
         unsafe_allow_javascript=True,
     )
-
-
-LONG_ANSWER_CHARS = 1200
-ANSWER_SCROLL_HEIGHT = 420
-
-
-def render_assistant_content(content: str, idx: int, state: AppState) -> None:
-    """Long answers scroll inside a fixed-height area with a sticky Show less."""
-    is_long = len(content) > LONG_ANSWER_CHARS
-    collapsed = state.collapsed.get(idx, False)
-
-    if is_long and not collapsed:
-        with st.container(height=ANSWER_SCROLL_HEIGHT, key=f"answer_scroll_{idx}"):
-            st.markdown(format_citations(content), unsafe_allow_html=True)
-            if st.button(
-                "Show less",
-                icon=":material/keyboard_arrow_up:",
-                key=f"show_less_{idx}",
-            ):
-                state.collapsed[idx] = True
-                st.rerun()
-    else:
-        shown = content[:LONG_ANSWER_CHARS] + " …" if is_long and collapsed else content
-        st.markdown(format_citations(shown), unsafe_allow_html=True)
-        if is_long and collapsed:
-            if st.button(
-                "Show more",
-                icon=":material/keyboard_arrow_down:",
-                key=f"show_more_{idx}",
-            ):
-                state.collapsed[idx] = False
-                st.rerun()
 
 
 def render_message_actions(text: str, key_prefix: str) -> None:
@@ -2261,7 +2176,7 @@ def main() -> None:
                     unsafe_allow_html=True,
                 )
             else:
-                render_assistant_content(raw_content, idx, state)
+                st.markdown(content, unsafe_allow_html=True)
             if ts:
                 st.markdown(
                     f'<div class="ts-caption">{ts}</div>',

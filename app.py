@@ -33,7 +33,7 @@ from openpyxl import load_workbook
 from pypdf import PdfReader
 
 from auth import authenticate, can, load_users
-from drive import build_service, fetch_file, iter_folder_files
+from drive import CREDENTIALS_ENV_VAR, DEFAULT_CREDENTIALS_PATH, build_service, fetch_file, iter_folder_files
 from sharepoint import ENV_CLIENT_ID, ENV_CLIENT_SECRET, ENV_TENANT_ID
 from sharepoint import build_client as build_sharepoint_client
 from sharepoint import fetch_file as fetch_sharepoint_file
@@ -59,7 +59,18 @@ from retrieval import (
     rrf_fusion,
     select_summary_chunks,
 )
-from storage import AppState, load_state, save_state
+from storage import (
+    STORE_PATH,
+    AppState,
+    generate_workspace_token,
+    load_state,
+    load_state_if_changed,
+    normalize_workspace_token,
+    save_state,
+    store_mtime,
+    token_store_path,
+    store_changed,
+)
 from telemetry import get_logger
 from text_utils import (
     FALLBACK_ANSWER,
@@ -794,9 +805,19 @@ def sync_sharepoint_folder(folder_url: str) -> tuple[int, list[str]]:
 
 
 
+def _current_store_path() -> Path:
+    """Store file for this session's workspace (token workspace or default)."""
+    stored = st.session_state.get("workspace_path")
+    if stored:
+        return Path(stored)
+    token = st.session_state.get("workspace_token")
+    return token_store_path(token) if token else STORE_PATH
+
+
 def get_state() -> AppState:
     if "rag_state" not in st.session_state:
-        loaded = load_state()
+        path = _current_store_path()
+        loaded = load_state(path)
         if loaded is None:
             st.session_state.rag_state = AppState()
         else:
@@ -804,12 +825,46 @@ def get_state() -> AppState:
             st.session_state.rag_state = loaded_state
             if "theme" not in st.session_state:
                 st.session_state["theme"] = theme
+        st.session_state["rag_store_mtime"] = store_mtime(path)
     state = st.session_state.rag_state
     # Repair empty assistant turns persisted by earlier app versions.
     for message in state.messages:
         if message.get("role") == "assistant" and not message.get("content", "").strip():
             message["content"] = FALLBACK_ANSWER
     return state
+
+
+def refresh_state_from_store() -> AppState:
+    """Adopt changes saved by other visitors on this one server.
+
+    Called once at the start of each run (never mid-operation, so a
+    reload cannot discard the current run's own edits).
+    """
+    if "rag_state" not in st.session_state:
+        return get_state()
+    changed = load_state_if_changed(
+        path=_current_store_path(),
+        known_mtime=st.session_state.get("rag_store_mtime"),
+    )
+    if changed is None:
+        return get_state()
+    loaded_state, _theme, current_mtime = changed
+    loaded_state.metrics = st.session_state.rag_state.metrics
+    st.session_state.rag_state = loaded_state
+    st.session_state["rag_store_mtime"] = current_mtime
+    file_count = len({chunk.filename for chunk in loaded_state.chunks})
+    st.session_state["_sync_notice"] = (
+        f"Synced from another window/device: {len(loaded_state.chunks)} "
+        f"chunks across {file_count} file(s)."
+    )
+    return get_state()
+
+
+@st.fragment(run_every=3)
+def _live_sync_watcher() -> None:
+    """Rerun the whole app when another session saves to the shared store."""
+    if store_changed(_current_store_path(), st.session_state.get("rag_store_mtime")):
+        st.rerun(scope="app")
 
 
 def get_secret(name: str) -> str | None:
@@ -822,7 +877,9 @@ def get_secret(name: str) -> str | None:
 
 
 def persist_state() -> None:
-    save_state(get_state(), st.session_state.get("theme", "Dark"))
+    path = _current_store_path()
+    save_state(get_state(), st.session_state.get("theme", "Dark"), path=path)
+    st.session_state["rag_store_mtime"] = store_mtime(path)
 
 
 def add_message(state: AppState, message: dict) -> None:
@@ -830,13 +887,18 @@ def add_message(state: AppState, message: dict) -> None:
     persist_state()
 
 
-def update_embeddings(api_key: str, base_url: str, model: str) -> int:
+def update_embeddings(
+    api_key: str, base_url: str, model: str, *, deny_training: bool = True
+) -> int:
     """Embed any newly indexed chunks (enables dense hybrid retrieval)."""
     state = get_state()
     pending = state.chunks[state.embedded_chunks :]
     if not pending:
         return 0
-    vectors = embed_texts(api_key, model, [c.text for c in pending], base_url=base_url)
+    vectors = embed_texts(
+        api_key, model, [c.text for c in pending], base_url=base_url,
+        deny_training=deny_training,
+    )
     matrix = np.asarray(vectors, dtype=np.float32)
     state.embeddings = (
         matrix if state.embeddings is None else np.vstack([state.embeddings, matrix])
@@ -950,6 +1012,45 @@ def _render_login(users) -> None:
             st.rerun()
 
 
+def _format_token(token: str) -> str:
+    return "-".join(token[i : i + 5] for i in range(0, len(token), 5))
+
+
+def _join_workspace(token: str) -> None:
+    path = token_store_path(token)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    st.session_state["workspace_token"] = token
+    st.session_state["workspace_path"] = str(path)
+    st.session_state.pop("rag_state", None)
+    st.session_state.pop("rag_store_mtime", None)
+    st.rerun()
+
+
+def _render_token_gate() -> None:
+    st.header("Workspace token")
+    st.caption(
+        "No account needed: generate a token to create a workspace, or enter "
+        "an existing one. Devices using the same token share the same "
+        "documents and sync with each other. Treat the token like a "
+        "password — anyone who has it can access and change this workspace."
+    )
+    with st.form("token_form"):
+        entered = st.text_input(
+            "Workspace token",
+            type="password",
+            help="Dashes and spaces are ignored.",
+        )
+        join_clicked = st.form_submit_button("Join workspace", type="primary")
+        generate_clicked = st.form_submit_button("Generate a new token")
+    if generate_clicked:
+        _join_workspace(generate_workspace_token())
+    elif join_clicked:
+        try:
+            _join_workspace(normalize_workspace_token(entered))
+        except ValueError as exc:
+            st.error(str(exc))
+
+
 def main() -> None:
     st.set_page_config(page_title="Document Q&A", page_icon=":material/description:", layout="wide")
     try:
@@ -960,8 +1061,12 @@ def main() -> None:
     if users and not st.session_state.get("auth_user"):
         _render_login(users)
         return
+    if not users and not st.session_state.get("workspace_token"):
+        _render_token_gate()
+        return
     role = _current_role()
-    state = get_state()
+    state = refresh_state_from_store()
+    _live_sync_watcher()
     st.session_state.setdefault("theme", "Dark")
     st.markdown(ANIMATION_CSS, unsafe_allow_html=True)
     if st.session_state["theme"] == "Light":
@@ -975,9 +1080,6 @@ def main() -> None:
         unsafe_allow_html=True,
     )
 
-    # ---- KPI strip ----
-    render_kpi_strip(state)
-
     with st.sidebar:
         auth_user = st.session_state.get("auth_user")
         if auth_user:
@@ -988,12 +1090,33 @@ def main() -> None:
             if st.button("Sign out", icon=":material/logout:"):
                 del st.session_state["auth_user"]
                 st.rerun()
+        workspace_token = st.session_state.get("workspace_token")
+        if workspace_token and not users:
+            st.subheader("Workspace")
+            st.caption(
+                "Enter this same token on any device to sync the same "
+                "documents. Anyone with the token has full access to this "
+                "workspace."
+            )
+            st.code(_format_token(workspace_token))
+            if st.button("Leave workspace", icon=":material/exit_to_app:"):
+                st.session_state.pop("workspace_token", None)
+                st.session_state.pop("workspace_path", None)
+                st.session_state.pop("rag_state", None)
+                st.session_state.pop("rag_store_mtime", None)
+                st.rerun()
         st.header("Documents")
+        if not users:
+            st.caption(
+                "Shared workspace via token — no account or sign-in needed."
+            )
         if users and not can(role, "index"):
             st.caption(
                 "View-only role: you can ask questions, but cannot index "
                 "documents, build embeddings, or clear the workspace."
             )
+        if st.button("Refresh shared workspace", icon=":material/refresh:"):
+            st.rerun()
         files = st.file_uploader(
             "Upload documents",
             type=["pdf", "docx", "txt", "csv", "tsv", "xlsx", "png", "jpg", "jpeg", "webp"],
@@ -1070,10 +1193,19 @@ def main() -> None:
             "GOOGLE_SERVICE_ACCOUNT_FILE), then sync. Subfolders are included; "
             "Google Docs/Sheets/Slides export to TXT/CSV/PDF.",
         )
+        drive_configured = (
+            Path(os.environ.get(CREDENTIALS_ENV_VAR) or DEFAULT_CREDENTIALS_PATH).exists()
+        )
+        if not drive_configured:
+            st.caption(
+                "Not set up yet: add the service-account key at "
+                ".streamlit/drive-credentials.json (or set "
+                f"{CREDENTIALS_ENV_VAR}) before syncing."
+            )
         if st.button(
             "Sync Drive folder",
             icon=":material/folder_open:",
-            disabled=not drive_folder_id.strip() or not can(role, "index"),
+            disabled=not drive_folder_id.strip() or not can(role, "index") or not drive_configured,
         ):
             with st.spinner("Syncing Drive folder ..."):
                 added, errors = sync_drive_folder(drive_folder_id)
@@ -1093,10 +1225,20 @@ def main() -> None:
             "(admin consent) and SHAREPOINT_TENANT_ID / SHAREPOINT_CLIENT_ID / "
             "SHAREPOINT_CLIENT_SECRET set in the environment or secrets.",
         )
+        sharepoint_configured = all(
+            os.environ.get(name) or get_secret(name)
+            for name in (ENV_TENANT_ID, ENV_CLIENT_ID, ENV_CLIENT_SECRET)
+        )
+        if not sharepoint_configured:
+            st.caption(
+                "Not set up yet: set SHAREPOINT_TENANT_ID / "
+                "SHAREPOINT_CLIENT_ID / SHAREPOINT_CLIENT_SECRET in the "
+                "environment or Streamlit secrets before syncing."
+            )
         if st.button(
             "Sync SharePoint folder",
             icon=":material/folder_shared:",
-            disabled=not sharepoint_url.strip() or not can(role, "index"),
+            disabled=not sharepoint_url.strip() or not can(role, "index") or not sharepoint_configured,
         ):
             with st.spinner("Syncing SharePoint folder ..."):
                 added, errors = sync_sharepoint_folder(sharepoint_url)
@@ -1143,6 +1285,21 @@ def main() -> None:
             value=preset["model"],
             key=f"model_{provider}",
         )
+        privacy_deny = st.checkbox(
+            "Block training (OpenRouter)",
+            value=True,
+            help="Ask OpenRouter not to route to providers that train on "
+            "prompts (data_collection=deny). Some models may become "
+            "unavailable. Ignored by non-OpenRouter and local providers. "
+            "Obvious secrets in documents are always redacted before sending.",
+        )
+        _model_name = model.strip().lower()
+        if _model_name.endswith(":free") or _model_name == "openrouter/free":
+            st.warning(
+                "Free model: the hosting provider may log or train on the "
+                "document chunks sent to it. For private documents use a "
+                "local model (Ollama/LM Studio) or a no-training endpoint."
+            )
         api_key_input = st.text_input(
             "API key",
             type="password",
@@ -1171,7 +1328,8 @@ def main() -> None:
                 try:
                     with st.spinner("Embedding chunks ..."):
                         made = update_embeddings(
-                            embed_key, base_url, embedding_model.strip()
+                            embed_key, base_url, embedding_model.strip(),
+                            deny_training=privacy_deny,
                         )
                     st.success(
                         f"Embedded {made} chunks." if made else "Embeddings are up to date."
@@ -1192,6 +1350,13 @@ def main() -> None:
             st.session_state["theme"] = "Dark" if is_light else "Light"
             persist_state()
             st.rerun()
+
+    # ---- KPI strip (after the sidebar, so counts reflect indexing done
+    # by a button click earlier in this same run) ----
+    render_kpi_strip(state)
+    sync_notice = st.session_state.pop("_sync_notice", None)
+    if sync_notice:
+        st.success(sync_notice)
 
     if not state.chunks:
         st.info("Upload and index documents in the sidebar, then ask a question below.")
@@ -1326,7 +1491,8 @@ def main() -> None:
             else:
                 set_activity("Rewriting query", "resolving pronouns & typos")
                 rewrite = rewrite_question(
-                    question, state.messages[:-1], effective_key, model, base_url
+                    question, state.messages[:-1], effective_key, model, base_url,
+                    deny_training=privacy_deny,
                 )
             standalone_query = rewrite["standalone_query"]
             intent = rewrite["intent"]
@@ -1394,6 +1560,7 @@ def main() -> None:
                                 embed_model,
                                 [standalone_query],
                                 base_url=base_url,
+                                deny_training=privacy_deny,
                             )[0],
                             dtype=np.float32,
                         )
@@ -1435,7 +1602,10 @@ def main() -> None:
                 llm_messages = messages or build_messages(
                     question, results_for_llm, state.chunks
                 )
-                for token in stream_answer(effective_key, model, llm_messages, base_url):
+                for token in stream_answer(
+                    effective_key, model, llm_messages, base_url,
+                    deny_training=privacy_deny,
+                ):
                     if first_token:
                         # The streaming text is the indicator now.
                         activity_placeholder.empty()

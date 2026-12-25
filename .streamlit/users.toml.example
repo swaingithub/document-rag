@@ -1,5 +1,5 @@
 # Optional login accounts. Copy to .streamlit/users.toml (gitignored) to
-# enable login; without that file the app runs in single-user local mode.
+# enable login; without that file the app runs as a no-login shared workspace.
 # Generate each password_hash with:  python auth.py
 # Roles: admin (all actions) | member (ask/index/embed) | viewer (ask only)
 # All signed-in users share one workspace of documents/chat.

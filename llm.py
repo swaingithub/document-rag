@@ -6,6 +6,7 @@ import difflib
 import json
 import os
 import re
+from urllib.parse import urlparse
 
 from retrieval import BM25Index, Chunk, tokenize
 from text_utils import FALLBACK_ANSWER
@@ -105,6 +106,54 @@ Respond ONLY with valid JSON, no markdown fences, no extra text."""
 
 MISSING_KEY_ERROR = "Missing API key. Add it in the sidebar or set the provider's API key environment variable."
 
+# --- Privacy safeguards for text sent to third-party models -----------------
+# Stored documents are never altered; redaction applies only to the copy
+# transmitted to an LLM/embedding provider.
+
+_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+    re.DOTALL,
+)
+_SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"\bsk-(?:or-v1-)?[A-Za-z0-9_-]{8,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}"), "[REDACTED_TOKEN]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer [REDACTED]"),
+    (
+        re.compile(
+            r"\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?token|client[_-]?secret)\b"
+            r"(\s*[:=]\s*)[\"']?[^\s\"']{4,}",
+            re.IGNORECASE,
+        ),
+        r"\1\2[REDACTED]",
+    ),
+]
+
+
+def redact_secrets(text: str) -> str:
+    """Replace obvious credentials in text about to be sent to a model."""
+    redacted = _PRIVATE_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", text or "")
+    for pattern, replacement in _SECRET_PATTERNS:
+        redacted = pattern.sub(replacement, redacted)
+    return redacted
+
+
+def privacy_extra_body(base_url: str, *, deny_training: bool = True) -> dict:
+    """OpenRouter provider routing that refuses providers which train on prompts.
+
+    Returns {} for non-OpenRouter endpoints (their APIs have different
+    terms and may reject unknown fields) or when the user opts out, so
+    callers can pass the result as extra_body only when non-empty.
+    """
+    if not deny_training:
+        return {}
+    host = (urlparse(base_url or "").hostname or "").lower()
+    if host != "openrouter.ai" and not host.endswith(".openrouter.ai"):
+        return {}
+    return {"provider": {"data_collection": "deny"}}
+
+
 def get_api_key(sidebar_value: str | None, env_name: str = "OPENROUTER_API_KEY") -> str | None:
     key = (sidebar_value or "").strip() or os.environ.get(env_name, "").strip()
     return key or None
@@ -182,6 +231,8 @@ def rewrite_question(
     api_key: str | None,
     model: str,
     base_url: str = OPENROUTER_BASE_URL,
+    *,
+    deny_training: bool = True,
 ) -> dict:
     """Use the LLM to rewrite the question into a standalone query, detect intent,
     and generate keyword variants. Falls back to raw QA on failure or missing key."""
@@ -199,13 +250,14 @@ def rewrite_question(
     context_lines = []
     for m in history[-4:]:
         role = m["role"]
-        content = (m.get("content") or "")[:REWRITE_HISTORY_CHARS]
+        content = redact_secrets((m.get("content") or "")[:REWRITE_HISTORY_CHARS])
         context_lines.append(f"{role.upper()}: {content}")
     conversation = "\n".join(context_lines)
 
-    user = f"CONVERSATION HISTORY:\n{conversation}\n\nNEW QUESTION: {question}"
+    user = f"CONVERSATION HISTORY:\n{conversation}\n\nNEW QUESTION: {redact_secrets(question)}"
 
     try:
+        extra = privacy_extra_body(base_url, deny_training=deny_training)
         resp = client.chat.completions.create(
             model=model,
             messages=[
@@ -213,6 +265,7 @@ def rewrite_question(
                 {"role": "user", "content": user},
             ],
             temperature=0.0,
+            **({"extra_body": extra} if extra else {}),
         )
         text = resp.choices[0].message.content or "{}"
         result = json.loads(text)
@@ -247,12 +300,12 @@ def _clip_context(text: str) -> str:
 def build_messages(question: str, retrieved: list[tuple[Chunk, float]], all_chunks: list[Chunk]) -> list[dict]:
     meta = build_meta_header(all_chunks)
     context = "\n\n".join(
-        f"[{chunk.filename}, Page {chunk.page}]\n{_clip_context(chunk.text)}"
+        f"[{chunk.filename}, Page {chunk.page}]\n{_clip_context(redact_secrets(chunk.text))}"
         for chunk, _score in retrieved
     )
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": f"{meta}CONTEXT:\n{context}\n\nQUESTION: {question}"},
+        {"role": "user", "content": f"{meta}CONTEXT:\n{context}\n\nQUESTION: {redact_secrets(question)}"},
     ]
 
 def stream_answer(
@@ -260,20 +313,45 @@ def stream_answer(
     model: str,
     messages: list[dict],
     base_url: str = OPENROUTER_BASE_URL,
+    *,
+    deny_training: bool = True,
 ):
     from openai import OpenAI
 
     client = OpenAI(base_url=base_url, api_key=api_key)
-    stream = client.chat.completions.create(
-        model=model,
-        messages=messages,
-        temperature=0.0,
-        max_tokens=MAX_ANSWER_TOKENS,
-        stream=True,
-    )
-    for part in stream:
-        if part.choices and part.choices[0].delta.content:
-            yield part.choices[0].delta.content
+    safe_messages = [
+        {
+            **message,
+            "content": redact_secrets(message["content"])
+            if isinstance(message.get("content"), str)
+            else message.get("content"),
+        }
+        for message in messages
+    ]
+    extra = privacy_extra_body(base_url, deny_training=deny_training)
+    yielded = False
+    try:
+        stream = client.chat.completions.create(
+            model=model,
+            messages=safe_messages,
+            temperature=0.0,
+            max_tokens=MAX_ANSWER_TOKENS,
+            stream=True,
+            **({"extra_body": extra} if extra else {}),
+        )
+        for part in stream:
+            if part.choices and part.choices[0].delta.content:
+                yielded = True
+                yield part.choices[0].delta.content
+    except Exception as exc:
+        if extra and not yielded:
+            raise RuntimeError(
+                "No OpenRouter provider is available for this model without "
+                "training on prompts (Block training is on). Unticked "
+                "'Block training (OpenRouter)' in the sidebar, or choose "
+                "another model."
+            ) from exc
+        raise
 
 
 def embed_texts(
@@ -282,14 +360,21 @@ def embed_texts(
     texts: list[str],
     base_url: str = OPENROUTER_BASE_URL,
     batch_size: int = 64,
+    *,
+    deny_training: bool = True,
 ) -> list[list[float]]:
     """Embed texts with any OpenAI-compatible /embeddings endpoint."""
     from openai import OpenAI
 
     client = OpenAI(base_url=base_url, api_key=api_key)
+    extra = privacy_extra_body(base_url, deny_training=deny_training)
     vectors: list[list[float]] = []
     for start in range(0, len(texts), batch_size):
-        batch = texts[start : start + batch_size]
-        response = client.embeddings.create(model=model, input=batch)
+        batch = [redact_secrets(t) for t in texts[start : start + batch_size]]
+        response = client.embeddings.create(
+            model=model,
+            input=batch,
+            **({"extra_body": extra} if extra else {}),
+        )
         vectors.extend(item.embedding for item in response.data)
     return vectors

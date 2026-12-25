@@ -4,6 +4,7 @@ __pycache__/
 .chroma_db/
 rag_store.json
 rag_store*.npy
+rag_stores/
 rag_app.log
 .streamlit/secrets.toml
 .streamlit/users.toml

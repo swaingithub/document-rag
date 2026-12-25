@@ -1,8 +1,8 @@
 """Optional local user accounts and role permissions (stdlib only).
 
 Auth is disabled unless ``.streamlit/users.toml`` exists (see
-``users.toml.example``); with no users file the app keeps its original
-single-user local mode. Accounts share one workspace: roles gate actions
+``users.toml.example``); with no users file the app runs as a no-login
+shared workspace on that one server. Accounts share one workspace: roles gate actions
 (ask / index / embed / clear), they do not isolate documents per user.
 
 Generate a password hash with ``python auth.py`` (interactive prompt) and

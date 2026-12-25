@@ -6,6 +6,8 @@ rag_store.json
 rag_store*.npy
 rag_app.log
 .streamlit/secrets.toml
+.streamlit/users.toml
+.streamlit/drive-credentials.json
 *.env
 .DS_Store
 .ipynb_checkpoints

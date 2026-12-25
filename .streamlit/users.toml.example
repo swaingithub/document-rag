@@ -1,0 +1,15 @@
+# Optional login accounts. Copy to .streamlit/users.toml (gitignored) to
+# enable login; without that file the app runs in single-user local mode.
+# Generate each password_hash with:  python auth.py
+# Roles: admin (all actions) | member (ask/index/embed) | viewer (ask only)
+# All signed-in users share one workspace of documents/chat.
+
+[[users]]
+username = "alice"
+password_hash = "pbkdf2_sha256$600000$<salt-hex>$<digest-hex>"
+role = "admin"
+
+[[users]]
+username = "bob"
+password_hash = "pbkdf2_sha256$600000$<salt-hex>$<digest-hex>"
+role = "viewer"

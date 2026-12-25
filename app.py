@@ -10,9 +10,11 @@ Run:  streamlit run app.py
 
 from __future__ import annotations
 
+import csv
 import html
 import io
 import ipaddress
+import os
 import re
 import socket
 import time
@@ -27,8 +29,16 @@ from urllib.parse import urldefrag, urljoin, urlparse
 import numpy as np
 import streamlit as st
 from docx import Document
+from openpyxl import load_workbook
 from pypdf import PdfReader
 
+from auth import authenticate, can, load_users
+from drive import build_service, fetch_file, iter_folder_files
+from sharepoint import ENV_CLIENT_ID, ENV_CLIENT_SECRET, ENV_TENANT_ID
+from sharepoint import build_client as build_sharepoint_client
+from sharepoint import fetch_file as fetch_sharepoint_file
+from sharepoint import iter_folder_files as iter_sharepoint_files
+from sharepoint import resolve_folder as resolve_sharepoint_folder
 from llm import (
     MISSING_KEY_ERROR,
     PROVIDERS,
@@ -119,16 +129,183 @@ USER_AGENT = "DocumentQA/1.0 (+local RAG app)"
 # ---------------------------------------------------------------------------
 # Document extraction and chunking
 # ---------------------------------------------------------------------------
+# Spreadsheet cells per extracted page; keeps a page near one 350-word chunk
+# while the header row is repeated on every page for context.
+SPREADSHEET_MAX_CELLS_PER_PAGE = 150
+
+
+def _cell_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, (str, int, float, bool)):
+        text = str(value)
+    elif hasattr(value, "isoformat"):  # date / datetime / time cells
+        text = value.isoformat()
+    else:
+        text = str(value)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _unique_headers(raw_header: list[str]) -> list[str]:
+    headers: list[str] = []
+    seen: dict[str, int] = {}
+    for index, raw in enumerate(raw_header, start=1):
+        name = raw.strip() or f"Column{index}"
+        if name in seen:
+            seen[name] += 1
+            name = f"{name}_{seen[name]}"
+        else:
+            seen[name] = 1
+        headers.append(name)
+    return headers
+
+
+def _table_to_pages(
+    rows, label: str, start_page: int = 1
+) -> tuple[list[tuple[int, str]], int]:
+    """Turn spreadsheet rows into header-labelled text pages.
+
+    The first non-empty row is the header. Each page repeats the headers and
+    renders rows as ``Row 2: Name=Alice | Amount=500`` so a value stays tied
+    to its column (and sheet/row) in retrieval and in the LLM context.
+    Page numbers are sequential from ``start_page`` and unique per file.
+    """
+    numbered = [
+        (number, [_cell_text(cell) for cell in row])
+        for number, row in enumerate(rows, start=1)
+    ]
+    while numbered and not any(numbered[0][1]):
+        numbered.pop(0)
+    if not numbered:
+        return [], start_page
+
+    width = max(len(row) for _, row in numbered)
+    headers = _unique_headers(numbered[0][1] + [""] * (width - len(numbered[0][1])))
+    data_rows = [(number, row) for number, row in numbered[1:] if any(row)]
+    pages: list[tuple[int, str]] = []
+    if not data_rows:
+        return pages, start_page
+
+    rows_per_page = max(1, min(50, SPREADSHEET_MAX_CELLS_PER_PAGE // max(1, width)))
+    for start in range(0, len(data_rows), rows_per_page):
+        block = data_rows[start : start + rows_per_page]
+        lines = [
+            f"{label} | Rows {block[0][0]}-{block[-1][0]}",
+            "Columns: " + " | ".join(headers),
+        ]
+        for row_number, row in block:
+            padded = row + [""] * (width - len(row))
+            lines.append(
+                f"Row {row_number}: "
+                + " | ".join(f"{header}={value}" for header, value in zip(headers, padded))
+            )
+        pages.append((start_page + len(pages), "\n".join(lines)))
+    return pages, start_page + len(pages)
+
+
+OCR_INSTALL_HINT = "install the optional OCR deps: pip install -r requirements-ocr.txt"
+OCR_MIN_TEXT_CHARS = 20  # pages below this are treated as scanned (no real text layer)
+_OCR_ENGINE = None
+
+
+def _ocr_available() -> bool:
+    try:
+        import pymupdf  # noqa: F401
+        import rapidocr_onnxruntime  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _run_ocr(image_bytes: bytes) -> str:
+    global _OCR_ENGINE
+    if _OCR_ENGINE is None:
+        from rapidocr_onnxruntime import RapidOCR
+
+        _OCR_ENGINE = RapidOCR()
+    result, _elapsed = _OCR_ENGINE(image_bytes)
+    if not result:
+        return ""
+    ordered = sorted(
+        result,
+        key=lambda item: (
+            min(point[1] for point in item[0]),
+            min(point[0] for point in item[0]),
+        ),
+    )
+    return "\n".join(
+        text for item in ordered if (text := str(item[1]).strip())
+    )
+
+
+def _pdf_pages_with_ocr(
+    data: bytes, pages: list[tuple[int, str]]
+) -> list[tuple[int, str]]:
+    """OCR pages whose text layer is missing (scanned pages/images)."""
+    needing = {number for number, text in pages if len(text.strip()) < OCR_MIN_TEXT_CHARS}
+    if not needing:
+        return pages
+    placeholder = (
+        "[Scanned page with no extractable text. "
+        f"To OCR it: {OCR_INSTALL_HINT}]"
+    )
+    if not _ocr_available():
+        if len(needing) == len(pages):
+            raise ValueError(
+                "This PDF has no extractable text (scanned/images) and OCR is not "
+                f"installed - {OCR_INSTALL_HINT}."
+            )
+        return [
+            (number, placeholder if number in needing else text)
+            for number, text in pages
+        ]
+    try:
+        import pymupdf
+
+        doc = pymupdf.open(stream=data, filetype="pdf")
+        try:
+            ocr_text: dict[int, str] = {}
+            for page_number in sorted(needing):
+                pixmap = doc[page_number - 1].get_pixmap(dpi=200)
+                ocr_text[page_number] = _run_ocr(pixmap.tobytes("png"))
+        finally:
+            doc.close()
+    except Exception as exc:
+        if len(needing) == len(pages):
+            raise ValueError(f"OCR failed for this scanned PDF: {exc}") from exc
+        return [
+            (number, placeholder if number in needing else text)
+            for number, text in pages
+        ]
+    return [
+        (number, ocr_text.get(number) or text)
+        for number, text in pages
+    ]
+
+
 def extract_pages(filename: str, data: bytes) -> list[tuple[int, str]]:
-    """Return (page_number, text) pairs for a PDF, DOCX or TXT file."""
+    """Return (page_number, text) pairs for PDF/DOCX/TXT/spreadsheet/image files."""
     suffix = Path(filename).suffix.lower()
 
     if suffix == ".pdf":
         reader = PdfReader(io.BytesIO(data))
-        return [
+        pages = [
             (page_number, page.extract_text() or "")
             for page_number, page in enumerate(reader.pages, start=1)
         ]
+        return _pdf_pages_with_ocr(data, pages)
+
+    if suffix in (".png", ".jpg", ".jpeg", ".webp"):
+        if not _ocr_available():
+            raise ValueError(
+                f"Image OCR is not installed - {OCR_INSTALL_HINT}."
+            )
+        try:
+            return [(1, _run_ocr(data))]
+        except Exception as exc:
+            raise ValueError(f"OCR failed for this image: {exc}") from exc
 
     if suffix == ".docx":
         document = Document(io.BytesIO(data))
@@ -142,6 +319,41 @@ def extract_pages(filename: str, data: bytes) -> list[tuple[int, str]]:
 
     if suffix == ".txt":
         return [(1, data.decode("utf-8", errors="replace"))]
+
+    if suffix in (".csv", ".tsv"):
+        text = data.decode("utf-8-sig", errors="replace")
+        if suffix == ".tsv":
+            delimiter = "\t"
+        else:
+            sample = next((line for line in text.splitlines() if line.strip()), "")
+            try:
+                delimiter = csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
+            except csv.Error:
+                delimiter = ","
+        rows = csv.reader(io.StringIO(text), delimiter=delimiter)
+        pages, _ = _table_to_pages(rows, label=Path(filename).stem or "Table")
+        return pages or [(1, "")]
+
+    if suffix == ".xlsx":
+        workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        try:
+            pages: list[tuple[int, str]] = []
+            page_number = 1
+            for sheet in workbook.worksheets:
+                if sheet.sheet_state != "visible":
+                    continue
+                sheet_pages, page_number = _table_to_pages(
+                    sheet.iter_rows(values_only=True),
+                    label=f"Sheet: {sheet.title}",
+                    start_page=page_number,
+                )
+                pages.extend(sheet_pages)
+            return pages or [(1, "")]
+        finally:
+            workbook.close()
+
+    if suffix == ".xls":
+        raise ValueError("Unsupported file type: .xls (save the workbook as .xlsx first)")
 
     raise ValueError(f"Unsupported file type: {suffix}")
 
@@ -500,6 +712,71 @@ def index_urls(
     return added, errors
 
 
+def sync_drive_folder(folder_id: str) -> tuple[int, list[str]]:
+    """Index every supported file under a Google Drive folder (deduplicated)."""
+    state = get_state()
+    known = {(c.filename, c.page, c.text) for c in state.chunks}
+    added = 0
+    errors: list[str] = []
+    try:
+        service = build_service()
+        entries = list(iter_folder_files(service, folder_id.strip()))
+    except Exception as exc:
+        return 0, [f"Google Drive: {exc}"]
+    for entry in entries:
+        label = str(entry.get("name") or entry.get("id") or "file")
+        try:
+            name, data = fetch_file(service, entry)
+            pages = extract_pages(name, data)
+        except Exception as exc:
+            errors.append(f"{label}: {exc}")
+            continue
+        for chunk in chunk_pages(pages, name):
+            key = (chunk.filename, chunk.page, chunk.text)
+            if key not in known:
+                state.chunks.append(chunk)
+                known.add(key)
+                added += 1
+    if added:
+        state.index = BM25Index.build(state.chunks)
+    return added, errors
+
+
+def sync_sharepoint_folder(folder_url: str) -> tuple[int, list[str]]:
+    """Index every supported file under a SharePoint folder (deduplicated)."""
+    state = get_state()
+    known = {(c.filename, c.page, c.text) for c in state.chunks}
+    added = 0
+    errors: list[str] = []
+    try:
+        client = build_sharepoint_client(
+            os.environ.get(ENV_TENANT_ID) or get_secret(ENV_TENANT_ID) or "",
+            os.environ.get(ENV_CLIENT_ID) or get_secret(ENV_CLIENT_ID) or "",
+            os.environ.get(ENV_CLIENT_SECRET) or get_secret(ENV_CLIENT_SECRET) or "",
+        )
+        drive_id, folder_item_id = resolve_sharepoint_folder(client, folder_url)
+        entries = list(iter_sharepoint_files(client, drive_id, folder_item_id))
+    except Exception as exc:
+        return 0, [f"SharePoint: {exc}"]
+    for entry in entries:
+        label = str(entry.get("name") or entry.get("id") or "file")
+        try:
+            name, data = fetch_sharepoint_file(client, entry)
+            pages = extract_pages(name, data)
+        except Exception as exc:
+            errors.append(f"{label}: {exc}")
+            continue
+        for chunk in chunk_pages(pages, name):
+            key = (chunk.filename, chunk.page, chunk.text)
+            if key not in known:
+                state.chunks.append(chunk)
+                known.add(key)
+                added += 1
+    if added:
+        state.index = BM25Index.build(state.chunks)
+    return added, errors
+
+
 # ---------------------------------------------------------------------------
 # Session state
 # ---------------------------------------------------------------------------
@@ -649,8 +926,41 @@ def reset_documents() -> None:
 # ---------------------------------------------------------------------------
 # App
 # ---------------------------------------------------------------------------
+def _current_role() -> str | None:
+    user = st.session_state.get("auth_user")
+    return user["role"] if user else None
+
+
+def _render_login(users) -> None:
+    st.header("Sign in")
+    st.caption("This workspace requires login. Ask an admin for an account.")
+    with st.form("login_form"):
+        username = st.text_input("Username")
+        password = st.text_input("Password", type="password")
+        submitted = st.form_submit_button("Sign in", type="primary")
+    if submitted:
+        user = authenticate(users, username, password)
+        if user is None:
+            st.error("Invalid username or password.")
+        else:
+            st.session_state["auth_user"] = {
+                "username": user.username,
+                "role": user.role,
+            }
+            st.rerun()
+
+
 def main() -> None:
     st.set_page_config(page_title="Document Q&A", page_icon=":material/description:", layout="wide")
+    try:
+        users = load_users()
+    except ValueError as exc:
+        st.error(f"Login is misconfigured: {exc}")
+        return
+    if users and not st.session_state.get("auth_user"):
+        _render_login(users)
+        return
+    role = _current_role()
     state = get_state()
     st.session_state.setdefault("theme", "Dark")
     st.markdown(ANIMATION_CSS, unsafe_allow_html=True)
@@ -660,7 +970,7 @@ def main() -> None:
     # ---- Header ----
     st.markdown(
         f'<div class="app-header">{SPARKLE_SVG}<h1 class="app-title">Document Q&A</h1></div>'
-        '<p class="app-subtitle">Ask questions across your PDF, DOCX and TXT files. '
+        '<p class="app-subtitle">Ask questions across your PDF, DOCX, TXT, spreadsheet and scanned/image files. '
         'Retrieval runs locally with BM25; answers are written by a free OpenRouter model.</p>',
         unsafe_allow_html=True,
     )
@@ -669,18 +979,34 @@ def main() -> None:
     render_kpi_strip(state)
 
     with st.sidebar:
+        auth_user = st.session_state.get("auth_user")
+        if auth_user:
+            st.caption(
+                f"Signed in as **{html.escape(auth_user['username'])}** "
+                f"({html.escape(auth_user['role'])})"
+            )
+            if st.button("Sign out", icon=":material/logout:"):
+                del st.session_state["auth_user"]
+                st.rerun()
         st.header("Documents")
+        if users and not can(role, "index"):
+            st.caption(
+                "View-only role: you can ask questions, but cannot index "
+                "documents, build embeddings, or clear the workspace."
+            )
         files = st.file_uploader(
             "Upload documents",
-            type=["pdf", "docx", "txt"],
+            type=["pdf", "docx", "txt", "csv", "tsv", "xlsx", "png", "jpg", "jpeg", "webp"],
             accept_multiple_files=True,
-            help="Text-based PDFs only - scanned PDFs need OCR first.",
+            help="Spreadsheets (CSV/TSV/XLSX) are indexed row by row, sheet by sheet. "
+            "Scanned PDFs and images are OCR'd when the optional deps are installed "
+            "(requirements-ocr.txt).",
         )
         if st.button(
             "Index documents",
             type="primary",
             icon=":material/upload_file:",
-            disabled=not files,
+            disabled=not files or not can(role, "index"),
         ):
             added, errors = add_documents(files)
             for error in errors:
@@ -718,7 +1044,7 @@ def main() -> None:
         if st.button(
             "Index URLs",
             icon=":material/link:",
-            disabled=not url_input.strip(),
+            disabled=not url_input.strip() or not can(role, "index"),
         ):
             with st.spinner("Fetching documentation ..."):
                 added, errors = index_urls(
@@ -733,6 +1059,52 @@ def main() -> None:
             "Uses the docs sitemap and same-scope links, honours robots.txt, "
             "and indexes compact section chunks."
         )
+
+        st.divider()
+        st.subheader("Google Drive folder")
+        drive_folder_id = st.text_input(
+            "Drive folder ID",
+            placeholder="1AbC... folder id from the Drive URL",
+            help="Share the folder (read-only) with your service account email, "
+            "save its key at .streamlit/drive-credentials.json (or set "
+            "GOOGLE_SERVICE_ACCOUNT_FILE), then sync. Subfolders are included; "
+            "Google Docs/Sheets/Slides export to TXT/CSV/PDF.",
+        )
+        if st.button(
+            "Sync Drive folder",
+            icon=":material/folder_open:",
+            disabled=not drive_folder_id.strip() or not can(role, "index"),
+        ):
+            with st.spinner("Syncing Drive folder ..."):
+                added, errors = sync_drive_folder(drive_folder_id)
+            for error in errors:
+                st.error(error)
+            if added:
+                persist_state()
+                st.success(f"Indexed {added} new chunks from Drive.")
+
+        st.divider()
+        st.subheader("SharePoint folder")
+        sharepoint_url = st.text_input(
+            "SharePoint folder URL",
+            placeholder="https://contoso.sharepoint.com/sites/team/Shared Documents/Reports",
+            help="Paste the folder URL from the SharePoint library address bar. "
+            "Requires an Azure AD app with Microsoft Graph Sites.Read.All "
+            "(admin consent) and SHAREPOINT_TENANT_ID / SHAREPOINT_CLIENT_ID / "
+            "SHAREPOINT_CLIENT_SECRET set in the environment or secrets.",
+        )
+        if st.button(
+            "Sync SharePoint folder",
+            icon=":material/folder_shared:",
+            disabled=not sharepoint_url.strip() or not can(role, "index"),
+        ):
+            with st.spinner("Syncing SharePoint folder ..."):
+                added, errors = sync_sharepoint_folder(sharepoint_url)
+            for error in errors:
+                st.error(error)
+            if added:
+                persist_state()
+                st.success(f"Indexed {added} new chunks from SharePoint.")
 
         if state.chunks:
             file_counts: dict[str, int] = {}
@@ -750,7 +1122,7 @@ def main() -> None:
         if st.button(
             "Clear documents",
             icon=":material/delete_outline:",
-            disabled=not state.chunks,
+            disabled=not state.chunks or not can(role, "clear"),
         ):
             reset_documents()
             persist_state()
@@ -786,7 +1158,7 @@ def main() -> None:
         if st.button(
             "Build embeddings",
             icon=":material/scatter_plot:",
-            disabled=not (embedding_model.strip() and state.chunks),
+            disabled=not (embedding_model.strip() and state.chunks) or not can(role, "embed"),
         ):
             embed_key = (
                 get_api_key(api_key_input, preset["env"])
@@ -1091,7 +1463,8 @@ def main() -> None:
 
         state.metrics.record(latency_ms, len(results_ui), error=bool(error))
         get_logger().info(
-            "query intent=%s retrieved=%d latency_ms=%.1f error=%s",
+            "query user=%s intent=%s retrieved=%d latency_ms=%.1f error=%s",
+            (st.session_state.get("auth_user") or {}).get("username", "local"),
             intent,
             len(results_ui),
             latency_ms,

@@ -1,0 +1,4 @@
+# Optional Google Drive folder sync (not installed by default).
+-r requirements.txt
+google-api-python-client>=2.100
+google-auth>=2.20

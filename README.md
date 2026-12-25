@@ -11,7 +11,7 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 | Layer | Tech | Role |
 |---|---|---|
 | UI | Streamlit | Dark chat UI, live streaming, source cards, copy answer |
-| Extraction | `pypdf`, `python-docx` | PDF page-by-page text, DOCX paragraphs/tables, plain TXT |
+| Extraction | `pypdf`, `python-docx`, `openpyxl`, optional OCR | PDF page-by-page text, DOCX paragraphs/tables, plain TXT, CSV/TSV/XLSX rows labelled by column header, scanned PDF pages/images via optional RapidOCR |
 | Web ingestion | stdlib `urllib` + `HTMLParser` | Fetch docs URLs, crawl same-path pages, section-aware chunks, SSRF guard, robots.txt |
 | Chunking | Custom word splitter | 350 words per chunk, 60-word overlap; tracks `filename`, `page`, `chunk_id`, `url`, `section` |
 | Retrieval | NumPy BM25 | Okapi BM25 + Multi-Query BM25 + RRF + optional dense hybrid (embeddings) + lexical reranker |
@@ -23,7 +23,11 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 
 - **Any model provider**: pick OpenRouter, OpenAI, Groq, Together, DeepSeek, Mistral, local Ollama/LM Studio, or enter a custom base URL
 - **Session persistence**: indexed chunks, chat history and theme are saved to `rag_store.json` and restored after a reload
-- **Multi-file upload**: PDF, DOCX, TXT — indexed with deduplication
+- **Multi-file upload**: PDF, DOCX, TXT, CSV, TSV, XLSX, PNG/JPG/WEBP — indexed with deduplication. Spreadsheets are indexed row by row (`Row 2: Name=Alice | Amount=500`) with the header repeated on every page and the sheet name in the text; saved values are used, not formulas, and legacy `.xls` is not supported
+- **Optional OCR for scanned documents**: with `requirements-ocr.txt` installed, PDF pages without a text layer and uploaded images are OCR'd automatically (RapidOCR models ship in the wheel — no Tesseract binary, no downloads). Without it, a scanned-only PDF is rejected with install instructions and a mixed PDF keeps its text pages
+- **Optional login & roles**: copy `.streamlit/users.toml.example` to `.streamlit/users.toml` (gitignored) to require sign-in; `admin` can do everything, `member` can ask/index/embed, `viewer` can only ask. No users file = original single-user local mode. All signed-in users share one workspace — this is action permission, not per-document ACL
+- **Optional Google Drive sync**: with `requirements-drive.txt` installed, sync a whole Drive folder (subfolders included, Google Docs/Sheets/Slides exported to TXT/CSV/PDF) using a read-only service account — no per-user OAuth flow. Re-syncing deduplicates unchanged files
+- **Optional SharePoint sync**: sync a Microsoft 365 document-library folder via Microsoft Graph (app-only Azure AD credentials, stdlib-only client — no new dependencies). Subfolders are recursed and re-syncs deduplicate
 - **Documentation URLs**: index any public docs page (one per line); crawls up to 12 same-path pages, extracts headings and sections, and shows the source URL under each citation
 - **BM25 retrieval**: Top-K lexical search, no embeddings, no model downloads
 - **Multi-Query BM25 + RRF**: Query variants fused with Reciprocal Rank Fusion for better recall on conceptual questions
@@ -54,6 +58,7 @@ cd document-rag
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+# Optional, only for scanned PDFs/images: pip install -r requirements-ocr.txt
 
 # 3. Get an API key from your provider
 #    OpenRouter (default, free tier): https://openrouter.ai/keys
@@ -84,10 +89,22 @@ Choose a provider in the sidebar (or set its environment variable). Any OpenAI-c
 
 On Streamlit Cloud, add the key under **Settings → Secrets**. Locally, copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` (gitignored) or export the env var.
 
+## Optional login & roles
+
+Generate a password hash with `python auth.py` (interactive prompt; hashes are PBKDF2-HMAC-SHA256, stdlib only), then copy `.streamlit/users.toml.example` to `.streamlit/users.toml` and fill in one `[[users]]` block per person with `username`, `password_hash`, and `role` (`admin` / `member` / `viewer`). With no users file the app stays in single-user local mode, exactly as before. Serve login-enabled deployments behind HTTPS or a trusted proxy/VPN — this is a small local/LAN login, not an identity platform, and all signed-in users share the same documents and chat history.
+
+## Optional Google Drive sync
+
+`pip install -r requirements-drive.txt`, create a Google Cloud service account key (JSON), share the Drive folder read-only with the service account's email, and save the key at `.streamlit/drive-credentials.json` (gitignored) or point `GOOGLE_SERVICE_ACCOUNT_FILE` at it. Paste the folder ID (from its Drive URL) in the sidebar and click **Sync Drive folder**; subfolders are recursed, unsupported types are skipped, files over 25 MB are reported and skipped, and re-syncs deduplicate. This uses a service account, so it suits a self-hosted server; per-user OAuth is not included.
+
+## Optional SharePoint sync
+
+Register an app in Azure AD (App registrations → client secret), add the Microsoft Graph **application** permission `Sites.Read.All`, and grant admin consent. Set `SHAREPOINT_TENANT_ID`, `SHAREPOINT_CLIENT_ID`, and `SHAREPOINT_CLIENT_SECRET` in the environment or Streamlit secrets (never commit them), then paste a folder URL like `https://<tenant>.sharepoint.com/sites/<site>/<library>/<folder>` in the sidebar and click **Sync SharePoint folder**. Subfolders are recursed, unsupported types are skipped, files over 25 MB are reported and skipped, and re-syncs deduplicate. The Azure app's access is tenant-wide for sites it can read — scope it down with SharePoint site-access policies if your organisation requires that.
+
 ## Architecture
 
 ```
-Upload files → Extract (pypdf / python-docx / TXT) ─┐
+Upload files → Extract (pypdf / python-docx / TXT / CSV·TSV·XLSX rows) ─┐
 Docs URL → Fetch + crawl (urllib) → sections ────────┤
                                                     ↓
                               Chunk (350w / 60w overlap)
@@ -159,6 +176,9 @@ For 10k documents and 100 users: move chunks to a vector store (Chroma/pgvector)
 
 ```
 app.py               Streamlit entrypoint: ingestion, session state, main flow
+auth.py              Optional users.toml login + role permissions (stdlib only)
+drive.py             Optional Google Drive folder sync (lazy google-api imports)
+sharepoint.py        Optional SharePoint sync via Microsoft Graph (stdlib only)
 retrieval.py         Chunk model, BM25, RRF fusion, lexical reranker
 storage.py           JSON persistence for chunks/chat/theme
 llm.py               Providers, prompts, query planning, streaming
@@ -198,7 +218,7 @@ The suite covers BM25/RRF ranking, chunking and metadata, LaTeX normalization, q
 ## Requirements
 
 - Python 3.10+
-- `streamlit`, `openai`, `numpy`, `pypdf`, `python-docx`
+- `streamlit`, `openai`, `numpy`, `pypdf`, `python-docx`, `openpyxl`
 - An API key for your chosen provider (local Ollama/LM Studio needs none)
 
 ## Notes

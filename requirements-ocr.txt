@@ -1,0 +1,6 @@
+# Optional OCR for scanned PDFs and images (not installed by default).
+# RapidOCR bundles its models in the wheel, so no Tesseract/system OCR
+# binary and no model downloads at runtime are needed.
+-r requirements.txt
+pymupdf>=1.24
+rapidocr-onnxruntime>=1.3

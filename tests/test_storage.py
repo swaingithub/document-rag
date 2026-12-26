@@ -447,3 +447,110 @@ def test_broken_old_file_is_left_alone():
     path.write_text("{not json")
     assert storage.find_by_token(good) and storage.find_by_token(bad) is None
     assert path.read_text() == "{not json"
+
+
+# --- sessions, backup, old copies ---------------------------------------------
+
+def test_sessions_end(clock):
+    token = storage.start_session("Ada", "proof", 14 * storage.DAY)
+    assert storage.find_session(token) == ("ada", "proof")
+    assert storage.find_session("") is None and storage.find_session("other") is None
+    assert token.encode() not in files_on_disk()
+    clock.days = 14.1
+    assert storage.find_session(token) is None
+    storage.purge()
+    with storage._reading() as db:
+        assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
+    token = storage.start_session("Ada", "proof", 60)
+    storage.end_session(token)
+    assert storage.find_session(token) is None
+
+
+def test_backup_and_restore(clock):
+    ws = make()
+    add(ws, "before")
+    answer(ws, "c", ask(ws, "c", "question?"))
+    saved = storage.backup()
+    assert b"question?" not in saved
+    storage.remove_file(ws, "a.txt", "ada")
+    storage.delete_chat(ws, "c", "ada")
+    other = make("Made later")
+    before = storage.signal(ws, "c")
+    clock.days = 40  # documents would be past their time
+
+    assert storage.restore(saved) == 1
+    kept = Path("rag_stores/before-restore.db")
+    assert stat.S_IMODE(kept.stat().st_mode) == 0o600
+    earlier = kept.read_bytes()
+    os.utime(kept, (storage.now(), storage.now()))
+    storage.purge(every=0)
+    assert kept.exists()
+    assert [c.text for c in docs(ws)] == ["before"]
+    assert storage.workspace(other) is None
+    assert storage.chats(ws) == []  # a chat past its time doesn't come back
+    assert storage.signal(ws, "c") != before
+    assert storage.restore(earlier) == 2 and storage.workspace(other)
+    assert sorted(p.name for p in Path("rag_stores").iterdir()
+                  if not p.name.startswith("docuask.db")) == ["before-restore.db"]
+    clock.days = 60
+    storage.purge(every=0)
+    assert not kept.exists()
+
+
+def test_restore_refuses_other_files(monkeypatch):
+    ws = make()
+    add(ws, "text")
+    saved = storage.backup()
+    other = sqlite_file()
+    for wrong in (b"", b"not a database", other, saved[:5000]):
+        with pytest.raises(StorageError):
+            storage.restore(wrong)
+    monkeypatch.setattr(storage, "_data_key", lambda: b"k" * 32)
+    Path("rag_stores").rename("mine")
+    storage._stores.clear()
+    make("With another key")
+    with pytest.raises(StorageError, match="another DATA_KEY"):
+        storage.restore(saved)
+    assert not list(Path("rag_stores").glob("*.tmp*"))
+
+
+def sqlite_file():
+    import sqlite3
+
+    with sqlite3.connect("other.db") as db:
+        db.execute("CREATE TABLE cats (name TEXT)")
+    db.close()
+    return Path("other.db").read_bytes()
+
+
+def test_backup_while_people_work():
+    ws = make()
+    stop = threading.Event()
+    problems = []
+
+    def work():
+        n = 0
+        while not stop.is_set():
+            try:
+                ask(ws, "c", f"question {n}")
+                n += 1
+            except Exception as exc:
+                problems.append(exc)
+
+    person = threading.Thread(target=work)
+    person.start()
+    copies = [storage.backup() for _ in range(5)]
+    stop.set()
+    person.join()
+    assert problems == [] and storage.restore(copies[-1]) == 1
+
+
+def test_old_copies_are_deleted_only_on_request():
+    token = storage.generate_workspace_token()
+    old_file(token)
+    ws = storage.find_by_token(token).id
+    Path("rag_stores/old/note.txt").write_text("mine")
+    assert len(storage.old_copies()) == 1
+    assert storage.delete_old_copies() == 1 and storage.old_copies() == []
+    assert Path("rag_stores/old/note.txt").exists()  # not ours to delete
+    assert len(docs(ws)) == 2

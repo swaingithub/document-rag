@@ -27,4 +27,4 @@ EXPOSE 8501
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD python -c "import os, urllib.request as u; u.urlopen(f'http://localhost:{os.environ[\"PORT\"]}/_stcore/health', timeout=3)" || exit 1
 
-CMD ["sh", "-c", "exec streamlit run app.py --server.port=$PORT --server.address=0.0.0.0 --server.headless=true"]
+CMD ["sh", "-c", "exec streamlit run server.py --server.port=$PORT --server.address=0.0.0.0 --server.headless=true"]

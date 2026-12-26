@@ -3,9 +3,11 @@
 import re
 
 import pytest
+from starlette.routing import Route
 
 import auth
 import sharing
+import staying
 import storage
 from helpers import (
     HASH, PASSWORD, account, as_user, button, chats, field, files, labels, press,
@@ -404,3 +406,135 @@ def test_live_updates_wait_while_a_dialog_is_open(team):
     assert app.session_state["_dialog_open"] and invite_link(app)
     app.run()
     assert not app.session_state["_dialog_open"]
+
+
+# --- staying signed in -------------------------------------------------------
+
+@pytest.fixture
+def server(monkeypatch):
+    """The web server's cookie address, called as a browser would."""
+    from starlette.applications import Starlette
+    from starlette.testclient import TestClient
+
+    import server as module
+
+    monkeypatch.setattr(staying, "available", True)
+    return TestClient(Starlette(routes=[Route("/session", module.session, methods=["POST"])]),
+                      base_url="https://docuask.test")
+
+
+def returning(monkeypatch, cookie, **query):
+    """A browser that comes back with its cookie."""
+    monkeypatch.setattr(staying, "token", lambda: cookie)
+    app = visit_with(**query)
+    monkeypatch.setattr(staying, "token", lambda: "")
+    return app
+
+
+def visit_with(**query):
+    app = visit()
+    fresh = type(app).from_file(app._script_path, default_timeout=20)
+    for name, value in query.items():
+        fresh.query_params[name] = value
+    return fresh.run()
+
+
+def sign_in_and_stay(server, ws):
+    app = visit()
+    press(app, "Sign in to see your workspaces")
+    app.checkbox[0].check()
+    sign_in(app, "ed")
+    code = app.session_state["_cookie_code"]
+    reply = server.post("/session", content=code, headers={"X-DocuAsk": "1"})
+    press(app, "Team · editor")
+    return app, code, reply
+
+
+def test_stay_signed_in(team, server, monkeypatch):
+    ws, _token = team
+    app, code, reply = sign_in_and_stay(server, ws)
+    header = reply.headers["set-cookie"]
+    assert reply.status_code == 204
+    for part in ("HttpOnly", "Secure", "SameSite=lax", "Max-Age=1209600"):
+        assert part in header
+    cookie = reply.cookies[staying.COOKIE]
+
+    assert ws in app.query_params["w"]
+    back = returning(monkeypatch, cookie, w=ws)
+    assert not back.exception and rights(back) == EDITS  # signed in, same workspace
+    assert returning(monkeypatch, "wrong", w=ws).chat_input == []
+
+    press(back, "Sign out")
+    assert "w" not in back.query_params
+    assert not returning(monkeypatch, cookie, w=ws).chat_input  # ended on the server too
+
+
+def test_cookie_ends_with_the_password_and_the_account(team, server, monkeypatch):
+    ws, _token = team
+    cookie = sign_in_and_stay(server, ws)[2].cookies[staying.COOKIE]
+    new = auth.User("Ed", auth.hash_password("another long one", iterations=1000), "member")
+    storage.save_account(new, new=False)
+    assert not returning(monkeypatch, cookie, w=ws).chat_input
+
+
+def test_cookie_address_cannot_be_misused(team, server):
+    ws, _token = team
+    _app, code, _reply = sign_in_and_stay(server, ws)
+    again = server.post("/session", content=code, headers={"X-DocuAsk": "1"})
+    assert again.status_code == 403  # a code works once
+    fresh = staying.one_time_code("token")
+    assert server.post("/session", content=fresh).status_code == 403  # as another site would
+    assert server.get("/session").status_code == 405
+    assert server.post("/session", content="x" * 10**6, headers={"X-DocuAsk": "1"}).status_code == 403
+
+
+def test_not_ticked_means_no_cookie(team, server):
+    app = visit()
+    press(app, "Sign in to see your workspaces")
+    sign_in(app, "ed")
+    assert "_cookie_code" not in app.session_state
+
+
+def test_address_of_a_workspace_gives_no_rights(team, monkeypatch):
+    ws, _token = team
+    assert not visit_with(w=ws).chat_input
+    token = storage.start_session("Max", HASH[-16:], 60)
+    assert not returning(monkeypatch, token, w=ws).chat_input
+
+
+# --- backup ------------------------------------------------------------------
+
+def test_only_admins_reach_the_backup(team):
+    ws, token = team
+    assert "Backup" in labels(as_user("Ada", ws))
+    for app in (as_user("Ed", ws), as_user("Max"), with_token(ws, token)):
+        assert "Backup" not in labels(app)
+
+
+def test_backup_restore_and_old_copies_on_screen(team):
+    ws, _token = team
+    folder = storage.DATA_DIR / "old"
+    folder.mkdir()
+    (folder / "rag_store_x.json").write_text("{}")
+    app = as_user("Ada", ws)
+    press(app, "Backup")
+    press(app, "Make a backup")
+    assert not app.exception and app.get("download_button")
+    saved = storage.backup()
+    storage.remove_file(ws, "guide.txt", "Ada")
+
+    field(app.toggle, "Delete old copies without encryption").set_value(True).run()
+    assert button(app, "Delete old copies").disabled
+    field(app.checkbox, "I opened my workspaces and everything is there").check().run()
+    press(app, "Delete old copies")
+    assert storage.old_copies() == [] and not app.exception
+
+    press(app, "Backup")
+    field(app.toggle, "Restore a backup").set_value(True).run()
+    app.file_uploader[-1].upload("wrong.db", b"nonsense", "application/octet-stream").run()
+    assert button(app, "Restore").disabled
+    field(app.checkbox, "Yes, replace everything").check().run()
+    press(app, "Restore")
+    assert "not a DocuAsk backup" in app.error[0].value and files(ws) == []
+    storage.restore(saved)
+    assert files(ws) == ["guide.txt"]

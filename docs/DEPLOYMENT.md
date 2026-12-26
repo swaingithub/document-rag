@@ -13,7 +13,7 @@
 ```bash
 source .venv/bin/activate
 export OPENROUTER_API_KEY="sk-or-..."
-streamlit run app.py
+streamlit run server.py
 ```
 Or copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` (gitignored).
 
@@ -41,7 +41,8 @@ See the README.
 ## State recovery
 - Everything is in `rag_stores/docuask.db`, encrypted with `DATA_KEY`. You need both to restore.
 - Only the text of documents is stored, not the original files.
-- Make a copy while the app runs:
+- In the app, an admin can download a backup and restore it (**Backup**, on the start page or in the sidebar). Uploads are limited to 50 MB in Docker; raise `STREAMLIT_SERVER_MAX_UPLOAD_SIZE` for a bigger backup.
+- Or make a copy on the server while the app runs:
   ```bash
   sqlite3 rag_stores/docuask.db ".backup 'docuask-backup.db'"
   ```

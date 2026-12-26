@@ -433,7 +433,7 @@ def apply_theme(theme: str = "Dark") -> None:
 def _brand_html() -> str:
     return (
         '<div class="brand"><span class="brand-mark" aria-hidden="true"></span>'
-        '<span class="brand-name">Document Q&amp;A</span></div>'
+        '<span class="brand-name">DocuAsk</span></div>'
     )
 
 

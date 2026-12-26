@@ -75,6 +75,9 @@ def test_role_permissions():
     assert auth.can("member", "index") and auth.can("member", "embed")
     assert not auth.can("member", "clear")
     assert auth.can("admin", "clear")
+    assert auth.can(auth.GUEST, "ask")
+    for action in ("create", "index", "embed", "clear"):
+        assert not auth.can(auth.GUEST, action)
     # No-auth local mode (role=None) allows every known action.
     for action in ("ask", "index", "embed", "clear"):
         assert auth.can(None, action)

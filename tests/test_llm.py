@@ -148,3 +148,114 @@ def test_stream_answer_deny_training_error_is_actionable(monkeypatch):
             "key", "model", [{"role": "user", "content": "hi"}],
             base_url="https://openrouter.ai/api/v1",
         ))
+
+
+def _fake_langchain(monkeypatch, chat_cls, module_name):
+    """Install fake langchain_core.messages + one provider package."""
+    core = types.ModuleType("langchain_core")
+    messages_mod = types.ModuleType("langchain_core.messages")
+
+    class _Msg:
+        def __init__(self, content=""):
+            self.content = content
+
+    class SystemMessage(_Msg):
+        pass
+
+    class HumanMessage(_Msg):
+        pass
+
+    class AIMessage(_Msg):
+        pass
+
+    messages_mod.SystemMessage = SystemMessage
+    messages_mod.HumanMessage = HumanMessage
+    messages_mod.AIMessage = AIMessage
+    core.messages = messages_mod
+    provider_mod = types.ModuleType(module_name)
+    monkeypatch.setitem(sys.modules, "langchain_core", core)
+    monkeypatch.setitem(sys.modules, "langchain_core.messages", messages_mod)
+    monkeypatch.setitem(sys.modules, module_name, provider_mod)
+    return SystemMessage, HumanMessage
+
+
+def test_langchain_providers_registered():
+    from llm import PROVIDERS, langchain_kind
+
+    assert langchain_kind("Anthropic (Claude)") == "anthropic"
+    assert langchain_kind("Google Gemini") == "google"
+    assert PROVIDERS["Anthropic (Claude)"]["env"] == "ANTHROPIC_API_KEY"
+    assert PROVIDERS["Google Gemini"]["env"] == "GOOGLE_API_KEY"
+    # OpenAI-compatible presets stay on the openai SDK path.
+    assert langchain_kind("OpenRouter") is None
+    assert PROVIDERS["xAI"]["base_url"] == "https://api.x.ai/v1"
+
+
+def test_stream_answer_via_langchain_anthropic(monkeypatch):
+    calls = {}
+
+    class FakeChatAnthropic:
+        def __init__(self, model, api_key, temperature=0.0, max_tokens=None):
+            calls["model"] = model
+            calls["api_key"] = api_key
+
+        def stream(self, messages):
+            calls["messages"] = messages
+            yield SimpleNamespace(content="Hello ")
+            yield SimpleNamespace(content="world")
+
+    _sys, _human = _fake_langchain(monkeypatch, FakeChatAnthropic, "langchain_anthropic")
+    sys.modules["langchain_anthropic"].ChatAnthropic = FakeChatAnthropic
+
+    out = list(stream_answer(
+        "claude-key", "claude-sonnet-4-5",
+        [{"role": "system", "content": "Be brief."},
+         {"role": "user", "content": "hi sk-or-v1-abcdef123456"}],
+        provider="Anthropic (Claude)",
+    ))
+
+    assert "".join(out) == "Hello world"
+    assert calls["model"] == "claude-sonnet-4-5"
+    assert isinstance(calls["messages"][0], _sys)
+    assert "sk-or-v1-abcdef123456" not in calls["messages"][1].content
+
+
+def test_rewrite_question_via_langchain_google(monkeypatch):
+    import json
+
+    class FakeChatGoogleGenerativeAI:
+        def __init__(self, model, google_api_key, temperature=0.0, max_output_tokens=None):
+            pass
+
+        def invoke(self, messages):
+            return SimpleNamespace(content=json.dumps({
+                "standalone_query": "What is the leave policy?",
+                "intent": "qa",
+                "query_variants": ["leave policy"],
+            }))
+
+    _fake_langchain(monkeypatch, FakeChatGoogleGenerativeAI, "langchain_google_genai")
+    sys.modules["langchain_google_genai"].ChatGoogleGenerativeAI = FakeChatGoogleGenerativeAI
+
+    from llm import rewrite_question
+
+    result = rewrite_question(
+        "what is teh leave polcy", [], "gemini-key", "gemini-2.0-flash",
+        provider="Google Gemini",
+    )
+    assert result["standalone_query"] == "What is the leave policy?"
+    assert result["intent"] == "qa"
+
+
+def test_langchain_missing_install_is_actionable(monkeypatch):
+    monkeypatch.setitem(sys.modules, "langchain_anthropic", None)
+    monkeypatch.setitem(sys.modules, "langchain_core", None)
+    monkeypatch.setitem(sys.modules, "langchain_core.messages", None)
+
+    import pytest
+
+    with pytest.raises(RuntimeError, match="requirements-langchain"):
+        list(stream_answer(
+            "key", "claude-sonnet-4-5", [{"role": "user", "content": "hi"}],
+            provider="Anthropic (Claude)",
+        ))

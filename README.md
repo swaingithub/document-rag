@@ -21,7 +21,7 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 
 ## Features
 
-- **Any model provider**: pick OpenRouter, OpenAI, Groq, Together, DeepSeek, Mistral, local Ollama/LM Studio, or enter a custom base URL
+- **Any model provider**: pick OpenRouter, OpenAI, Groq, Together, DeepSeek, Mistral, xAI, Fireworks, Cerebras, local Ollama/LM Studio, or enter a custom base URL. Anthropic (Claude) and Google Gemini — not OpenAI-compatible — connect through **LangChain** (`pip install -r requirements-langchain.txt`, optional; chat, query rewriting, and Gemini embeddings all go through it)
 - **Privacy safeguards (client-side)**: prompts sent to OpenRouter carry `data_collection=deny` by default so providers that train on prompts are excluded (toggle in the sidebar; some models may become unavailable); obvious secrets (API keys, tokens, `password=...`, private keys) are redacted from document text *before* it is sent to any model or embedding provider — stored documents are unchanged; selecting a `:free` model shows a warning that its host may log/train on chunks. For fully private documents use a local Ollama/LM Studio model — nothing leaves the machine
 - **Session persistence**: indexed chunks, chat history and theme are saved to `rag_store.json` and restored after a reload
 - **Multi-file upload**: PDF, DOCX, TXT, CSV, TSV, XLSX, PNG/JPG/WEBP — indexed with deduplication. Spreadsheets are indexed row by row (`Row 2: Name=Alice | Amount=500`) with the header repeated on every page and the sheet name in the text; saved values are used, not formulas, and legacy `.xls` is not supported
@@ -84,6 +84,11 @@ Choose a provider in the sidebar (or set its environment variable). Any OpenAI-c
 | Together AI | `https://api.together.xyz/v1` | `TOGETHER_API_KEY` | no |
 | DeepSeek | `https://api.deepseek.com/v1` | `DEEPSEEK_API_KEY` | no |
 | Mistral | `https://api.mistral.ai/v1` | `MISTRAL_API_KEY` | no |
+| xAI | `https://api.x.ai/v1` | `XAI_API_KEY` | no |
+| Fireworks AI | `https://api.fireworks.ai/inference/v1` | `FIREWORKS_API_KEY` | no |
+| Cerebras | `https://api.cerebras.ai/v1` | `CEREBRAS_API_KEY` | no |
+| Anthropic (Claude) | via LangChain | `ANTHROPIC_API_KEY` | no |
+| Google Gemini | via LangChain | `GOOGLE_API_KEY` | no |
 | Ollama | `http://localhost:11434/v1` | none needed | yes |
 | LM Studio | `http://localhost:1234/v1` | none needed | yes |
 | Custom | your endpoint | `OPENAI_API_KEY` | depends |

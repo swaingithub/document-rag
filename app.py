@@ -888,7 +888,8 @@ def add_message(state: AppState, message: dict) -> None:
 
 
 def update_embeddings(
-    api_key: str, base_url: str, model: str, *, deny_training: bool = True
+    api_key: str, base_url: str, model: str, *, deny_training: bool = True,
+    provider: str = "",
 ) -> int:
     """Embed any newly indexed chunks (enables dense hybrid retrieval)."""
     state = get_state()
@@ -897,7 +898,7 @@ def update_embeddings(
         return 0
     vectors = embed_texts(
         api_key, model, [c.text for c in pending], base_url=base_url,
-        deny_training=deny_training,
+        deny_training=deny_training, provider=provider,
     )
     matrix = np.asarray(vectors, dtype=np.float32)
     state.embeddings = (
@@ -1274,12 +1275,20 @@ def main() -> None:
         st.subheader("Model")
         provider = st.selectbox("Provider", list(PROVIDERS.keys()))
         preset = PROVIDERS[provider]
-        base_url = st.text_input(
-            "Base URL",
-            value=preset["base_url"],
-            key=f"base_url_{provider}",
-            help="Any OpenAI-compatible endpoint, cloud or local.",
-        )
+        if preset.get("langchain"):
+            base_url = preset["base_url"]
+            st.caption(
+                "Connects via LangChain (no base URL needed). If this "
+                "provider fails, install the optional extras: "
+                "`pip install -r requirements-langchain.txt`."
+            )
+        else:
+            base_url = st.text_input(
+                "Base URL",
+                value=preset["base_url"],
+                key=f"base_url_{provider}",
+                help="Any OpenAI-compatible endpoint, cloud or local.",
+            )
         model = st.text_input(
             "Model",
             value=preset["model"],
@@ -1329,7 +1338,7 @@ def main() -> None:
                     with st.spinner("Embedding chunks ..."):
                         made = update_embeddings(
                             embed_key, base_url, embedding_model.strip(),
-                            deny_training=privacy_deny,
+                            deny_training=privacy_deny, provider=provider,
                         )
                     st.success(
                         f"Embedded {made} chunks." if made else "Embeddings are up to date."
@@ -1337,8 +1346,9 @@ def main() -> None:
                 except Exception as exc:
                     st.warning(f"Embedding failed; using BM25 only: {exc}")
         st.caption(
-            "Works with any OpenAI-compatible API: OpenRouter, OpenAI, Groq, "
-            "Together, DeepSeek, Mistral, Ollama, LM Studio, or a custom endpoint."
+            "Works with any OpenAI-compatible API (OpenRouter, OpenAI, Groq, "
+            "Together, DeepSeek, Mistral, xAI, Fireworks, Cerebras, Ollama, "
+            "LM Studio, custom) plus Anthropic and Google Gemini via LangChain."
         )
 
         st.divider()
@@ -1492,7 +1502,7 @@ def main() -> None:
                 set_activity("Rewriting query", "resolving pronouns & typos")
                 rewrite = rewrite_question(
                     question, state.messages[:-1], effective_key, model, base_url,
-                    deny_training=privacy_deny,
+                    deny_training=privacy_deny, provider=provider,
                 )
             standalone_query = rewrite["standalone_query"]
             intent = rewrite["intent"]
@@ -1561,6 +1571,7 @@ def main() -> None:
                                 [standalone_query],
                                 base_url=base_url,
                                 deny_training=privacy_deny,
+                                provider=provider,
                             )[0],
                             dtype=np.float32,
                         )
@@ -1604,7 +1615,7 @@ def main() -> None:
                 )
                 for token in stream_answer(
                     effective_key, model, llm_messages, base_url,
-                    deny_training=privacy_deny,
+                    deny_training=privacy_deny, provider=provider,
                 ):
                     if first_token:
                         # The streaming text is the indicator now.

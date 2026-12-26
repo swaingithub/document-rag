@@ -1,0 +1,7 @@
+# Optional LangChain connectivity for non-OpenAI-compatible providers
+# (Anthropic Claude, Google Gemini). Not needed for the default
+# OpenAI-compatible providers (OpenRouter, OpenAI, Groq, Ollama, ...).
+-r requirements.txt
+langchain-core>=0.3
+langchain-anthropic>=0.3
+langchain-google-genai>=1.0

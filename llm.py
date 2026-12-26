@@ -53,6 +53,41 @@ PROVIDERS: dict[str, dict] = {
         "env": "MISTRAL_API_KEY",
         "local": False,
     },
+    "xAI": {
+        "base_url": "https://api.x.ai/v1",
+        "model": "grok-3",
+        "env": "XAI_API_KEY",
+        "local": False,
+    },
+    "Fireworks AI": {
+        "base_url": "https://api.fireworks.ai/inference/v1",
+        "model": "accounts/fireworks/models/llama-v3p3-70b-instruct",
+        "env": "FIREWORKS_API_KEY",
+        "local": False,
+    },
+    "Cerebras": {
+        "base_url": "https://api.cerebras.ai/v1",
+        "model": "llama-3.3-70b",
+        "env": "CEREBRAS_API_KEY",
+        "local": False,
+    },
+    # Non-OpenAI-compatible providers connect through LangChain instead of
+    # the openai SDK. They need the optional extras (see
+    # requirements-langchain.txt); the default providers above do not.
+    "Anthropic (Claude)": {
+        "base_url": "",
+        "model": "claude-sonnet-4-5",
+        "env": "ANTHROPIC_API_KEY",
+        "local": False,
+        "langchain": "anthropic",
+    },
+    "Google Gemini": {
+        "base_url": "",
+        "model": "gemini-2.0-flash",
+        "env": "GOOGLE_API_KEY",
+        "local": False,
+        "langchain": "google",
+    },
     "Ollama (local)": {
         "base_url": "http://localhost:11434/v1",
         "model": "qwen3:8b",
@@ -158,6 +193,73 @@ def get_api_key(sidebar_value: str | None, env_name: str = "OPENROUTER_API_KEY")
     key = (sidebar_value or "").strip() or os.environ.get(env_name, "").strip()
     return key or None
 
+
+# --- Optional LangChain connectivity -----------------------------------------
+# Providers whose preset carries "langchain" (Anthropic, Google Gemini) are
+# not OpenAI-compatible, so chat/rewrite/embeddings go through LangChain's
+# provider packages instead of the openai SDK. LangChain is optional: it is
+# imported lazily, and the default OpenAI-compatible path never touches it.
+
+LANGCHAIN_INSTALL_HINT = (
+    "This provider connects via LangChain, which is not installed. "
+    "Install the optional extras with: pip install -r requirements-langchain.txt"
+)
+
+
+def langchain_kind(provider: str = "") -> str | None:
+    """LangChain backend for a PROVIDERS name, or None for the openai SDK path."""
+    preset = PROVIDERS.get(provider or "", {})
+    return preset.get("langchain")
+
+
+def _build_langchain_chat(kind: str, api_key: str, model: str):
+    try:
+        if kind == "anthropic":
+            from langchain_anthropic import ChatAnthropic
+
+            return ChatAnthropic(
+                model=model, api_key=api_key, temperature=0.0,
+                max_tokens=MAX_ANSWER_TOKENS,
+            )
+        if kind == "google":
+            from langchain_google_genai import ChatGoogleGenerativeAI
+
+            return ChatGoogleGenerativeAI(
+                model=model, google_api_key=api_key, temperature=0.0,
+                max_output_tokens=MAX_ANSWER_TOKENS,
+            )
+    except ImportError as exc:
+        raise RuntimeError(LANGCHAIN_INSTALL_HINT) from exc
+    raise ValueError(f"Unknown LangChain provider kind: {kind!r}")
+
+
+def _to_langchain_messages(messages: list[dict]) -> list:
+    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+
+    kind_map = {"system": SystemMessage, "assistant": AIMessage, "user": HumanMessage}
+    converted = []
+    for message in messages:
+        cls = kind_map.get(message.get("role", "user"), HumanMessage)
+        converted.append(cls(content=message.get("content", "")))
+    return converted
+
+
+def _lc_content_text(content) -> str:
+    """Flatten a LangChain message.content (str or list of content blocks)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                parts.append(str(block.get("text", "")))
+            else:
+                parts.append(str(getattr(block, "text", "") or ""))
+        return "".join(parts)
+    return str(content or "")
+
 FOLLOWUP_RE = re.compile(
     r"\b(it|its|they|them|those|these|that one|this one|the (first|second|third|last) one|above|previous|earlier)\b",
     re.IGNORECASE,
@@ -233,6 +335,7 @@ def rewrite_question(
     base_url: str = OPENROUTER_BASE_URL,
     *,
     deny_training: bool = True,
+    provider: str = "",
 ) -> dict:
     """Use the LLM to rewrite the question into a standalone query, detect intent,
     and generate keyword variants. Falls back to raw QA on failure or missing key."""
@@ -242,10 +345,6 @@ def rewrite_question(
             "intent": "qa",
             "query_variants": [question],
         }
-
-    from openai import OpenAI
-
-    client = OpenAI(base_url=base_url, api_key=api_key)
 
     context_lines = []
     for m in history[-4:]:
@@ -257,17 +356,29 @@ def rewrite_question(
     user = f"CONVERSATION HISTORY:\n{conversation}\n\nNEW QUESTION: {redact_secrets(question)}"
 
     try:
-        extra = privacy_extra_body(base_url, deny_training=deny_training)
-        resp = client.chat.completions.create(
-            model=model,
-            messages=[
+        kind = langchain_kind(provider)
+        if kind:
+            chat = _build_langchain_chat(kind, api_key, model)
+            resp = chat.invoke(_to_langchain_messages([
                 {"role": "system", "content": REWRITE_SYSTEM_PROMPT},
                 {"role": "user", "content": user},
-            ],
-            temperature=0.0,
-            **({"extra_body": extra} if extra else {}),
-        )
-        text = resp.choices[0].message.content or "{}"
+            ]))
+            text = _lc_content_text(getattr(resp, "content", "")) or "{}"
+        else:
+            from openai import OpenAI
+
+            client = OpenAI(base_url=base_url, api_key=api_key)
+            extra = privacy_extra_body(base_url, deny_training=deny_training)
+            resp = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": REWRITE_SYSTEM_PROMPT},
+                    {"role": "user", "content": user},
+                ],
+                temperature=0.0,
+                **({"extra_body": extra} if extra else {}),
+            )
+            text = resp.choices[0].message.content or "{}"
         result = json.loads(text)
         return {
             "standalone_query": result.get("standalone_query", question),
@@ -315,10 +426,8 @@ def stream_answer(
     base_url: str = OPENROUTER_BASE_URL,
     *,
     deny_training: bool = True,
+    provider: str = "",
 ):
-    from openai import OpenAI
-
-    client = OpenAI(base_url=base_url, api_key=api_key)
     safe_messages = [
         {
             **message,
@@ -328,6 +437,18 @@ def stream_answer(
         }
         for message in messages
     ]
+    kind = langchain_kind(provider)
+    if kind:
+        chat = _build_langchain_chat(kind, api_key, model)
+        for chunk in chat.stream(_to_langchain_messages(safe_messages)):
+            text = _lc_content_text(getattr(chunk, "content", ""))
+            if text:
+                yield text
+        return
+
+    from openai import OpenAI
+
+    client = OpenAI(base_url=base_url, api_key=api_key)
     extra = privacy_extra_body(base_url, deny_training=deny_training)
     yielded = False
     try:
@@ -362,8 +483,33 @@ def embed_texts(
     batch_size: int = 64,
     *,
     deny_training: bool = True,
+    provider: str = "",
 ) -> list[list[float]]:
-    """Embed texts with any OpenAI-compatible /embeddings endpoint."""
+    """Embed texts with any OpenAI-compatible /embeddings endpoint.
+
+    LangChain providers: Google Gemini embeds via LangChain; Anthropic has
+    no embeddings API, so it raises (callers fall back to BM25 only).
+    """
+    kind = langchain_kind(provider)
+    if kind == "google":
+        try:
+            from langchain_google_genai import GoogleGenerativeAIEmbeddings
+        except ImportError as exc:
+            raise RuntimeError(LANGCHAIN_INSTALL_HINT) from exc
+        embeddings_model = GoogleGenerativeAIEmbeddings(
+            model=model, google_api_key=api_key
+        )
+        vectors: list[list[float]] = []
+        for start in range(0, len(texts), batch_size):
+            batch = [redact_secrets(t) for t in texts[start : start + batch_size]]
+            vectors.extend(embeddings_model.embed_documents(batch))
+        return vectors
+    if kind:
+        raise RuntimeError(
+            f"{provider} has no embeddings API. Use an OpenAI-compatible or "
+            "Google embedding model for hybrid retrieval, or continue with BM25 only."
+        )
+
     from openai import OpenAI
 
     client = OpenAI(base_url=base_url, api_key=api_key)

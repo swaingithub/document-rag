@@ -15,3 +15,6 @@ langchain-anthropic>=0.3
 langchain-google-genai>=1.0
 # Encrypts saved documents and chats.
 cryptography>=42
+# Reads documents that stay in Google Drive.
+requests>=2.31
+google-auth>=2.20

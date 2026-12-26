@@ -395,6 +395,8 @@ def _account_row(visit: Visit) -> None:
     st.caption(f"Signed in as {plain(visit.user.username)}")
     if st.button("Change password", icon=":material/key:", width="stretch"):
         _password_dialog()
+    if visit.admin and st.button("Storage", icon=":material/data_usage:", width="stretch"):
+        _storage_dialog()
     if visit.admin and st.button("Backup", icon=":material/database:", width="stretch"):
         _backup_dialog()
     if st.button("Sign out", icon=":material/logout:", width="stretch"):
@@ -427,6 +429,66 @@ def _password_dialog() -> None:
         storage.save_account(user, new=False)
         remember_user(user)
         notify("Password changed. Other windows were signed out.")
+        st.rerun()
+
+
+def warn_admin(visit: Visit) -> None:
+    if visit.admin:
+        warning = storage.usage().warning
+        if warning:
+            st.warning(warning, icon=":material/data_usage:")
+
+
+def _megabytes(size: float) -> str:
+    return f"{size / 1e9:,.1f} GB" if size >= 1e9 else f"{size / 1e6:,.0f} MB"
+
+
+@dialog("Storage")
+def _storage_dialog() -> None:
+    visit = current_visit()
+    if not visit.admin:
+        st.error("Only an admin can do this.")
+        return
+    use = storage.usage()
+    st.progress(use.share, f"Documents and chats: {_megabytes(use.used)} of "
+                           f"{_megabytes(use.capacity)} ({use.share:.0%})")
+    if use.memory:
+        st.progress(use.memory_share, f"Memory: {_megabytes(use.memory[0])} of "
+                                      f"{_megabytes(use.memory[1])} ({use.memory_share:.0%})")
+    st.caption("Two thirds of the disk stay free, so that a backup can always be restored.")
+
+    st.subheader("Largest workspaces", anchor=False)
+    names = {workspace_id: name for workspace_id, name, _role in
+             storage.my_workspaces(visit.user.username)}
+    people = {key: user.username for key, user in all_accounts().items()}
+
+    def label(size: storage.Size) -> str:
+        # Other people's workspace names are their own business.
+        name = names.get(size.workspace)
+        owner = people.get(size.owner, size.owner)
+        return name or (f"Workspace of {owner}" if owner else f"No owner ({size.workspace[:6]})")
+
+    sizes = [size for size in storage.largest_workspaces() if size.pages]
+    for size in sizes:
+        st.progress(min(1.0, size.pages / max(1, size.limit)),
+                    f"{plain(label(size))}: {size.pages:,} of {size.limit:,} pages")
+    if not sizes:
+        st.caption("No documents yet.")
+
+    st.subheader("Limits", anchor=False)
+    st.caption("A page is about 350 words of text.")
+    usual = st.number_input("Pages for each workspace", 100, 1_000_000,
+                            storage.default_page_limit(), step=500)
+    chosen = own = None
+    if sizes and st.toggle("Give one workspace a different limit"):
+        chosen = st.selectbox("Workspace", sizes, format_func=label)
+        own = st.number_input("Its pages", 100, 1_000_000, chosen.limit, step=500,
+                              key=f"own_{chosen.workspace}")
+    if st.button("Save limits", type="primary", width="stretch"):
+        storage.set_default_page_limit(usual)
+        if chosen:
+            storage.set_page_limit(chosen.workspace, None if own == usual else own)
+        notify("Limits saved.")
         st.rerun()
 
 

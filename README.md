@@ -23,10 +23,10 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 
 - **Any model provider**: pick OpenRouter, OpenAI, Groq, Together, DeepSeek, Mistral, xAI, Fireworks, Cerebras, local Ollama/LM Studio, or enter a custom base URL. Anthropic (Claude) and Google Gemini — not OpenAI-compatible — connect through **LangChain** (included in `requirements.txt`; chat, query rewriting, and Gemini embeddings all go through it)
 - **Privacy safeguards (client-side)**: prompts sent to OpenRouter carry `data_collection=deny` by default so providers that train on prompts are excluded (toggle in the sidebar; some models may become unavailable); obvious secrets (API keys, tokens, `password=...`, private keys) are redacted from document text *before* it is sent to any model or embedding provider — stored documents are unchanged; selecting a `:free` model shows a warning that its host may log/train on chunks. For fully private documents use a local Ollama/LM Studio model — nothing leaves the machine
-- **Session persistence**: indexed chunks, chat history and theme are saved to `rag_store.json` and restored after a reload
+- **Session persistence**: indexed chunks, chats and theme are saved to the workspace file and restored after a reload
 - **Multi-file upload**: PDF, DOCX, TXT, CSV, TSV, XLSX, PNG/JPG/WEBP — indexed with deduplication. Spreadsheets are indexed row by row (`Row 2: Name=Alice | Amount=500`) with the header repeated on every page and the sheet name in the text; saved values are used, not formulas, and legacy `.xls` is not supported
 - **Optional OCR for scanned documents**: with `requirements-ocr.txt` installed, PDF pages without a text layer and uploaded images are OCR'd automatically (RapidOCR models ship in the wheel — no Tesseract binary, no downloads). Without it, a scanned-only PDF is rejected with install instructions and a mixed PDF keeps its text pages
-- **Optional login & roles**: copy `.streamlit/users.toml.example` to `.streamlit/users.toml` (gitignored) to require sign-in; `admin` can do everything, `member` can ask/index/embed, `viewer` can only ask. No users file = no-login shared workspace (see below). All signed-in users share one workspace — this is action permission, not per-document ACL
+- **Optional sign-in & roles**: each person signs in, then opens a workspace with its token. `admin` can do everything, `member` can ask, add documents and create workspaces, `viewer` can only ask. Five wrong passwords block that name for five minutes. Without accounts, only the token is needed
 - **Optional Google Drive sync**: with `requirements-drive.txt` installed, sync a whole Drive folder (subfolders included, Google Docs/Sheets/Slides exported to TXT/CSV/PDF) using a read-only service account — no per-user OAuth flow. Re-syncing deduplicates unchanged files
 - **Optional SharePoint sync**: sync a Microsoft 365 document-library folder via Microsoft Graph (app-only Azure AD credentials, stdlib-only client — no new dependencies). Subfolders are recursed and re-syncs deduplicate
 - **Documentation URLs**: index any public docs page (one per line); crawls up to 12 same-path pages, extracts headings and sections, and shows the source URL under each citation
@@ -43,10 +43,14 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 - **Live activity line**: shows rewrite → retrieval → fusion → generation, then clears as the answer streams
 - **Follow-up awareness**: Query rewriter resolves pronouns and references across chat turns
 - **Answer style**: direct lead sentence, scannable bullets, tables for comparisons, at most 2-3 headings
-- **Copy answer**: one-click copy of the latest response
-- **Light/dark theme**: sidebar toggle with a full light palette
-- **Long-answer reader**: long answers scroll in a fixed-height area with a sticky Show less / Show more control
-- **Clean UI**: sans-serif prose, light-blue accent, compact spacing, hidden Streamlit chrome
+- **Safe rendering**: HTML and remote images in model answers are shown as text or links, so a malicious document cannot use an answer to leak data
+- **Copy answer / Try again**: copy the latest answer, or re-ask a question that failed
+- **Light/dark theme**: one stylesheet driven by colour tokens in `ui.py`; both themes are tested for readable contrast
+- **Works on phones and tablets**: responsive layout, finger-sized buttons, tables scroll inside themselves
+- **Chats**: keep several conversations per workspace; start a new one, reopen or delete old ones without touching documents
+- **Manage files**: delete one file, or upload a new version to replace it (Drive, SharePoint and web imports add changed text next to the old, so delete the old file first)
+- **Search in chosen files**: limit questions to some files; the answer notes which were searched
+- **Safe actions**: deleting documents or leaving a workspace asks first
 
 ## Quick Start
 
@@ -93,17 +97,25 @@ Choose a provider in the sidebar (or set its environment variable). Any OpenAI-c
 | LM Studio | `http://localhost:1234/v1` | none needed | yes |
 | Custom | your endpoint | `OPENAI_API_KEY` | depends |
 
+Each provider's default model is set in `PROVIDERS` in `llm.py` (last checked 2026-12-26). Providers retire models often: if you see "has no model called ...", click **Test connection** in the sidebar to list the models your key can use.
+
+**Speed and failures**: the app asks for low reasoning effort and stops waiting for a silent model after 20 seconds. If a model is retired, rate-limited, slow or returns nothing, it tries another model from the *same provider* where one is configured and says so under the answer. Turn this off with **Switch model if slow or unavailable**. A bad key or a stopped local server is reported straight away.
+
+**Key safety**: a key stored on the server is only sent to that provider's own address. With a changed or custom Base URL, visitors must enter their own key (or set `OPENAI_BASE_URL` on the server to trust one custom endpoint). Base URLs must use `https://`, except on this machine or a private network.
+
 On Streamlit Cloud, add the key under **Settings → Secrets**. Locally, copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` (gitignored) or export the env var.
 
 ## Optional login & roles
 
-Generate a password hash with `python auth.py` (interactive prompt; hashes are PBKDF2-HMAC-SHA256, stdlib only), then copy `.streamlit/users.toml.example` to `.streamlit/users.toml` and fill in one `[[users]]` block per person with `username`, `password_hash`, and `role` (`admin` / `member` / `viewer`). With no users file there is no login at all (see the shared-environment section below). Serve login-enabled deployments behind HTTPS or a trusted proxy/VPN — this is a small local/LAN login, not an identity platform, and all signed-in users share the same documents and chat history.
+Run `python auth.py`: it asks for a name, a role (`admin` / `member` / `viewer`) and a password, and prints one `name:role:hash` line. Put one line per person in the `APP_USERS` environment variable, or use `.streamlit/users.toml` (see `users.toml.example`). People sign in first and then open a workspace with its token, so a leaked token is no use without an account. Removing an account or changing its role applies at once, also to people already signed in (`APP_USERS` changes need a restart). Roles are the same in every workspace. With `REQUIRE_LOGIN=1` (the default in Docker) the app stays closed until an account exists. Always serve it over HTTPS.
+
+Earlier versions kept all signed-in users in one `rag_store.json`. The app no longer opens that file.
 
 ## One shared environment via workspace token (no accounts, use from anywhere)
 
-Deploy **one** instance and share its single link (e.g. the Streamlit Community Cloud URL, or one server/VM your team can reach). With no `.streamlit/users.toml`, visitors need no account: the app asks for a **workspace token** instead. Click **Generate a new token** to create a workspace (the token is shown in the sidebar to copy), or paste an existing token to join it. **Everyone using the same token on any device shares the same documents** — each session adopts other devices' saved changes on its next run (**Refresh shared workspace** forces it), and different tokens are fully separate workspaces, stored per-token under `rag_stores/` on the server (named by a hash of the token). Set the model API key once server-side (Streamlit Cloud → Settings → Secrets, e.g. `OPENROUTER_API_KEY`) so visitors don't each bring a key.
+Deploy **one** instance and share its single link (e.g. the Streamlit Community Cloud URL, or one server/VM your team can reach). With no `.streamlit/users.toml`, visitors need no account: the app asks for a **workspace token** instead. Click **Generate a new token** to create a workspace (the token is shown in the sidebar to copy), or paste an existing token to join it. **Everyone using the same token on any device shares the same documents** — open pages pick up other devices' changes within a few seconds (**Refresh** does it at once), and different tokens are fully separate workspaces, stored per-token under `rag_stores/` on the server (named by a hash of the token). Set the model API key once server-side (Streamlit Cloud → Settings → Secrets, e.g. `OPENROUTER_API_KEY`) so visitors don't each bring a key.
 
-Treat the token like a password: anyone who has it gets full access (index, ask, clear) to that workspace, so share it only with people who should see those documents, and generate a new token to start a fresh/separate workspace. Limits: it is one server/filesystem — running several instances gives each its own workspaces; Streamlit Cloud storage is ephemeral, so stores reset on redeploy/restart (re-sync Drive/SharePoint or re-upload after that); simultaneous edits are last-writer-wins. Enable login (above) instead if you need per-person roles (viewer/member/admin).
+Treat the token like a password: anyone who has it gets full access (index, ask, clear) to that workspace, so share it only with people who should see those documents, and generate a new token to start a fresh/separate workspace. Limits: it is one server/filesystem — running several instances gives each its own workspaces; Streamlit Cloud storage is ephemeral, so stores reset on redeploy/restart (re-sync Drive/SharePoint or re-upload after that); people working at the same moment don't overwrite each other: each save takes its turn and is applied to the latest version. Everyone starts in their own new chat, but every chat is listed for the whole workspace and no names are shown. Turn on sign-in (above) as well if you need per-person roles (viewer/member/admin).
 
 ## Optional Google Drive sync
 
@@ -123,7 +135,7 @@ Docs URL → Fetch + crawl (urllib) → sections ────────┤
      → BM25 Index (NumPy)
      → Query Rewrite (typo fix, pronoun resolution, intent routing)
      → Intent Router:
-         metadata → file inventory answer
+         metadata → instant file inventory (no model call)
          summary  → opening + sampled chunks
          qa       → Multi-Query BM25 + RRF fusion → top 6 chunks
      → Configured LLM (OpenAI-compatible) → grounded answer with [Filename, Page X] citations
@@ -188,7 +200,7 @@ For 10k documents and 100 users: move chunks to a vector store (Chroma/pgvector)
 
 ```
 app.py               Streamlit entrypoint: ingestion, session state, main flow
-auth.py              Optional users.toml login + role permissions (stdlib only)
+auth.py              Optional sign-in + role permissions (stdlib only)
 drive.py             Optional Google Drive folder sync (lazy google-api imports)
 sharepoint.py        Optional SharePoint sync via Microsoft Graph (stdlib only)
 retrieval.py         Chunk model, BM25, RRF fusion, lexical reranker
@@ -213,10 +225,13 @@ More docs:
 
 ```bash
 docker build -t document-rag .
-docker run -p 8501:8501 -e OPENROUTER_API_KEY="sk-or-..." document-rag
 ```
 
-Then open http://localhost:8501.
+```bash
+docker run -p 8501:8501 -v document-rag-data:/app/rag_stores -e APP_USERS="$(cat accounts.env)" document-rag
+```
+
+`accounts.env` holds the lines printed by `python auth.py`. The `-v` volume keeps workspaces when the container is replaced. For a trial without sign-in on your own computer, use `-e REQUIRE_LOGIN=0` instead of `APP_USERS`. Then open http://localhost:8501.
 
 ## Development
 
@@ -225,7 +240,7 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-The suite covers BM25/RRF ranking, chunking and metadata, LaTeX normalization, query fast-path heuristics, URL crawling (SSRF guard, HTML parsing, local server), and state persistence.
+The suite covers BM25/RRF ranking, chunking and metadata, LaTeX normalization, query fast-path heuristics, provider failures (retired model, bad key, rate limit, timeout, empty answer) against a local fake server, URL crawling (SSRF guard, HTML parsing, local server), and state persistence.
 
 ## Requirements
 

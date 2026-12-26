@@ -1,5 +1,6 @@
 import http.server
 import threading
+from contextlib import nullcontext
 from functools import partial
 
 import app
@@ -50,7 +51,7 @@ def test_local_crawl(tmp_path, monkeypatch):
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
     state = AppState()
-    monkeypatch.setattr(app, "get_state", lambda: state)
+    monkeypatch.setattr(app, "editing", lambda: nullcontext(state))
     try:
         added, errors = app.index_urls(
             [f"http://127.0.0.1:{server.server_address[1]}/index.html"],

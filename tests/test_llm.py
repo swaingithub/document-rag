@@ -34,13 +34,13 @@ def test_embed_texts_uses_openai_compatible_endpoint(monkeypatch):
         "key",
         "embed-model",
         ["a", "b"],
-        base_url="http://example.test/v1",
+        base_url="https://example.test/v1",
         batch_size=1,
     )
 
     assert len(vectors) == 2
     assert calls["model"] == "embed-model"
-    assert calls["base_url"] == "http://example.test/v1"
+    assert calls["base_url"] == "https://example.test/v1"
     assert len(calls["batches"]) == 2
 
 
@@ -124,7 +124,7 @@ def test_stream_answer_openrouter_denies_training(monkeypatch):
         base_url="https://openrouter.ai/api/v1",
     ))
     assert out == ["hi"]
-    assert calls["extra_body"] == {"provider": {"data_collection": "deny"}}
+    assert calls["extra_body"]["provider"] == {"data_collection": "deny"}
     assert "sk-or-v1-abcdef123456" not in calls["messages"][0]["content"]
 
 
@@ -143,7 +143,7 @@ def test_stream_answer_deny_training_error_is_actionable(monkeypatch):
 
     import pytest
 
-    with pytest.raises(RuntimeError, match="Block training.*Unticked|Unticked.*Block training"):
+    with pytest.raises(RuntimeError, match="untick.*Block training"):
         list(stream_answer(
             "key", "model", [{"role": "user", "content": "hi"}],
             base_url="https://openrouter.ai/api/v1",

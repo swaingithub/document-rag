@@ -1,12 +1,13 @@
 """Optional local user accounts and role permissions (stdlib only).
 
-Auth is disabled unless ``.streamlit/users.toml`` exists (see
-``users.toml.example``); with no users file the app runs as a no-login
-shared workspace on that one server. Accounts share one workspace: roles gate actions
-(ask / index / embed / clear), they do not isolate documents per user.
+Accounts come from ``.streamlit/users.toml`` (see ``users.toml.example``) and
+the ``APP_USERS`` environment variable, one ``name:role:password_hash`` per
+line. With no accounts there is no sign-in, unless ``REQUIRE_LOGIN=1`` is set:
+then the app stays closed. After signing in, people open a workspace with its
+token. Roles decide what they may do there (ask / index / embed / clear).
 
-Generate a password hash with ``python auth.py`` (interactive prompt) and
-paste it into users.toml. Passwords are hashed with PBKDF2-HMAC-SHA256.
+Make an account with ``python auth.py``. Passwords are hashed with
+PBKDF2-HMAC-SHA256.
 
 This is a small local/LAN login, not an identity platform: serve it only
 behind HTTPS (or a trusted proxy/VPN) when it leaves your machine.
@@ -16,7 +17,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import math
+import os
 import secrets
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,6 +36,7 @@ ROLES = ("admin", "member", "viewer")
 # action -> roles allowed besides the no-auth local mode (role is None)
 _PERMISSIONS: dict[str, tuple[str, ...]] = {
     "ask": ROLES,
+    "create": ("admin", "member"),  # a new workspace
     "index": ("admin", "member"),
     "embed": ("admin", "member"),
     "clear": ("admin",),
@@ -70,36 +76,84 @@ def verify_password(password: str, stored: str) -> bool:
     return hmac.compare_digest(candidate, expected)
 
 
+def login_required() -> bool:
+    """Whether the app must stay closed until accounts are set up."""
+    return os.environ.get("REQUIRE_LOGIN", "").strip().lower() in ("1", "true", "yes")
+
+
+def _entries_from_env() -> list[dict]:
+    entries = []
+    for line in os.environ.get("APP_USERS", "").splitlines():
+        if line.strip():
+            name, _, rest = line.strip().partition(":")
+            role, _, password_hash = rest.partition(":")
+            entries.append({"username": name, "role": role, "password_hash": password_hash})
+    return entries
+
+
 def load_users(path: Path = USERS_PATH) -> dict[str, User]:
-    """Load users.toml; {} means auth disabled. A malformed file raises."""
-    if not path.exists():
-        return {}
-    with path.open("rb") as handle:
-        data = tomllib.load(handle)
+    """Every account; {} means none are set up. Malformed settings raise."""
+    entries = _entries_from_env()
+    if path.exists():
+        with path.open("rb") as handle:
+            entries += tomllib.load(handle).get("users", [])
     users: dict[str, User] = {}
-    for entry in data.get("users", []):
+    for entry in entries:
         username = str(entry.get("username", "")).strip()
         password_hash = str(entry.get("password_hash", "")).strip()
         role = str(entry.get("role", "member")).strip()
         if not username or not password_hash:
             raise ValueError(
-                f"Invalid user entry in {path}: username and password_hash are required."
+                "Invalid user entry: username and password_hash are required."
             )
         if role not in ROLES:
             raise ValueError(
-                f"Invalid role {role!r} for user {username!r} in {path}: "
+                f"Invalid role {role!r} for user {username!r}: "
                 f"use one of {', '.join(ROLES)}."
             )
         if username in users:
-            raise ValueError(f"Duplicate username {username!r} in {path}.")
+            raise ValueError(f"Duplicate username {username!r}.")
         users[username] = User(username, password_hash, role)
     return users
 
 
+# Checked for unknown names, so they take as long to refuse as real ones.
+_NO_USER_HASH = f"pbkdf2_sha256$600000${'00' * 16}${'00' * 32}"
+
+
 def authenticate(users: dict[str, User], username: str, password: str) -> User | None:
     user = users.get((username or "").strip())
-    if user is None or not verify_password(password, user.password_hash):
-        return None
+    matches = verify_password(password, user.password_hash if user else _NO_USER_HASH)
+    return user if user and matches else None
+
+
+MAX_ATTEMPTS = 5
+ATTEMPT_WINDOW = 300.0  # seconds
+_attempts: dict[str, list[float]] = {}
+_attempts_lock = threading.Lock()
+
+
+class TooManyAttempts(Exception):
+    def __init__(self, wait: float):
+        self.minutes = max(1, math.ceil(wait / 60))
+        super().__init__(f"try again in {self.minutes} min")
+
+
+def sign_in(users: dict[str, User], username: str, password: str) -> User | None:
+    """``authenticate`` with a limit on wrong passwords, shared by all visitors."""
+    name, now = (username or "").strip()[:100], time.monotonic()
+    with _attempts_lock:
+        for key in [k for k, times in _attempts.items() if now - times[-1] >= ATTEMPT_WINDOW]:
+            del _attempts[key]
+        recent = [t for t in _attempts.get(name, []) if now - t < ATTEMPT_WINDOW]
+        if len(recent) >= MAX_ATTEMPTS:
+            raise TooManyAttempts(ATTEMPT_WINDOW - (now - recent[0]))
+        # Counted before checking, so many tries at once can't slip through.
+        _attempts[name] = [*recent, now]
+    user = authenticate(users, username, password)
+    if user:
+        with _attempts_lock:
+            _attempts.pop(name, None)
     return user
 
 
@@ -110,9 +164,32 @@ def can(role: str | None, action: str) -> bool:
     return role in _PERMISSIONS.get(action, ())
 
 
-if __name__ == "__main__":
+def ask_account() -> str:
+    """Ask for a new account in the terminal; returns its ``name:role:hash`` line."""
     import getpass
-    import sys
 
-    entered = sys.argv[1] if len(sys.argv) > 1 else getpass.getpass("Password: ")
-    print(hash_password(entered))
+    while True:
+        name = input("Username: ").strip()
+        if name and ":" not in name:
+            break
+        print("  Enter a username without a colon.")
+    while True:
+        role = input(f"Role ({' / '.join(ROLES)}) [member]: ").strip().lower() or "member"
+        if role in ROLES:
+            break
+        print(f"  Type one of: {', '.join(ROLES)}.")
+    while True:
+        password = getpass.getpass("Password (at least 12 characters, hidden while you type): ")
+        if len(password) < 12:
+            print(f"  That was {len(password)} characters. Use at least 12.")
+        elif getpass.getpass("Same password again: ") != password:
+            print("  The two passwords didn't match. Try again.")
+        else:
+            break
+    return f"{name}:{role}:{hash_password(password)}"
+
+
+if __name__ == "__main__":
+    line = ask_account()
+    print("\nAdd this line to APP_USERS on the server:\n")
+    print(line)

@@ -9,11 +9,22 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py text_utils.py telemetry.py ./
+COPY *.py ./
+COPY .streamlit/config.toml ./.streamlit/config.toml
+
+# Run without root rights. Workspaces are saved in rag_stores: attach storage
+# to /app/rag_stores, or they are lost with the container.
+RUN useradd --create-home appuser && mkdir rag_stores && chown -R appuser /app
+USER appuser
+
+# Stay closed until accounts are set in APP_USERS (see docs/DEPLOYMENT.md).
+ENV REQUIRE_LOGIN=1 \
+    STREAMLIT_SERVER_MAX_UPLOAD_SIZE=50 \
+    PORT=8501
 
 EXPOSE 8501
 
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=3)" || exit 1
+  CMD python -c "import os, urllib.request as u; u.urlopen(f'http://localhost:{os.environ[\"PORT\"]}/_stcore/health', timeout=3)" || exit 1
 
-CMD ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true"]
+CMD ["sh", "-c", "exec streamlit run app.py --server.port=$PORT --server.address=0.0.0.0 --server.headless=true"]

@@ -69,7 +69,7 @@ def test_load_users_rejects_bad_config(tmp_path):
 
 def test_role_permissions():
     assert auth.can("viewer", "ask")
-    assert not auth.can("viewer", "index")
+    assert not auth.can("viewer", "index") and not auth.can("viewer", "create")
     assert not auth.can("viewer", "embed")
     assert not auth.can("viewer", "clear")
     assert auth.can("member", "index") and auth.can("member", "embed")
@@ -80,3 +80,45 @@ def test_role_permissions():
         assert auth.can(None, action)
     assert not auth.can("admin", "bogus-action")
     assert not auth.can(None, "bogus-action")
+
+
+def test_accounts_from_the_environment(tmp_path, monkeypatch):
+    stored = auth.hash_password("alice-pw", iterations=1_000)
+    monkeypatch.setenv("APP_USERS", f"alice:admin:{stored}\n\n bob:viewer:{stored} \n")
+    users = auth.load_users(tmp_path / "absent.toml")
+    assert {u.username: u.role for u in users.values()} == {"alice": "admin", "bob": "viewer"}
+    assert auth.authenticate(users, "alice", "alice-pw").role == "admin"
+    for broken in ("alice", "alice:admin", f"alice:boss:{stored}", f"a:admin:{stored}\na:admin:x"):
+        monkeypatch.setenv("APP_USERS", broken)
+        with pytest.raises(ValueError):
+            auth.load_users(tmp_path / "absent.toml")
+
+
+def test_wrong_passwords_are_limited(monkeypatch):
+    users = {"alice": auth.User("alice", auth.hash_password("right", iterations=1_000))}
+    clock = [1000.0]
+    monkeypatch.setattr(auth.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(auth, "_NO_USER_HASH", users["alice"].password_hash)
+    for _ in range(auth.MAX_ATTEMPTS - 1):
+        assert auth.sign_in(users, "alice", "wrong") is None
+    assert auth.sign_in(users, "alice", "right")  # success clears the count
+    for _ in range(auth.MAX_ATTEMPTS):
+        assert auth.sign_in(users, " alice ", "wrong") is None
+    with pytest.raises(auth.TooManyAttempts) as blocked:
+        auth.sign_in(users, "alice", "right")
+    assert blocked.value.minutes == 5
+    assert auth.sign_in(users, "mallory", "right") is None  # others aren't blocked
+    clock[0] += auth.ATTEMPT_WINDOW
+    assert auth.sign_in(users, "alice", "right")
+    assert not auth._attempts  # old entries don't pile up
+
+
+def test_account_line_works_and_mistakes_are_asked_again(tmp_path, monkeypatch):
+    typed = iter(["", "a:b", "dana", "boss", "admin"])
+    hidden = iter(["short", "a long password", "a long passwort", "a long password", "a long password"])
+    monkeypatch.setattr("builtins.input", lambda _prompt: next(typed))
+    monkeypatch.setattr("getpass.getpass", lambda _prompt: next(hidden))
+    monkeypatch.setenv("APP_USERS", auth.ask_account())
+    users = auth.load_users(tmp_path / "absent.toml")
+    assert auth.authenticate(users, "dana", "a long password").role == "admin"
+    assert not list(typed) and not list(hidden)

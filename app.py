@@ -1658,9 +1658,11 @@ def main() -> None:
 
         state.metrics.record(latency_ms, len(results_ui), error=bool(error))
         get_logger().info(
-            "query user=%s intent=%s retrieved=%d latency_ms=%.1f "
+            "query user=%s provider=%s model=%s intent=%s retrieved=%d latency_ms=%.1f "
             "rewrite_ms=%.1f ttft_ms=%.1f generation_ms=%.1f error=%s",
             (st.session_state.get("auth_user") or {}).get("username", "local"),
+            provider,
+            model,
             intent,
             len(results_ui),
             latency_ms,

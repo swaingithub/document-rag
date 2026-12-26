@@ -213,21 +213,30 @@ def langchain_kind(provider: str = "") -> str | None:
 
 
 def _build_langchain_chat(kind: str, api_key: str, model: str):
+    # Bounded calls: default SDK retries (6x) with backoff plus unbounded
+    # thinking on Gemini 3.x can silently eat many minutes before the
+    # first visible token. Cap both; grounded extraction needs little
+    # reasoning, so ask Gemini for minimal thinking.
     try:
         if kind == "anthropic":
             from langchain_anthropic import ChatAnthropic
 
             return ChatAnthropic(
                 model=model, api_key=api_key, temperature=0.0,
-                max_tokens=MAX_ANSWER_TOKENS,
+                max_tokens=MAX_ANSWER_TOKENS, timeout=90.0, max_retries=1,
             )
         if kind == "google":
             from langchain_google_genai import ChatGoogleGenerativeAI
 
-            return ChatGoogleGenerativeAI(
+            kwargs = dict(
                 model=model, google_api_key=api_key, temperature=0.0,
-                max_output_tokens=MAX_ANSWER_TOKENS,
+                max_output_tokens=MAX_ANSWER_TOKENS, timeout=90.0, max_retries=1,
             )
+            try:
+                return ChatGoogleGenerativeAI(**kwargs, reasoning_effort="minimal")
+            except Exception:
+                # Older langchain-google-genai without reasoning_effort.
+                return ChatGoogleGenerativeAI(**kwargs)
     except ImportError as exc:
         raise RuntimeError(LANGCHAIN_INSTALL_HINT) from exc
     raise ValueError(f"Unknown LangChain provider kind: {kind!r}")
@@ -367,7 +376,7 @@ def rewrite_question(
         else:
             from openai import OpenAI
 
-            client = OpenAI(base_url=base_url, api_key=api_key)
+            client = OpenAI(base_url=base_url, api_key=api_key, timeout=90.0, max_retries=1)
             extra = privacy_extra_body(base_url, deny_training=deny_training)
             resp = client.chat.completions.create(
                 model=model,
@@ -448,7 +457,7 @@ def stream_answer(
 
     from openai import OpenAI
 
-    client = OpenAI(base_url=base_url, api_key=api_key)
+    client = OpenAI(base_url=base_url, api_key=api_key, timeout=90.0, max_retries=1)
     extra = privacy_extra_body(base_url, deny_training=deny_training)
     yielded = False
     try:
@@ -512,7 +521,7 @@ def embed_texts(
 
     from openai import OpenAI
 
-    client = OpenAI(base_url=base_url, api_key=api_key)
+    client = OpenAI(base_url=base_url, api_key=api_key, timeout=90.0, max_retries=1)
     extra = privacy_extra_body(base_url, deny_training=deny_training)
     vectors: list[list[float]] = []
     for start in range(0, len(texts), batch_size):

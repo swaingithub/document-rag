@@ -21,7 +21,7 @@ def test_embed_texts_uses_openai_compatible_endpoint(monkeypatch):
             )
 
     class FakeOpenAI:
-        def __init__(self, base_url, api_key):
+        def __init__(self, base_url=None, api_key=None, **_kwargs):
             calls["base_url"] = base_url
             calls["api_key"] = api_key
             self.embeddings = FakeEmbeddings()
@@ -89,7 +89,7 @@ def test_embed_texts_openrouter_denies_training_and_redacts(monkeypatch):
             return SimpleNamespace(data=[SimpleNamespace(embedding=[1.0]) for _ in input])
 
     class FakeOpenAI:
-        def __init__(self, base_url, api_key):
+        def __init__(self, base_url=None, api_key=None, **_kwargs):
             self.embeddings = FakeEmbeddings()
 
     fake = types.ModuleType("openai")
@@ -112,7 +112,7 @@ def test_stream_answer_openrouter_denies_training(monkeypatch):
             return iter([SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="hi"))])])
 
     class FakeOpenAI:
-        def __init__(self, base_url, api_key):
+        def __init__(self, base_url=None, api_key=None, **_kwargs):
             self.chat = SimpleNamespace(completions=FakeCompletions())
 
     fake = types.ModuleType("openai")
@@ -134,7 +134,7 @@ def test_stream_answer_deny_training_error_is_actionable(monkeypatch):
             raise RuntimeError("404: No endpoints found matching your data policy")
 
     class FakeOpenAI:
-        def __init__(self, base_url, api_key):
+        def __init__(self, base_url=None, api_key=None, **_kwargs):
             self.chat = SimpleNamespace(completions=FakeCompletions())
 
     fake = types.ModuleType("openai")
@@ -195,7 +195,7 @@ def test_stream_answer_via_langchain_anthropic(monkeypatch):
     calls = {}
 
     class FakeChatAnthropic:
-        def __init__(self, model, api_key, temperature=0.0, max_tokens=None):
+        def __init__(self, model, api_key, temperature=0.0, max_tokens=None, **_kwargs):
             calls["model"] = model
             calls["api_key"] = api_key
 
@@ -224,7 +224,7 @@ def test_rewrite_question_via_langchain_google(monkeypatch):
     import json
 
     class FakeChatGoogleGenerativeAI:
-        def __init__(self, model, google_api_key, temperature=0.0, max_output_tokens=None):
+        def __init__(self, model, google_api_key, temperature=0.0, max_output_tokens=None, **_kwargs):
             pass
 
         def invoke(self, messages):

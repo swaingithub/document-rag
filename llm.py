@@ -212,11 +212,13 @@ def langchain_kind(provider: str = "") -> str | None:
     return preset.get("langchain")
 
 
-def _build_langchain_chat(kind: str, api_key: str, model: str):
+def _build_langchain_chat(kind: str, api_key: str, model: str, use_low_thinking: bool = True):
     # Bounded calls: default SDK retries (6x) with backoff on throttling
     # can silently eat many minutes before the first visible token, so
-    # cap timeout/retries. (Do not set reasoning_effort: gemini-3.8-flash
-    # rejects thinking level MINIMAL with INVALID_ARGUMENT.)
+    # cap timeout/retries. Gemini 3.x thinks before emitting visible
+    # tokens (TTFT was ~386s at the default level, while MINIMAL is
+    # rejected with INVALID_ARGUMENT), so ask for LOW thinking and let
+    # callers fall back to no thinking level if the model rejects it.
     try:
         if kind == "anthropic":
             from langchain_anthropic import ChatAnthropic
@@ -228,17 +230,26 @@ def _build_langchain_chat(kind: str, api_key: str, model: str):
         if kind == "google":
             from langchain_google_genai import ChatGoogleGenerativeAI
 
-            return ChatGoogleGenerativeAI(
+            kwargs = dict(
                 model=model, google_api_key=api_key, temperature=0.0,
-                max_output_tokens=MAX_ANSWER_TOKENS, timeout=90.0, max_retries=1,
+                max_output_tokens=MAX_ANSWER_TOKENS, timeout=180.0, max_retries=1,
             )
+            if use_low_thinking:
+                try:
+                    return ChatGoogleGenerativeAI(**kwargs, reasoning_effort="low")
+                except Exception:
+                    pass  # older langchain-google-genai without reasoning_effort
+            return ChatGoogleGenerativeAI(**kwargs)
     except ImportError as exc:
         raise RuntimeError(LANGCHAIN_INSTALL_HINT) from exc
     raise ValueError(f"Unknown LangChain provider kind: {kind!r}")
 
 
 def _to_langchain_messages(messages: list[dict]) -> list:
-    from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+    try:
+        from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+    except ImportError as exc:
+        raise RuntimeError(LANGCHAIN_INSTALL_HINT) from exc
 
     kind_map = {"system": SystemMessage, "assistant": AIMessage, "user": HumanMessage}
     converted = []
@@ -362,11 +373,21 @@ def rewrite_question(
     try:
         kind = langchain_kind(provider)
         if kind:
-            chat = _build_langchain_chat(kind, api_key, model)
-            resp = chat.invoke(_to_langchain_messages([
+            lc_messages = _to_langchain_messages([
                 {"role": "system", "content": REWRITE_SYSTEM_PROMPT},
                 {"role": "user", "content": user},
-            ]))
+            ])
+            chat = _build_langchain_chat(kind, api_key, model)
+            try:
+                resp = chat.invoke(lc_messages)
+            except Exception as exc:
+                if kind == "google" and "Thinking level" in str(exc):
+                    chat = _build_langchain_chat(
+                        kind, api_key, model, use_low_thinking=False
+                    )
+                    resp = chat.invoke(lc_messages)
+                else:
+                    raise
             text = _lc_content_text(getattr(resp, "content", "")) or "{}"
         else:
             from openai import OpenAI
@@ -443,11 +464,28 @@ def stream_answer(
     ]
     kind = langchain_kind(provider)
     if kind:
+        lc_messages = _to_langchain_messages(safe_messages)
         chat = _build_langchain_chat(kind, api_key, model)
-        for chunk in chat.stream(_to_langchain_messages(safe_messages)):
-            text = _lc_content_text(getattr(chunk, "content", ""))
-            if text:
-                yield text
+        yielded_any = False
+        try:
+            for chunk in chat.stream(lc_messages):
+                text = _lc_content_text(getattr(chunk, "content", ""))
+                if text:
+                    yielded_any = True
+                    yield text
+        except Exception as exc:
+            # Gemini models that reject thinking level LOW: retry once
+            # with no thinking level set (only safe before any output).
+            if kind == "google" and not yielded_any and "Thinking level" in str(exc):
+                chat = _build_langchain_chat(
+                    kind, api_key, model, use_low_thinking=False
+                )
+                for chunk in chat.stream(lc_messages):
+                    text = _lc_content_text(getattr(chunk, "content", ""))
+                    if text:
+                        yield text
+            else:
+                raise
         return
 
     from openai import OpenAI

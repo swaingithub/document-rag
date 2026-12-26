@@ -247,6 +247,30 @@ def test_rewrite_question_via_langchain_google(monkeypatch):
     assert result["intent"] == "qa"
 
 
+def test_stream_answer_google_thinking_level_fallback(monkeypatch):
+    attempts = []
+
+    class FakeChatGoogleGenerativeAI:
+        def __init__(self, model, google_api_key, **kwargs):
+            attempts.append(kwargs.get("reasoning_effort"))
+            self._effort = kwargs.get("reasoning_effort")
+
+        def stream(self, messages):
+            if self._effort:
+                raise RuntimeError("Thinking level LOW is not supported for this model.")
+            yield SimpleNamespace(content="recovered")
+
+    _fake_langchain(monkeypatch, FakeChatGoogleGenerativeAI, "langchain_google_genai")
+    sys.modules["langchain_google_genai"].ChatGoogleGenerativeAI = FakeChatGoogleGenerativeAI
+
+    out = list(stream_answer(
+        "key", "gemini-3.8-flash", [{"role": "user", "content": "hi"}],
+        provider="Google Gemini",
+    ))
+    assert "".join(out) == "recovered"
+    assert attempts[0] == "low" and attempts[1] is None
+
+
 def test_langchain_missing_install_is_actionable(monkeypatch):
     monkeypatch.setitem(sys.modules, "langchain_anthropic", None)
     monkeypatch.setitem(sys.modules, "langchain_core", None)

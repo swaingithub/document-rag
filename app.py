@@ -66,6 +66,7 @@ from retrieval import (
     select_summary_chunks,
 )
 import sharing
+import staying
 import storage
 from storage import AppState, Chat, Gone, StorageError, only_files
 from telemetry import Metrics, get_logger
@@ -1392,6 +1393,7 @@ def main() -> None:
     st.session_state.setdefault("metrics", Metrics())
     try:
         storage.purge()  # before anything is shown
+        sharing.recognise()
         visit = sharing.current_visit()
         nobody = login_required() and not sharing.all_accounts()
     except ValueError as exc:
@@ -1408,6 +1410,8 @@ def main() -> None:
         return
     if st.session_state.get("auth_user") and visit.user is None:
         sharing.sign_out()  # the account was removed or its password changed
+    st.session_state.pop("_backup", None)  # only while its dialog is open
+    staying.send_cookie()
     invitation = st.query_params.get("invite")
     if invitation:
         sharing.render_invitation(visit, invitation)

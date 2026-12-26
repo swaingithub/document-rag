@@ -1,33 +1,59 @@
-"""Local JSON persistence for chunks, chat history and theme."""
+"""Workspaces, people, documents and chats in one SQLite database.
+
+Text that people wrote or uploaded is encrypted with ``DATA_KEY`` before it is
+stored. Every change is one transaction, so people working at the same moment
+never undo each other's work. JSON files from earlier versions are imported
+once and kept in ``rag_stores/old``.
+"""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+import os
 import re
 import secrets
+import sqlite3
 import threading
+import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-try:
-    import fcntl
-except ImportError:  # Windows
-    fcntl = None
-
+from auth import EDITOR, OWNER, User, login_required, user_key
 from retrieval import BM25Index, Chunk
-from telemetry import Metrics
+from telemetry import get_logger
 
-
-STORE_PATH = Path("./rag_store.json")
-# Token workspaces: one store file per workspace token, under rag_stores/.
-# The file is named by a hash of the token, never by the token itself.
-TOKENS_DIR = Path("./rag_stores")
+DATA_DIR = Path("./rag_stores")
+KEY_PATH = Path("./.streamlit/data.key")
 WORKSPACE_TOKEN_CHARS = 20  # hex chars (80 bits of entropy)
+DEFAULT_DAYS = 30  # new workspaces clear themselves; imported ones don't
+DAY = 86400.0
+EVENT_DAYS = 90
+INVITE_DAYS = 7
 
+now = time.time  # replaced in tests
+
+
+class StorageError(Exception):
+    """A problem to show to the person as it is."""
+
+
+class Gone(StorageError):
+    def __init__(self) -> None:
+        super().__init__("This workspace no longer exists.")
+
+
+# ---------------------------------------------------------------------------
+# Tokens
+# ---------------------------------------------------------------------------
 
 def generate_workspace_token() -> str:
     return secrets.token_hex(WORKSPACE_TOKEN_CHARS // 2)
@@ -44,279 +70,1152 @@ def normalize_workspace_token(token: str) -> str:
     return cleaned
 
 
-def token_store_path(token: str) -> Path:
-    digest = hashlib.sha256(normalize_workspace_token(token).encode()).hexdigest()[:32]
-    return TOKENS_DIR / f"rag_store_{digest}.json"
+def hash_token(token: str) -> str:
+    """How a token is stored for looking it up. Never the token itself."""
+    return hashlib.sha256(normalize_workspace_token(token).encode()).hexdigest()[:32]
 
-FIRST_CHAT_ID = "main"
 
+def _hash_code(code: str) -> str:
+    return hashlib.sha256((code or "").encode()).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Database
+# ---------------------------------------------------------------------------
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value BLOB);
+CREATE TABLE IF NOT EXISTS accounts (
+    key TEXT PRIMARY KEY, name TEXT NOT NULL, password_hash TEXT NOT NULL,
+    role TEXT NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, token BLOB,
+    link_on INTEGER NOT NULL DEFAULT 1, name BLOB NOT NULL, created REAL NOT NULL,
+    last_used REAL NOT NULL, chat_days INTEGER, doc_days INTEGER,
+    embedding_model TEXT NOT NULL DEFAULT '', theme TEXT NOT NULL DEFAULT 'Dark',
+    version INTEGER NOT NULL DEFAULT 1, docs_version INTEGER NOT NULL DEFAULT 1,
+    chats_version INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS members (
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    account TEXT NOT NULL, role TEXT NOT NULL, PRIMARY KEY (workspace, account));
+CREATE TABLE IF NOT EXISTS invites (
+    code_hash TEXT PRIMARY KEY,
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    role TEXT NOT NULL, by_name TEXT NOT NULL, expires REAL NOT NULL, uses_left INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name BLOB NOT NULL, added REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS passages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    data BLOB NOT NULL, vector BLOB);
+CREATE TABLE IF NOT EXISTS chats (
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    id TEXT NOT NULL, title BLOB NOT NULL, updated REAL NOT NULL,
+    creator TEXT NOT NULL DEFAULT '', version INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (workspace, id));
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL, chat TEXT NOT NULL,
+    question INTEGER, at REAL NOT NULL, visitor TEXT NOT NULL DEFAULT '', data BLOB NOT NULL,
+    FOREIGN KEY (workspace, chat) REFERENCES chats(workspace, id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    at REAL NOT NULL, data BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS files_of ON files(workspace);
+CREATE INDEX IF NOT EXISTS passages_of ON passages(file);
+CREATE INDEX IF NOT EXISTS messages_of ON messages(workspace, chat);
+CREATE INDEX IF NOT EXISTS events_of ON events(workspace);
+CREATE INDEX IF NOT EXISTS members_of ON members(account);
+"""
+
+
+def _data_key() -> bytes:
+    written = os.environ.get("DATA_KEY", "").strip()
+    if not written:
+        if login_required():
+            # A key kept inside a container would be lost with it, and with
+            # the key every document.
+            raise StorageError("DATA_KEY is not set on the server.")
+        if not KEY_PATH.exists():
+            KEY_PATH.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                handle = os.open(KEY_PATH, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                pass  # another copy of the app was faster
+            else:
+                with os.fdopen(handle, "w") as file:
+                    file.write(new_data_key())
+        written = KEY_PATH.read_text().strip()
+    try:
+        key = base64.urlsafe_b64decode(written)
+    except ValueError:
+        key = b""
+    if len(key) != 32:
+        raise StorageError("DATA_KEY is not a valid key.")
+    return key
+
+
+def new_data_key() -> str:
+    return base64.urlsafe_b64encode(secrets.token_bytes(32)).decode()
+
+
+class _Store:
+    """An open database: its path and the key for its texts."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._aes = AESGCM(_data_key())
+        self.last_purge = 0.0
+
+    def lock(self, value, place: str) -> bytes:
+        """Encrypt a value. It can only be read back as belonging to ``place``."""
+        raw = value if isinstance(value, bytes) else json.dumps(value, ensure_ascii=False).encode()
+        nonce = os.urandom(12)
+        return nonce + self._aes.encrypt(nonce, raw, place.encode())
+
+    def open_bytes(self, blob: bytes, place: str) -> bytes:
+        return self._aes.decrypt(blob[:12], blob[12:], place.encode())
+
+    def open(self, blob: bytes, place: str):
+        return json.loads(self.open_bytes(blob, place))
+
+
+_stores: dict[str, _Store] = {}
+_stores_lock = threading.Lock()
+
+
+def _store() -> _Store:
+    path = (DATA_DIR / "docuask.db").resolve()
+    store = _stores.get(str(path))
+    if store is None or not path.exists():
+        with _stores_lock:
+            store = _stores.get(str(path))
+            if store is None or not path.exists():
+                store = _open_store(path)
+                _stores[str(path)] = store
+    return store
+
+
+def _open_store(path: Path) -> _Store:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    store = _Store(path)
+    os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
+    with _connection(store) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript(_SCHEMA)
+    with _transaction(store) as db:
+        check = db.execute("SELECT value FROM meta WHERE name = 'key check'").fetchone()
+        if check is None:
+            db.execute("INSERT INTO meta VALUES ('key check', ?)", (store.lock("ok", "meta"),))
+        else:
+            try:
+                store.open(check["value"], "meta")
+            except InvalidTag:
+                raise StorageError(
+                    "DATA_KEY is not the key these documents were saved with."
+                ) from None
+    _import_old_files(store)
+    return store
+
+
+@contextmanager
+def _connection(store: _Store):
+    db = sqlite3.connect(store.path, timeout=15, isolation_level=None)
+    try:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA secure_delete=ON")  # overwrite what is deleted
+        yield db
+    finally:
+        db.close()
+
+
+@contextmanager
+def _transaction(store: _Store, write: bool = True):
+    with _connection(store) as db:
+        db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+        try:
+            yield db
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        db.execute("COMMIT")
+
+
+def _reading():
+    return _transaction(_store(), write=False)
+
+
+def _writing():
+    return _transaction(_store())
+
+
+def _changed(db, workspace: str, *, docs: bool = False, chats: bool = False) -> None:
+    """Tell the open windows what to redraw. Raises Gone if the workspace was deleted.
+
+    ``chats``: only the list of chats changed.
+    """
+    done = db.execute(
+        "UPDATE workspaces SET version = version + ?, docs_version = docs_version + ?, "
+        "chats_version = chats_version + ? WHERE id = ?",
+        (int(not chats), int(docs), int(chats), workspace),
+    )
+    if not done.rowcount:
+        raise Gone
+
+
+def _log(db, workspace: str, by: str, text: str) -> None:
+    db.execute(
+        "INSERT INTO events (workspace, at, data) VALUES (?, ?, ?)",
+        (workspace, now(), _store().lock({"by": by, "text": text}, f"event:{workspace}")),
+    )
+
+
+def _count(number: int, thing: str) -> str:
+    return f"{number} {thing}{'' if number == 1 else 's'}"
+
+
+# ---------------------------------------------------------------------------
+# Accounts made in the app (others come from APP_USERS, see auth.py)
+# ---------------------------------------------------------------------------
+
+def accounts() -> dict[str, User]:
+    with _reading() as db:
+        rows = db.execute("SELECT * FROM accounts").fetchall()
+    return {r["key"]: User(r["name"], r["password_hash"], r["role"]) for r in rows}
+
+
+def save_account(user: User, *, new: bool) -> None:
+    with _writing() as db:
+        if new and db.execute(
+            "SELECT 1 FROM accounts WHERE key = ?", (user_key(user.username),)
+        ).fetchone():
+            raise StorageError("This username is taken. Choose another one.")
+        db.execute(
+            "INSERT INTO accounts VALUES (?, ?, ?, ?, ?) ON CONFLICT (key) DO UPDATE "
+            "SET password_hash = excluded.password_hash, role = excluded.role",
+            (user_key(user.username), user.username, user.password_hash, user.role, now()),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Workspaces and who may use them
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Workspace:
+    id: str
+    name: str
+    token: str  # "" when nobody has entered it since it was imported
+    token_hash: str
+    link_on: bool
+    chat_days: int | None
+    doc_days: int | None
+    last_used: float
+    version: int
+    docs_version: int
+    embedding_model: str
+    theme: str
+
+    @property
+    def docs_clear_at(self) -> float | None:
+        return None if self.doc_days is None else self.last_used + self.doc_days * DAY
+
+
+def _read_workspace(row) -> Workspace:
+    store = _store()
+    return Workspace(
+        id=row["id"], name=store.open(row["name"], f"name:{row['id']}"),
+        token=store.open(row["token"], f"token:{row['id']}") if row["token"] else "",
+        token_hash=row["token_hash"], link_on=bool(row["link_on"]),
+        chat_days=row["chat_days"], doc_days=row["doc_days"], last_used=row["last_used"],
+        version=row["version"], docs_version=row["docs_version"],
+        embedding_model=row["embedding_model"], theme=row["theme"],
+    )
+
+
+def create_workspace(name: str = "", owner: str = "") -> tuple[str, str]:
+    """A new workspace; returns (id, token)."""
+    store, workspace, token = _store(), secrets.token_hex(8), generate_workspace_token()
+    with _writing() as db:
+        db.execute(
+            "INSERT INTO workspaces (id, token_hash, token, name, created, last_used, "
+            "chat_days, doc_days) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (workspace, hash_token(token), store.lock(token, f"token:{workspace}"),
+             store.lock(clean_name(name) or "My workspace", f"name:{workspace}"),
+             now(), now(), DEFAULT_DAYS, DEFAULT_DAYS),
+        )
+        if owner:
+            db.execute("INSERT INTO members VALUES (?, ?, ?)", (workspace, user_key(owner), OWNER))
+        _log(db, workspace, owner, "created the workspace")
+    return workspace, token
+
+
+def clean_name(name: str, limit: int = 60) -> str:
+    return " ".join((name or "").split())[:limit]
+
+
+def workspace(workspace_id: str) -> Workspace | None:
+    with _reading() as db:
+        row = db.execute("SELECT * FROM workspaces WHERE id = ?", (workspace_id,)).fetchone()
+    return _read_workspace(row) if row else None
+
+
+def signal(workspace_id: str, chat_id: str) -> tuple | None:
+    """Changes when a window should redraw: (workspace, open chat, list of chats)."""
+    with _reading() as db:
+        row = db.execute(
+            "SELECT w.version, w.chats_version, c.version AS chat FROM workspaces w "
+            "LEFT JOIN chats c ON c.workspace = w.id AND c.id = ? WHERE w.id = ?",
+            (chat_id, workspace_id),
+        ).fetchone()
+    return (row["version"], row["chat"], row["chats_version"]) if row else None
+
+
+def find_by_token(token: str) -> Workspace | None:
+    with _reading() as db:
+        row = db.execute(
+            "SELECT * FROM workspaces WHERE token_hash = ?", (hash_token(token),)
+        ).fetchone()
+    return _read_workspace(row) if row else None
+
+
+def remember_token(workspace_id: str, token: str) -> None:
+    """Keep an imported workspace's token, so its owner can see it when sharing."""
+    with _writing() as db:
+        db.execute(
+            "UPDATE workspaces SET token = ? WHERE id = ? AND token_hash = ?",
+            (_store().lock(normalize_workspace_token(token), f"token:{workspace_id}"),
+             workspace_id, hash_token(token)),
+        )
+
+
+def role_of(workspace_id: str, username: str) -> str | None:
+    with _reading() as db:
+        row = db.execute(
+            "SELECT role FROM members WHERE workspace = ? AND account = ?",
+            (workspace_id, user_key(username)),
+        ).fetchone()
+    return row["role"] if row else None
+
+
+def claim(workspace_id: str, username: str, *, as_owner: bool) -> None:
+    """Join a workspace from before accounts, or one that has no owner."""
+    with _writing() as db:
+        if db.execute(
+            "SELECT 1 FROM members WHERE workspace = ? AND role = ?", (workspace_id, OWNER)
+        ).fetchone():
+            return
+        role = OWNER if as_owner else EDITOR
+        db.execute(
+            "INSERT INTO members VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET role = excluded.role",
+            (workspace_id, user_key(username), role),
+        )
+        _changed(db, workspace_id)
+        _log(db, workspace_id, username, f"became {role}")
+
+
+def my_workspaces(username: str) -> list[tuple[str, str, str]]:
+    """(id, name, role), most recently used first."""
+    with _reading() as db:
+        rows = db.execute(
+            "SELECT w.id, w.name, m.role FROM members m JOIN workspaces w ON w.id = m.workspace "
+            "WHERE m.account = ? ORDER BY w.last_used DESC", (user_key(username),),
+        ).fetchall()
+    return [(r["id"], _store().open(r["name"], f"name:{r['id']}"), r["role"]) for r in rows]
+
+
+def members(workspace_id: str) -> list[tuple[str, str]]:
+    """(account key, role), owners first."""
+    with _reading() as db:
+        rows = db.execute(
+            "SELECT account, role FROM members WHERE workspace = ? "
+            "ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'editor' THEN 1 ELSE 2 END, account",
+            (workspace_id,),
+        ).fetchall()
+    return [(r["account"], r["role"]) for r in rows]
+
+
+def set_member(workspace_id: str, account: str, role: str | None, by: str) -> None:
+    """Change someone's role, or remove them with ``role=None``."""
+    with _writing() as db:
+        owners = {r["account"] for r in db.execute(
+            "SELECT account FROM members WHERE workspace = ? AND role = ?", (workspace_id, OWNER)
+        )}
+        if owners == {account} and role != OWNER:
+            raise StorageError("A workspace needs an owner. Make someone else an owner first.")
+        if role is None:
+            db.execute(
+                "DELETE FROM members WHERE workspace = ? AND account = ?", (workspace_id, account)
+            )
+            _log(db, workspace_id, by, f"removed {account}")
+        else:
+            db.execute(
+                "UPDATE members SET role = ? WHERE workspace = ? AND account = ?",
+                (role, workspace_id, account),
+            )
+            _log(db, workspace_id, by, f"made {account} {role}")
+        _changed(db, workspace_id)
+
+
+def rename_workspace(workspace_id: str, name: str, by: str) -> None:
+    name = clean_name(name)
+    if not name:
+        raise StorageError("Enter a name.")
+    with _writing() as db:
+        _changed(db, workspace_id)
+        db.execute("UPDATE workspaces SET name = ? WHERE id = ?",
+                   (_store().lock(name, f"name:{workspace_id}"), workspace_id))
+        _log(db, workspace_id, by, "renamed the workspace")
+
+
+def set_theme(workspace_id: str, theme: str) -> None:
+    with _writing() as db:
+        db.execute("UPDATE workspaces SET theme = ? WHERE id = ?", (theme, workspace_id))
+
+
+def set_link(workspace_id: str, on: bool, by: str) -> None:
+    """Whether the token opens the workspace for people without an account."""
+    with _writing() as db:
+        _changed(db, workspace_id)
+        db.execute("UPDATE workspaces SET link_on = ? WHERE id = ?", (int(on), workspace_id))
+        _log(db, workspace_id, by, f"turned viewing with the token {'on' if on else 'off'}")
+
+
+def replace_token(workspace_id: str, by: str) -> str:
+    token = generate_workspace_token()
+    with _writing() as db:
+        _changed(db, workspace_id)
+        db.execute(
+            "UPDATE workspaces SET token_hash = ?, token = ? WHERE id = ?",
+            (hash_token(token), _store().lock(token, f"token:{workspace_id}"), workspace_id),
+        )
+        _log(db, workspace_id, by, "made a new token; the old one stopped working")
+    return token
+
+
+def delete_workspace(workspace_id: str) -> None:
+    with _writing() as db:
+        db.execute("DELETE FROM workspaces WHERE id = ?", (workspace_id,))
+    _forget_library(workspace_id)
+    _empty_journal()
+
+
+def events(workspace_id: str, limit: int = 100) -> list[tuple[float, str, str]]:
+    """(time, who, what), newest first."""
+    with _reading() as db:
+        rows = db.execute(
+            "SELECT at, data FROM events WHERE workspace = ? ORDER BY id DESC LIMIT ?",
+            (workspace_id, limit),
+        ).fetchall()
+    opened = [(r["at"], _store().open(r["data"], f"event:{workspace_id}")) for r in rows]
+    return [(at, e["by"], e["text"]) for at, e in opened]
+
+
+# ---------------------------------------------------------------------------
+# Invitations
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Invite:
+    id: str
+    workspace: str
+    name: str
+    role: str
+    by: str
+    expires: float
+    uses_left: int
+
+
+def create_invite(workspace_id: str, role: str, by: str, uses: int = 1) -> str:
+    """Returns the code for the link. Only its hash is stored."""
+    code = secrets.token_urlsafe(24)
+    with _writing() as db:
+        _changed(db, workspace_id)
+        db.execute(
+            "INSERT INTO invites VALUES (?, ?, ?, ?, ?, ?)",
+            (_hash_code(code), workspace_id, role, by, now() + INVITE_DAYS * DAY, uses),
+        )
+        _log(db, workspace_id, by, f"made an invitation for {_count(uses, role)}")
+    return code
+
+
+def _read_invites(rows) -> list[Invite]:
+    return [
+        Invite(r["code_hash"], r["workspace"],
+               _store().open(r["name"], f"name:{r['workspace']}"), r["role"], r["by_name"],
+               r["expires"], r["uses_left"])
+        for r in rows
+    ]
+
+
+_INVITES = ("SELECT i.*, w.name FROM invites i JOIN workspaces w ON w.id = i.workspace "
+            "WHERE i.expires > ? AND i.uses_left > 0 AND ")
+
+
+def find_invite(code: str) -> Invite | None:
+    with _reading() as db:
+        rows = db.execute(_INVITES + "i.code_hash = ?", (now(), _hash_code(code))).fetchall()
+    return next(iter(_read_invites(rows)), None)
+
+
+def invites(workspace_id: str) -> list[Invite]:
+    with _reading() as db:
+        rows = db.execute(
+            _INVITES + "i.workspace = ? ORDER BY i.expires DESC", (now(), workspace_id)
+        ).fetchall()
+    return _read_invites(rows)
+
+
+def cancel_invite(workspace_id: str, invite_id: str, by: str) -> None:
+    with _writing() as db:
+        db.execute(
+            "DELETE FROM invites WHERE workspace = ? AND code_hash = ?", (workspace_id, invite_id)
+        )
+        _changed(db, workspace_id)
+        _log(db, workspace_id, by, "cancelled an invitation")
+
+
+_RANK = {"viewer": 0, EDITOR: 1, OWNER: 2}
+
+
+def accept_invite(code: str, username: str, new_account: User | None = None) -> str:
+    """Join with an invitation, making the account in the same step if needed.
+
+    Returns the workspace id.
+    """
+    with _writing() as db:
+        rows = db.execute(_INVITES + "i.code_hash = ?", (now(), _hash_code(code))).fetchall()
+        if not rows:
+            raise StorageError("This invitation was used, cancelled, or is too old. "
+                               "Ask for a new one.")
+        invite, key = rows[0], user_key(username)
+        # Editors and owners may make workspaces of their own.
+        level = "viewer" if invite["role"] == "viewer" else "member"
+        if new_account is not None:
+            if db.execute("SELECT 1 FROM accounts WHERE key = ?", (key,)).fetchone():
+                raise StorageError("This username is taken. Choose another one.")
+            db.execute("INSERT INTO accounts VALUES (?, ?, ?, ?, ?)",
+                       (key, new_account.username, new_account.password_hash, level, now()))
+        elif level == "member":
+            db.execute(
+                "UPDATE accounts SET role = 'member' WHERE key = ? AND role = 'viewer'", (key,)
+            )
+        workspace_id = invite["workspace"]
+        current = db.execute(
+            "SELECT role FROM members WHERE workspace = ? AND account = ?", (workspace_id, key)
+        ).fetchone()
+        if current is None or _RANK[current["role"]] < _RANK[invite["role"]]:
+            db.execute(
+                "INSERT INTO members VALUES (?, ?, ?) "
+                "ON CONFLICT DO UPDATE SET role = excluded.role",
+                (workspace_id, key, invite["role"]),
+            )
+            db.execute("UPDATE invites SET uses_left = uses_left - 1 WHERE code_hash = ?",
+                       (_hash_code(code),))
+            _changed(db, workspace_id)
+            _log(db, workspace_id, username, f"joined as {invite['role']}")
+    return workspace_id
+
+
+# ---------------------------------------------------------------------------
+# Documents
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Library:
+    """The searchable documents of a workspace. Shared by everyone: never change it."""
+
+    chunks: list[Chunk] = field(default_factory=list)
+    index: BM25Index | None = None
+    embeddings: np.ndarray | None = None  # only when every passage has one
+
+
+_libraries: OrderedDict[str, tuple[int, Library]] = OrderedDict()
+_libraries_lock = threading.Lock()
+_loading: dict[str, threading.Lock] = {}
+MAX_LIBRARIES = 8
+
+
+def library(space: Workspace) -> Library:
+    """The documents, kept in memory once however many people have them open."""
+    with _libraries_lock:
+        loading = _loading.setdefault(space.id, threading.Lock())
+    with loading:
+        with _libraries_lock:
+            kept = _libraries.get(space.id)
+            if kept and kept[0] >= space.docs_version:
+                _libraries.move_to_end(space.id)
+                return kept[1]
+        current, loaded = _load_library(space.id)
+        with _libraries_lock:
+            _libraries[space.id] = (current, loaded)
+            _libraries.move_to_end(space.id)
+            while len(_libraries) > MAX_LIBRARIES:
+                _libraries.popitem(last=False)
+        return loaded
+
+
+def _forget_library(workspace_id: str) -> None:
+    with _libraries_lock:
+        _libraries.pop(workspace_id, None)
+
+
+def _load_library(workspace_id: str) -> tuple[int, Library]:
+    store, place = _store(), f"passage:{workspace_id}"
+    with _reading() as db:
+        row = db.execute(
+            "SELECT docs_version FROM workspaces WHERE id = ?", (workspace_id,)
+        ).fetchone()
+        rows = db.execute(
+            "SELECT p.data, p.vector FROM passages p JOIN files f ON f.id = p.file "
+            "WHERE f.workspace = ? ORDER BY p.id", (workspace_id,),
+        ).fetchall()
+    chunks = [_chunk_from_dict(store.open(r["data"], place)) for r in rows]
+    found = Library(chunks, BM25Index.build(chunks) if chunks else None)
+    if rows and all(r["vector"] for r in rows):
+        found.embeddings = np.stack([
+            np.frombuffer(store.open_bytes(r["vector"], place), dtype=np.float32) for r in rows
+        ])
+    return (row["docs_version"] if row else 0), found
+
+
+def _file_ids(db, workspace_id: str) -> dict[str, int]:
+    return {
+        _store().open(r["name"], f"file:{workspace_id}"): r["id"]
+        for r in db.execute("SELECT id, name FROM files WHERE workspace = ?", (workspace_id,))
+    }
+
+
+def _passages(db, workspace_id: str, file_id: int | None = None) -> list[Chunk]:
+    rows = db.execute(
+        "SELECT p.data FROM passages p JOIN files f ON f.id = p.file "
+        "WHERE f.workspace = ? AND (? IS NULL OR f.id = ?)", (workspace_id, file_id, file_id),
+    )
+    return [_chunk_from_dict(_store().open(r["data"], f"passage:{workspace_id}")) for r in rows]
+
+
+def _add_passages(db, workspace_id: str, ids: dict[str, int], chunks: list[Chunk]) -> None:
+    store = _store()
+    for chunk in chunks:
+        if chunk.filename not in ids:
+            ids[chunk.filename] = db.execute(
+                "INSERT INTO files (workspace, name, added) VALUES (?, ?, ?)",
+                (workspace_id, store.lock(chunk.filename, f"file:{workspace_id}"), now()),
+            ).lastrowid
+        db.execute(
+            "INSERT INTO passages (file, data) VALUES (?, ?)",
+            (ids[chunk.filename], store.lock(_chunk_to_dict(chunk), f"passage:{workspace_id}")),
+        )
+
+
+def _names(names: list[str]) -> str:
+    more = len(names) - 3
+    return ", ".join(names[:3]) + (f" and {more} more" if more > 0 else "")
+
+
+def add_files(
+    workspace_id: str, read: list[tuple[str, list[Chunk]]], by: str, replace=()
+) -> tuple[int, list[str]]:
+    """Save uploads; returns (passages added, names replaced)."""
+    added, new, replaced = 0, [], []
+    with _writing() as db:
+        _changed(db, workspace_id, docs=True)
+        ids = _file_ids(db, workspace_id)
+        earlier = set(ids) & set(replace)
+        for name, chunks in read:
+            known = {(c.page, c.text) for c in _passages(db, workspace_id, ids[name])} \
+                if name in ids else set()
+            if name in earlier and known != {(c.page, c.text) for c in chunks}:
+                db.execute("DELETE FROM files WHERE id = ?", (ids.pop(name),))
+                replaced.append(name)
+                known = set()
+            # Two uploads in one batch may share a name: the second adds to the first.
+            earlier.discard(name)
+            fresh = []
+            for chunk in chunks:
+                if (chunk.page, chunk.text) not in known:
+                    known.add((chunk.page, chunk.text))
+                    fresh.append(chunk)
+            _add_passages(db, workspace_id, ids, fresh)
+            added += len(fresh)
+            if fresh and name not in replaced and name not in new:
+                new.append(name)
+        if new:
+            _log(db, workspace_id, by, f"added {_names(new)}")
+        if replaced:
+            _log(db, workspace_id, by, f"replaced {_names(replaced)}")
+    return added, replaced
+
+
+def add_passages(workspace_id: str, found: list[Chunk], by: str) -> int:
+    """Save the passages the workspace doesn't have yet; returns how many."""
+    if not found:
+        return 0
+    with _writing() as db:
+        _changed(db, workspace_id, docs=True)
+        known = {(c.url or c.filename, c.page, c.text) for c in _passages(db, workspace_id)}
+        fresh = []
+        for chunk in found:
+            key = (chunk.url or chunk.filename, chunk.page, chunk.text)
+            if key not in known:
+                known.add(key)
+                fresh.append(chunk)
+        _add_passages(db, workspace_id, _file_ids(db, workspace_id), fresh)
+        if fresh:
+            _log(db, workspace_id, by,
+                 f"added {_names(list(dict.fromkeys(c.filename for c in fresh)))}")
+    return len(fresh)
+
+
+def remove_file(workspace_id: str, name: str, by: str) -> None:
+    with _writing() as db:
+        _changed(db, workspace_id, docs=True)
+        file_id = _file_ids(db, workspace_id).get(name)
+        if file_id is not None:
+            db.execute("DELETE FROM files WHERE id = ?", (file_id,))
+            _log(db, workspace_id, by, f"deleted {name}")
+
+
+def clear_workspace(workspace_id: str, by: str) -> None:
+    """Delete every document and chat, and the file names in the history."""
+    with _writing() as db:
+        _changed(db, workspace_id, docs=True)
+        for table in ("files", "chats", "events"):
+            db.execute(f"DELETE FROM {table} WHERE workspace = ?", (workspace_id,))
+        db.execute("UPDATE workspaces SET embedding_model = '' WHERE id = ?", (workspace_id,))
+        _log(db, workspace_id, by, "deleted all documents and chats")
+    _forget_library(workspace_id)
+    _empty_journal()
+
+
+def passages_to_embed(workspace_id: str, model: str) -> list[tuple[int, str]]:
+    """(passage id, text) without a vector from this model."""
+    with _reading() as db:
+        row = db.execute(
+            "SELECT embedding_model FROM workspaces WHERE id = ?", (workspace_id,)
+        ).fetchone()
+        if row is None:
+            raise Gone
+        rows = db.execute(
+            "SELECT p.id, p.data FROM passages p JOIN files f ON f.id = p.file "
+            "WHERE f.workspace = ? AND (p.vector IS NULL OR ?) ORDER BY p.id",
+            (workspace_id, row["embedding_model"] != model),
+        ).fetchall()
+    return [(r["id"], _store().open(r["data"], f"passage:{workspace_id}")["text"]) for r in rows]
+
+
+def save_vectors(workspace_id: str, model: str, vectors: dict[int, list[float]]) -> None:
+    store = _store()
+    with _writing() as db:
+        _changed(db, workspace_id, docs=True)
+        # Vectors from different models can't be mixed.
+        db.execute(
+            "UPDATE passages SET vector = NULL WHERE file IN "
+            "(SELECT f.id FROM files f JOIN workspaces w ON w.id = f.workspace "
+            " WHERE w.id = ? AND w.embedding_model != ?)", (workspace_id, model),
+        )
+        db.execute("UPDATE workspaces SET embedding_model = ? WHERE id = ?", (model, workspace_id))
+        for passage, vector in vectors.items():  # one deleted meanwhile matches nothing
+            db.execute(
+                "UPDATE passages SET vector = ? WHERE id = ?",
+                (store.lock(np.asarray(vector, dtype=np.float32).tobytes(),
+                            f"passage:{workspace_id}"), passage),
+            )
+
+
+# ---------------------------------------------------------------------------
+# Chats
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Chat:
+    id: str
+    title: str
+    updated: float
+    creator: str  # account key, "" for a guest
+
+
+def chats(workspace_id: str) -> list[Chat]:
+    """Every chat, most recent first."""
+    with _reading() as db:
+        rows = db.execute(
+            "SELECT * FROM chats WHERE workspace = ? ORDER BY updated DESC, rowid DESC",
+            (workspace_id,),
+        ).fetchall()
+    return [
+        Chat(r["id"], _store().open(r["title"], f"chat:{workspace_id}"), r["updated"], r["creator"])
+        for r in rows
+    ]
+
+
+def _chat_title(question: str) -> str:
+    title = " ".join(question.split())
+    return (title[:47].rstrip() + "...") if len(title) > 50 else title or "Untitled chat"
+
+
+def messages(workspace_id: str, chat_id: str) -> list[dict]:
+    """The messages in order, each answer right under its question."""
+    with _reading() as db:
+        rows = db.execute(
+            "SELECT * FROM messages WHERE workspace = ? AND chat = ? "
+            "ORDER BY COALESCE(question, id), id", (workspace_id, chat_id),
+        ).fetchall()
+    return [
+        {**_message_from_dict(_store().open(r["data"], f"message:{workspace_id}")),
+         "id": r["id"], "at": r["at"], "visitor": r["visitor"]}
+        for r in rows
+    ]
+
+
+def add_message(
+    workspace_id: str, chat_id: str, message: dict, *,
+    question: int | None = None, creator: str = "", visitor: str = "",
+) -> int | None:
+    """Save a message; returns its id.
+
+    An answer names the ``question`` it belongs to. It is dropped (None) when
+    that was deleted while the answer was being written.
+    """
+    store = _store()
+    with _writing() as db:
+        new = not db.execute(
+            "SELECT 1 FROM chats WHERE workspace = ? AND id = ?", (workspace_id, chat_id)
+        ).fetchone()
+        if question is not None:
+            if not db.execute(
+                "SELECT 1 FROM messages WHERE id = ? AND workspace = ? AND chat = ?",
+                (question, workspace_id, chat_id),
+            ).fetchone():
+                if new:
+                    _changed(db, workspace_id, chats=True)  # raises Gone when it applies
+                return None
+        if new:
+            _changed(db, workspace_id, chats=True)
+        db.execute(
+            "INSERT INTO chats (workspace, id, title, updated, creator) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT DO UPDATE SET updated = excluded.updated, version = version + 1",
+            (workspace_id, chat_id,
+             store.lock(_chat_title(message["content"]), f"chat:{workspace_id}"), now(), creator),
+        )
+        return db.execute(
+            "INSERT INTO messages (workspace, chat, question, at, visitor, data) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (workspace_id, chat_id, question, now(), visitor,
+             store.lock(_message_to_dict(message), f"message:{workspace_id}")),
+        ).lastrowid
+
+
+def drop_failed_turn(workspace_id: str, chat_id: str, message_id: int) -> str:
+    """Delete an unanswered question, or a failed answer and its question.
+
+    Returns the question, or "" when someone else was faster.
+    """
+    with _writing() as db:
+        row = db.execute(
+            "SELECT COALESCE(question, id) AS question FROM messages "
+            "WHERE id = ? AND workspace = ? AND chat = ?", (message_id, workspace_id, chat_id),
+        ).fetchone()
+        if row is None:
+            return ""
+        turn = db.execute(
+            "SELECT id, data FROM messages WHERE COALESCE(question, id) = ? ORDER BY id",
+            (row["question"],),
+        ).fetchall()
+        opened = [_store().open(r["data"], f"message:{workspace_id}") for r in turn]
+        if any(m["role"] == "assistant" and not m.get("is_error") for m in opened):
+            return ""
+        db.execute("DELETE FROM messages WHERE COALESCE(question, id) = ?", (row["question"],))
+        db.execute("UPDATE chats SET version = version + 1 WHERE workspace = ? AND id = ?",
+                   (workspace_id, chat_id))
+        return opened[0]["content"] if opened[0]["role"] == "user" else ""
+
+
+def delete_chat(workspace_id: str, chat_id: str, by: str) -> None:
+    with _writing() as db:
+        _changed(db, workspace_id, chats=True)
+        db.execute("DELETE FROM chats WHERE workspace = ? AND id = ?", (workspace_id, chat_id))
+        _log(db, workspace_id, by, "deleted a chat")
+
+
+# ---------------------------------------------------------------------------
+# Clearing after a time
+# ---------------------------------------------------------------------------
+
+def set_timers(workspace_id: str, chat_days: int | None, doc_days: int | None, by: str) -> None:
+    def words(days: int | None) -> str:
+        return "never" if days is None else f"after {_count(days, 'day')}"
+
+    with _writing() as db:
+        _changed(db, workspace_id)
+        db.execute("UPDATE workspaces SET chat_days = ?, doc_days = ? WHERE id = ?",
+                   (chat_days, doc_days, workspace_id))
+        _log(db, workspace_id, by,
+             f"set clearing: chats {words(chat_days)}, documents {words(doc_days)}")
+
+
+def chats_to_clear(workspace_id: str, chat_days: int | None) -> int:
+    """How many chats this setting would delete right away."""
+    if chat_days is None:
+        return 0
+    with _reading() as db:
+        return db.execute(
+            "SELECT COUNT(*) FROM chats WHERE workspace = ? AND updated < ?",
+            (workspace_id, now() - chat_days * DAY),
+        ).fetchone()[0]
+
+
+def touch(space: Workspace) -> None:
+    """Note that the workspace is in use. Once an hour is enough."""
+    if now() - space.last_used > 3600:
+        with _writing() as db:
+            db.execute("UPDATE workspaces SET last_used = ? WHERE id = ?", (now(), space.id))
+        space.last_used = now()
+
+
+def purge(every: float = 60.0) -> None:
+    """Delete what has passed its time, in all workspaces.
+
+    Runs before anyone is shown anything, so expired data is never seen again.
+    """
+    store = _store()
+    if 0 <= now() - store.last_purge < every:
+        return
+    store.last_purge = now()
+    cleared: list[str] = []
+    with _reading() as db:  # looking is cheap and doesn't make anyone wait
+        due = db.execute(
+            "SELECT EXISTS (SELECT 1 FROM chats c JOIN workspaces w ON w.id = c.workspace "
+            "               WHERE c.updated < ? - w.chat_days * ?) "
+            "OR EXISTS (SELECT 1 FROM files f JOIN workspaces w ON w.id = f.workspace "
+            "           WHERE w.last_used < ? - w.doc_days * ?) "
+            "OR EXISTS (SELECT 1 FROM invites WHERE expires < ?) "
+            "OR EXISTS (SELECT 1 FROM events WHERE at < ?)",
+            (now(), DAY, now(), DAY, now(), now() - EVENT_DAYS * DAY),
+        ).fetchone()[0]
+    if not due:
+        return
+    with _writing() as db:
+        db.execute("DELETE FROM invites WHERE expires < ?", (now(),))
+        db.execute("DELETE FROM events WHERE at < ?", (now() - EVENT_DAYS * DAY,))
+        for row in db.execute(
+            "SELECT id, last_used, chat_days, doc_days FROM workspaces "
+            "WHERE chat_days IS NOT NULL OR doc_days IS NOT NULL"
+        ).fetchall():
+            chats_gone = files_gone = 0
+            if row["chat_days"] is not None:
+                chats_gone = db.execute(
+                    "DELETE FROM chats WHERE workspace = ? AND updated < ?",
+                    (row["id"], now() - row["chat_days"] * DAY),
+                ).rowcount
+            if row["doc_days"] is not None and row["last_used"] < now() - row["doc_days"] * DAY:
+                files_gone = db.execute(
+                    "DELETE FROM files WHERE workspace = ?", (row["id"],)
+                ).rowcount
+                if files_gone:  # the history names the files
+                    db.execute("DELETE FROM events WHERE workspace = ?", (row["id"],))
+            if chats_gone or files_gone:
+                _changed(db, row["id"], docs=bool(files_gone))
+                parts = [_count(chats_gone, "chat")] * bool(chats_gone) \
+                    + [_count(files_gone, "file")] * bool(files_gone)
+                _log(db, row["id"], "", f"Cleared automatically: {' and '.join(parts)}")
+                cleared.append(row["id"])
+    for workspace_id in cleared:
+        _forget_library(workspace_id)
+    if cleared:
+        _empty_journal()
+
+
+def _empty_journal() -> None:
+    """Deleted text must not live on in SQLite's journal file."""
+    with _connection(_store()) as db:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+
+# ---------------------------------------------------------------------------
+# What one screen works with
+# ---------------------------------------------------------------------------
 
 @dataclass
 class AppState:
     chunks: list[Chunk] = field(default_factory=list)
     index: BM25Index | None = None
-    # The open chat. The others wait in ``chats`` as {id, updated, messages}.
-    messages: list[dict] = field(default_factory=list)
-    chat_id: str = FIRST_CHAT_ID
-    chat_updated: str = ""
-    chats: list[dict] = field(default_factory=list)
-    metrics: Metrics = field(default_factory=Metrics)
     embeddings: np.ndarray | None = None
-    embedded_chunks: int = 0
     embedding_model: str = ""
-
-def start_chat(state: AppState, chat_id: str = "") -> None:
-    """Put the open chat aside and begin an empty one."""
-    if state.messages:
-        state.chats.append(
-            {"id": state.chat_id, "updated": state.chat_updated, "messages": state.messages}
-        )
-    state.chat_id = chat_id or secrets.token_hex(4)
-    state.chat_updated = ""
-    state.messages = []
+    messages: list[dict] = field(default_factory=list)  # of the open chat
+    chat_id: str = ""
+    chats: list[Chat] = field(default_factory=list)
 
 
-def open_chat(state: AppState, chat_id: str) -> bool:
-    """Make a saved chat the open one; False if it no longer exists."""
-    if chat_id == state.chat_id:
-        return True
-    chat = next((c for c in state.chats if c["id"] == chat_id), None)
-    if chat is None:
-        return False
-    state.chats.remove(chat)
-    start_chat(state, chat_id)
-    state.messages, state.chat_updated = chat["messages"], chat["updated"]
-    return True
-
-
-def delete_chat(state: AppState, chat_id: str) -> None:
-    if chat_id == state.chat_id:
-        state.messages = []
-        start_chat(state)
-    else:
-        state.chats = [c for c in state.chats if c["id"] != chat_id]
-
-
-def list_chats(state: AppState) -> list[tuple[str, str]]:
-    """(id, title) of every chat with messages, most recent first."""
-    chats = list(state.chats)
-    if state.messages:
-        chats.append(
-            {"id": state.chat_id, "updated": state.chat_updated, "messages": state.messages}
-        )
-    chats.sort(key=lambda c: c["updated"], reverse=True)
-    return [(c["id"], _chat_title(c["messages"])) for c in chats]
-
-
-def _chat_title(messages: list[dict]) -> str:
-    first = next((m["content"] for m in messages if m.get("role") == "user"), "")
-    title = " ".join(first.split())
-    return (title[:47].rstrip() + "...") if len(title) > 50 else title or "Untitled chat"
-
-
-def _select_chunks(state: AppState, keep: list[int]) -> AppState:
-    chunks = [state.chunks[i] for i in keep]
-    picked = AppState(
-        chunks=chunks,
-        index=BM25Index.build(chunks) if chunks else None,
-        embedding_model=state.embedding_model,
+def load_state(space: Workspace, chat_id: str) -> AppState:
+    docs = library(space)
+    return AppState(
+        chunks=docs.chunks, index=docs.index, embeddings=docs.embeddings,
+        embedding_model=space.embedding_model, messages=messages(space.id, chat_id),
+        chat_id=chat_id, chats=chats(space.id),
     )
-    if state.embeddings is not None:
-        # Vectors cover the first ``embedded_chunks`` chunks, in order.
-        rows = [i for i in keep if i < state.embedded_chunks]
-        picked.embeddings = state.embeddings[rows] if rows else None
-        picked.embedded_chunks = len(rows)
-    return picked
 
 
 def only_files(state: AppState, names: list[str]) -> AppState:
     """The documents of the named files, ready to search. Chats are left out."""
-    return _select_chunks(
-        state, [i for i, c in enumerate(state.chunks) if c.filename in names]
+    keep = [i for i, c in enumerate(state.chunks) if c.filename in names]
+    chunks = [state.chunks[i] for i in keep]
+    return AppState(
+        chunks=chunks, index=BM25Index.build(chunks) if chunks else None,
+        embeddings=state.embeddings[keep] if state.embeddings is not None and keep else None,
+        embedding_model=state.embedding_model,
     )
-
-
-def remove_file(state: AppState, name: str) -> None:
-    kept = _select_chunks(
-        state, [i for i, c in enumerate(state.chunks) if c.filename != name]
-    )
-    state.chunks, state.index = kept.chunks, kept.index
-    state.embeddings, state.embedded_chunks = kept.embeddings, kept.embedded_chunks
 
 
 def _chunk_to_dict(chunk: Chunk) -> dict:
     return {
-        "text": chunk.text,
-        "filename": chunk.filename,
-        "page": chunk.page,
-        "chunk_id": chunk.chunk_id,
-        "url": chunk.url,
-        "section": chunk.section,
+        "text": chunk.text, "filename": chunk.filename, "page": chunk.page,
+        "chunk_id": chunk.chunk_id, "url": chunk.url, "section": chunk.section,
     }
+
 
 def _chunk_from_dict(data: dict) -> Chunk:
     return Chunk(
-        text=data.get("text", ""),
-        filename=data.get("filename", ""),
-        page=int(data.get("page", 1)),
-        chunk_id=int(data.get("chunk_id", 0)),
-        url=data.get("url", ""),
-        section=data.get("section", ""),
+        text=data.get("text", ""), filename=data.get("filename", ""),
+        page=int(data.get("page", 1)), chunk_id=int(data.get("chunk_id", 0)),
+        url=data.get("url", ""), section=data.get("section", ""),
     )
+
+
+_FLAGS = ("sources_expanded", "is_error", "note", "by")  # kept only when set
+
 
 def _message_to_dict(message: dict) -> dict:
     data = {
         "role": message.get("role", "assistant"),
         "content": message.get("content", ""),
         "ts": message.get("ts", ""),
+        **{flag: message[flag] for flag in _FLAGS if message.get(flag)},
     }
     if message.get("sources"):
         data["sources"] = [
             {"chunk": _chunk_to_dict(chunk), "score": float(score)}
             for chunk, score in message["sources"]
         ]
-    if message.get("sources_expanded"):
-        data["sources_expanded"] = True
-    if message.get("is_error"):
-        data["is_error"] = True
-    if message.get("note"):
-        data["note"] = message["note"]
     return data
+
 
 def _message_from_dict(data: dict) -> dict:
     message = {
         "role": data.get("role", "assistant"),
         "content": data.get("content", ""),
         "ts": data.get("ts", ""),
+        **{flag: data[flag] for flag in _FLAGS if data.get(flag)},
     }
-    sources = data.get("sources") or []
-    if sources:
+    if data.get("sources"):
         message["sources"] = [
             (_chunk_from_dict(item["chunk"]), float(item.get("score", 0.0)))
-            for item in sources
-            if item.get("chunk")
+            for item in data["sources"] if item.get("chunk")
         ]
-    if data.get("sources_expanded"):
-        message["sources_expanded"] = True
-    if data.get("is_error"):
-        message["is_error"] = True
-    if data.get("note"):
-        message["note"] = data["note"]
     return message
 
-_thread_locks: dict[str, threading.Lock] = {}
+
+# ---------------------------------------------------------------------------
+# JSON files from earlier versions
+# ---------------------------------------------------------------------------
+
+def _import_old_files(store: _Store) -> None:
+    for path in sorted(store.path.parent.glob("rag_store_*.json")):
+        try:
+            _import_old_file(store, path)
+        except Exception as exc:
+            # Left where it is: nothing is lost, and the next start tries again.
+            get_logger().error(
+                "import failed file=%s reason=%s", path.name, type(exc).__name__
+            )
+            continue
+        kept = path.parent / "old"
+        kept.mkdir(mode=0o700, exist_ok=True)
+        path.replace(kept / path.name)
+        (kept / path.name).chmod(0o600)
+        vectors = path.with_suffix(".embeddings.npy")
+        if vectors.exists():
+            vectors.replace(kept / vectors.name)
+        path.with_name(path.name + ".lock").unlink(missing_ok=True)
 
 
-@contextmanager
-def store_lock(path: Path = STORE_PATH):
-    """Let one session at a time read, change and save a workspace.
+def _import_old_file(store: _Store, path: Path) -> None:
+    workspace_id = path.stem.removeprefix("rag_store_")  # it is the token's hash
+    saved_at = path.stat().st_mtime
+    old = json.loads(path.read_text(encoding="utf-8"))
+    chunks = [_chunk_from_dict(c) for c in old.get("chunks", [])]
+    talks = [c for c in [
+        *old.get("chats", []),
+        {"id": old.get("chat_id") or "main", "updated": old.get("chat_updated", ""),
+         "messages": old.get("messages", [])},
+    ] if c.get("messages")]
 
-    Hold it only for quick work: everyone else in the workspace waits.
-    The lock file also covers a second copy of the app on the same folder.
-    """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    thread_lock = _thread_locks.setdefault(str(path.resolve()), threading.Lock())
-    with thread_lock, open(path.with_name(path.name + ".lock"), "w") as lock_file:
-        if fcntl:
-            fcntl.flock(lock_file, fcntl.LOCK_EX)  # released when the file closes
-        yield
+    vectors = None
+    if path.with_suffix(".embeddings.npy").exists() and chunks:
+        vectors = np.load(path.with_suffix(".embeddings.npy")).astype(np.float32)
+        if len(vectors) != old.get("embedded_chunks", len(chunks)):
+            vectors = None
 
-
-def store_mtime(path: Path = STORE_PATH) -> float | None:
-    try:
-        return path.stat().st_mtime
-    except OSError:
-        return None
-
-
-def store_changed(path: Path = STORE_PATH, known_mtime: float | None = None) -> bool:
-    """True if the store file exists and changed since ``known_mtime``."""
-    current = store_mtime(path)
-    return current is not None and current != known_mtime
-
-
-def load_state_if_changed(
-    path: Path = STORE_PATH, known_mtime: float | None = None
-) -> tuple[AppState, str, float] | None:
-    """Load the store only if it changed since ``known_mtime``.
-
-    Lets every browser session on one server adopt documents another
-    visitor indexed, instead of keeping its own stale copy. Returns
-    (state, theme, current_mtime) or None when nothing changed.
-    """
-    current = store_mtime(path)
-    if current is None or current == known_mtime:
-        return None
-    loaded = load_state(path)
-    if loaded is None:
-        return None
-    state, theme = loaded
-    return state, theme, current
-
-
-def save_state(state: AppState, theme: str = "Dark", path: Path = STORE_PATH) -> None:
-    """Atomically persist chunks + chat history (never credentials)."""
-    payload = {
-        "version": 1,
-        "theme": theme,
-        "embedding_model": state.embedding_model,
-        "embedded_chunks": state.embedded_chunks,
-        "chunks": [_chunk_to_dict(c) for c in state.chunks],
-        "messages": [_message_to_dict(m) for m in state.messages],
-        "chat_id": state.chat_id,
-        "chat_updated": state.chat_updated,
-        "chats": [
-            {**chat, "messages": [_message_to_dict(m) for m in chat["messages"]]}
-            for chat in state.chats
-        ],
-    }
-    if state.embeddings is not None and len(state.embeddings):
-        # Vectors are large: keep them in a sidecar NumPy file.
-        np.save(path.with_suffix(".embeddings.npy"), state.embeddings)
-    else:
-        # Deleted documents must not leave their vectors behind.
-        path.with_suffix(".embeddings.npy").unlink(missing_ok=True)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-    tmp.chmod(0o600)
-    tmp.replace(path)
-
-def load_state(path: Path = STORE_PATH) -> tuple[AppState, str] | None:
-    if not path.exists():
-        return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-        chunks = [_chunk_from_dict(c) for c in payload.get("chunks", [])]
-        messages = [_message_from_dict(m) for m in payload.get("messages", [])]
-        state = AppState(
-            chunks=chunks,
-            messages=messages,
-            # Stores saved before chats existed hold one conversation.
-            chat_id=payload.get("chat_id") or FIRST_CHAT_ID,
-            chat_updated=payload.get("chat_updated", ""),
-            chats=[
-                {
-                    "id": str(chat["id"]),
-                    "updated": chat.get("updated", ""),
-                    "messages": [_message_from_dict(m) for m in chat.get("messages", [])],
-                }
-                for chat in payload.get("chats", [])
-            ],
-            embedding_model=payload.get("embedding_model", ""),
+    with _transaction(store) as db:
+        if db.execute("SELECT 1 FROM workspaces WHERE id = ?", (workspace_id,)).fetchone():
+            return
+        db.execute(
+            "INSERT INTO workspaces (id, token_hash, name, created, last_used, embedding_model, "
+            "theme) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (workspace_id, workspace_id, store.lock("My workspace", f"name:{workspace_id}"),
+             saved_at, saved_at, old.get("embedding_model", "") if vectors is not None else "",
+             old.get("theme", "Dark")),
         )
-        if chunks:
-            state.index = BM25Index.build(chunks)
-        emb_path = path.with_suffix(".embeddings.npy")
-        if emb_path.exists() and chunks:
+        ids: dict[str, int] = {}
+        for i, chunk in enumerate(chunks):
+            if chunk.filename not in ids:
+                ids[chunk.filename] = db.execute(
+                    "INSERT INTO files (workspace, name, added) VALUES (?, ?, ?)",
+                    (workspace_id, store.lock(chunk.filename, f"file:{workspace_id}"), saved_at),
+                ).lastrowid
+            vector = vectors[i].tobytes() if vectors is not None and i < len(vectors) else None
+            db.execute(
+                "INSERT INTO passages (file, data, vector) VALUES (?, ?, ?)",
+                (ids[chunk.filename], store.lock(_chunk_to_dict(chunk), f"passage:{workspace_id}"),
+                 store.lock(vector, f"passage:{workspace_id}") if vector else None),
+            )
+        for talk in talks:
+            first = next((m["content"] for m in talk["messages"] if m.get("role") == "user"), "")
             try:
-                embeddings = np.load(emb_path)
-                # Files added after embedding have no vectors yet.
-                if len(embeddings) == payload.get("embedded_chunks", len(chunks)):
-                    state.embeddings = embeddings
-                    state.embedded_chunks = len(embeddings)
-            except Exception:
-                pass
-        return state, payload.get("theme", "Dark")
-    except Exception:
-        return None
+                updated = datetime.fromisoformat(talk.get("updated") or "").timestamp()
+            except ValueError:
+                updated = saved_at
+            db.execute(
+                "INSERT INTO chats (workspace, id, title, updated) VALUES (?, ?, ?, ?)",
+                (workspace_id, str(talk["id"]),
+                 store.lock(_chat_title(first), f"chat:{workspace_id}"), updated),
+            )
+            for message in talk["messages"]:
+                clean = _message_to_dict(_message_from_dict(message))
+                db.execute(
+                    "INSERT INTO messages (workspace, chat, at, data) VALUES (?, ?, ?, ?)",
+                    (workspace_id, str(talk["id"]), updated,
+                     store.lock(clean, f"message:{workspace_id}")),
+                )
+        _check_import(store, db, workspace_id, chunks, talks)
+    get_logger().info("imported and checked workspace=%s passages=%d chats=%d",
+                      workspace_id[:6], len(chunks), len(talks))
+
+
+def _check_import(store: _Store, db, workspace_id: str, chunks: list[Chunk], talks: list) -> None:
+    """Read everything back before the old file is put away."""
+    saved = [
+        _chunk_from_dict(store.open(r["data"], f"passage:{workspace_id}"))
+        for r in db.execute(
+            "SELECT p.data FROM passages p JOIN files f ON f.id = p.file "
+            "WHERE f.workspace = ? ORDER BY p.id", (workspace_id,))
+    ]
+    said = [
+        store.open(r["data"], f"message:{workspace_id}")["content"]
+        for r in db.execute(
+            "SELECT data FROM messages WHERE workspace = ? ORDER BY id", (workspace_id,))
+    ]
+    if saved != chunks or said != [m.get("content", "") for t in talks for m in t["messages"]]:
+        raise ValueError("the imported copy differs")

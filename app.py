@@ -22,10 +22,8 @@ import time
 import urllib.request
 import urllib.robotparser
 import xml.etree.ElementTree as ET
-from contextlib import contextmanager
 from html.parser import HTMLParser
 from pathlib import Path
-from datetime import datetime
 from urllib.parse import urldefrag, urljoin, urlparse
 
 import numpy as np
@@ -34,7 +32,7 @@ from docx import Document
 from openpyxl import load_workbook
 from pypdf import PdfReader
 
-from auth import GUEST, TooManyAttempts, can, load_users, login_required, sign_in
+from auth import can, login_required
 from drive import CREDENTIALS_ENV_VAR, DEFAULT_CREDENTIALS_PATH, build_service, fetch_file, iter_folder_files
 from sharepoint import ENV_CLIENT_ID, ENV_CLIENT_SECRET, ENV_TENANT_ID
 from sharepoint import build_client as build_sharepoint_client
@@ -67,26 +65,10 @@ from retrieval import (
     rrf_fusion,
     select_summary_chunks,
 )
-from storage import (
-    STORE_PATH,
-    AppState,
-    delete_chat,
-    generate_workspace_token,
-    list_chats,
-    load_state,
-    load_state_if_changed,
-    normalize_workspace_token,
-    only_files,
-    open_chat,
-    remove_file,
-    save_state,
-    start_chat,
-    store_lock,
-    store_mtime,
-    token_store_path,
-    store_changed,
-)
-from telemetry import get_logger
+import sharing
+import storage
+from storage import AppState, Chat, Gone, StorageError, only_files
+from telemetry import Metrics, get_logger
 from text_utils import (
     FALLBACK_ANSWER,
     format_citations,
@@ -95,11 +77,15 @@ from text_utils import (
 )
 from ui import (
     apply_theme,
-    render_brand,
+    confirm,
+    dialog,
+    notify,
+    plain,
     render_copy_button,
     render_sources_panel,
     render_top_bar,
     render_welcome,
+    show_notices,
 )
 
 # ---------------------------------------------------------------------------
@@ -566,22 +552,10 @@ def source_label(url: str, title: str) -> str:
     return f"{parsed.netloc}{parsed.path.rstrip('/') or '/'}"[:60]
 
 
-def _add_new_passages(found: list[Chunk]) -> int:
-    """Save the passages the workspace doesn't have yet; returns how many."""
-    if not found:
-        return 0
-    added = 0
-    with editing() as state:
-        known = {(c.url or c.filename, c.page, c.text) for c in state.chunks}
-        for chunk in found:
-            key = (chunk.url or chunk.filename, chunk.page, chunk.text)
-            if key not in known:
-                state.chunks.append(chunk)
-                known.add(key)
-                added += 1
-        if added:
-            state.index = BM25Index.build(state.chunks)
-    return added
+def save_found(found: list[Chunk]) -> int:
+    """Save what was read from the web or a folder; returns how many passages were new."""
+    visit = sharing.allowed("edit") if found else None
+    return storage.add_passages(visit.space.id, found, visit.name) if visit else 0
 
 
 def discover_sitemap_urls(
@@ -618,12 +592,12 @@ def discover_sitemap_urls(
     return found
 
 
-def index_urls(
+def read_urls(
     urls: list[str],
     max_pages: int = MAX_CRAWL_PAGES,
     allow_private: bool = False,
-) -> tuple[int, list[str]]:
-    """Fetch documentation URLs, crawl their docs scope, and index sections.
+) -> tuple[list[Chunk], list[str]]:
+    """Fetch documentation URLs, crawl their docs scope, and split them into sections.
 
     Coverage comes from the seed page, its sitemap and same-scope links.
     Web chunks are smaller than file chunks to keep prompt tokens low.
@@ -740,18 +714,18 @@ def index_urls(
                 f"{url}: skipped unsupported content type ({content_type or 'unknown'})"
             )
 
-    return _add_new_passages(found), errors
+    return found, errors
 
 
-def sync_drive_folder(folder_id: str) -> tuple[int, list[str]]:
-    """Index every supported file under a Google Drive folder (deduplicated)."""
+def read_drive_folder(folder_id: str) -> tuple[list[Chunk], list[str]]:
+    """The passages of every supported file under a Google Drive folder."""
     found: list[Chunk] = []
     errors: list[str] = []
     try:
         service = build_service()
         entries = list(iter_folder_files(service, folder_id.strip()))
     except Exception as exc:
-        return 0, [f"Google Drive: {exc}"]
+        return [], [f"Google Drive: {exc}"]
     for entry in entries:
         label = str(entry.get("name") or entry.get("id") or "file")
         try:
@@ -761,11 +735,11 @@ def sync_drive_folder(folder_id: str) -> tuple[int, list[str]]:
             errors.append(f"{label}: {exc}")
             continue
         found.extend(chunk_pages(pages, name))
-    return _add_new_passages(found), errors
+    return found, errors
 
 
-def sync_sharepoint_folder(folder_url: str) -> tuple[int, list[str]]:
-    """Index every supported file under a SharePoint folder (deduplicated)."""
+def read_sharepoint_folder(folder_url: str) -> tuple[list[Chunk], list[str]]:
+    """The passages of every supported file under a SharePoint folder."""
     found: list[Chunk] = []
     errors: list[str] = []
     try:
@@ -777,7 +751,7 @@ def sync_sharepoint_folder(folder_url: str) -> tuple[int, list[str]]:
         drive_id, folder_item_id = resolve_sharepoint_folder(client, folder_url)
         entries = list(iter_sharepoint_files(client, drive_id, folder_item_id))
     except Exception as exc:
-        return 0, [f"SharePoint: {exc}"]
+        return [], [f"SharePoint: {exc}"]
     for entry in entries:
         label = str(entry.get("name") or entry.get("id") or "file")
         try:
@@ -787,110 +761,12 @@ def sync_sharepoint_folder(folder_url: str) -> tuple[int, list[str]]:
             errors.append(f"{label}: {exc}")
             continue
         found.extend(chunk_pages(pages, name))
-    return _add_new_passages(found), errors
+    return found, errors
 
 
 # ---------------------------------------------------------------------------
 # Session state
 # ---------------------------------------------------------------------------
-
-def _current_store_path() -> Path:
-    """Store file for this session's workspace (token workspace or default)."""
-    stored = st.session_state.get("workspace_path")
-    if stored:
-        return Path(stored)
-    token = st.session_state.get("workspace_token")
-    return token_store_path(token) if token else STORE_PATH
-
-
-def _keep_open_chat(state: AppState) -> None:
-    """Show the chat this browser had open; a new visitor starts in an empty one."""
-    chat_id = st.session_state.setdefault("chat_id", secrets.token_hex(4))
-    if not open_chat(state, chat_id):
-        start_chat(state, chat_id)
-
-
-def get_state() -> AppState:
-    if "rag_state" not in st.session_state:
-        path = _current_store_path()
-        # Read first: a save landing during the load is then noticed later.
-        st.session_state["rag_store_mtime"] = store_mtime(path)
-        loaded = load_state(path)
-        if loaded is None:
-            state = AppState()
-        else:
-            state, theme = loaded
-            if "theme" not in st.session_state:
-                st.session_state["theme"] = theme
-        _keep_open_chat(state)
-        st.session_state["rag_state"] = state
-    state = st.session_state["rag_state"]
-    # Repair empty assistant turns persisted by earlier app versions.
-    for message in state.messages:
-        if message.get("role") == "assistant" and not message.get("content", "").strip():
-            message["content"] = FALLBACK_ANSWER
-    return state
-
-
-def _adopt_saved_changes() -> AppState:
-    """Load what other visitors saved, if anything. Call with the store locked."""
-    if "rag_state" not in st.session_state:
-        return get_state()
-    changed = load_state_if_changed(
-        path=_current_store_path(),
-        known_mtime=st.session_state.get("rag_store_mtime"),
-    )
-    if changed is None:
-        return get_state()
-    loaded_state, _theme, current_mtime = changed
-    loaded_state.metrics = st.session_state["rag_state"].metrics
-    _keep_open_chat(loaded_state)
-    st.session_state["rag_state"] = loaded_state
-    st.session_state["rag_store_mtime"] = current_mtime
-    file_count = len({chunk.filename for chunk in loaded_state.chunks})
-    st.session_state["_sync_notice"] = (
-        f"Synced from another window/device: {len(loaded_state.chunks)} "
-        f"chunks across {file_count} file(s)."
-    )
-    return get_state()
-
-
-def refresh_state_from_store() -> AppState:
-    """The workspace as last saved by anyone on this server."""
-    path = _current_store_path()
-    if "rag_state" in st.session_state and not store_changed(
-        path, st.session_state.get("rag_store_mtime")
-    ):
-        return get_state()
-    with store_lock(path):
-        return _adopt_saved_changes()
-
-
-@contextmanager
-def editing():
-    """The only way to change a workspace: ``with editing() as state: ...``.
-
-    Changes are made to the latest saved version and saved before anyone else
-    can change it, so people sharing a workspace never undo each other's work.
-    Do slow work (reading files, calling a model) before entering.
-    """
-    with store_lock(_current_store_path()):
-        state = _adopt_saved_changes()
-        try:
-            yield state
-            _persist_state()
-        except BaseException:
-            # Not saved, so forget it: the next read loads the saved version.
-            st.session_state.pop("rag_state", None)
-            raise
-
-
-@st.fragment(run_every=3)
-def _live_sync_watcher() -> None:
-    """Rerun the whole app when another session saves to the shared store."""
-    if store_changed(_current_store_path(), st.session_state.get("rag_store_mtime")):
-        st.rerun(scope="app")
-
 
 def get_secret(name: str) -> str | None:
     """Read a Streamlit secret without failing when no secrets file exists."""
@@ -901,68 +777,26 @@ def get_secret(name: str) -> str | None:
     return str(value) if value else None
 
 
-def _persist_state() -> None:
-    path = _current_store_path()
-    save_state(get_state(), st.session_state.get("theme", "Dark"), path=path)
-    st.session_state["rag_store_mtime"] = store_mtime(path)
-
-
-def add_message(message: dict, answers: dict | None = None) -> None:
-    """Save a message to the open chat.
-
-    An answer goes right after the question it ``answers``: someone else may
-    have asked another one in the same chat meanwhile.
-    """
-    with editing() as state:
-        spot = len(state.messages)
-        if answers is not None:
-            waiting = [
-                i for i, m in enumerate(state.messages, start=1)
-                if all(m.get(k) == answers[k] for k in ("role", "content", "ts"))
-                and (i == len(state.messages) or state.messages[i]["role"] == "user")
-            ]
-            if not waiting:
-                return  # the chat was deleted while the answer was being written
-            spot = waiting[-1]
-        state.messages.insert(spot, message)
-        state.chat_updated = datetime.now().isoformat(timespec="seconds")
-
-
 def update_embeddings(
-    api_key: str, base_url: str, model: str, *, deny_training: bool = True,
-    provider: str = "",
+    workspace_id: str, api_key: str, base_url: str, model: str, *,
+    deny_training: bool = True, provider: str = "",
 ) -> int:
-    """Embed any newly indexed chunks (enables dense hybrid retrieval)."""
-    state = get_state()
-    vectors = {}  # by text: other people may add or delete files meanwhile
-    # Vectors from different models can't be mixed.
-    if state.embeddings is not None and model == state.embedding_model:
-        vectors = {c.text: row for c, row in zip(state.chunks, state.embeddings)}
-    pending = state.chunks[len(state.embeddings) if vectors else 0 :]
+    """Embed the passages that have no vector yet (enables search by meaning)."""
+    pending = storage.passages_to_embed(workspace_id, model)
     if not pending:
         return 0
     made = embed_texts(
-        api_key, model, [c.text for c in pending], base_url=base_url,
+        api_key, model, [text for _id, text in pending], base_url=base_url,
         deny_training=deny_training, provider=provider,
     )
-    vectors.update(zip((c.text for c in pending), made))
-    with editing() as state:
-        rows = []
-        for chunk in state.chunks:
-            if chunk.text not in vectors:
-                break  # added meanwhile: the next build starts here
-            rows.append(vectors[chunk.text])
-        state.embeddings = np.asarray(rows, dtype=np.float32) if rows else None
-        state.embedded_chunks = len(rows)
-        state.embedding_model = model
+    if sharing.allowed("edit") is None:
+        return 0
+    storage.save_vectors(workspace_id, model, {p: v for (p, _t), v in zip(pending, made)})
     return len(pending)
 
 
-def add_documents(files, replace=()) -> tuple[int, list[str], list[str]]:
-    """Index uploads; returns (passages added, errors, names replaced).
-
-    A file named in ``replace`` takes the place of the earlier one.
-    """
+def read_documents(files) -> tuple[list[tuple[str, list[Chunk]]], list[str]]:
+    """The passages of each upload, as (name, passages), and what went wrong."""
     errors: list[str] = []
     read: list[tuple[str, list[Chunk]]] = []
     for file in files:
@@ -975,40 +809,7 @@ def add_documents(files, replace=()) -> tuple[int, list[str], list[str]]:
             read.append((file.name, chunks))
         else:
             errors.append(f"{file.name}: no readable text found")
-    if not read:
-        return 0, errors, []
-
-    added = 0
-    replaced: list[str] = []
-    with editing() as state:
-        earlier = {c.filename for c in state.chunks} & set(replace)
-        for name, chunks in read:
-            known = {(c.page, c.text) for c in state.chunks if c.filename == name}
-            if name in earlier and known != {(c.page, c.text) for c in chunks}:
-                remove_file(state, name)
-                replaced.append(name)
-                known = set()
-            # Two uploads in one batch may share a name: the second adds to the first.
-            earlier.discard(name)
-            for chunk in chunks:
-                key = (chunk.page, chunk.text)
-                if key not in known:
-                    state.chunks.append(chunk)
-                    known.add(key)
-                    added += 1
-        if added:
-            state.index = BM25Index.build(state.chunks)
-    return added, errors, replaced
-
-
-def reset_documents(state: AppState) -> None:
-    state.chunks = []
-    state.index = None
-    state.messages = []
-    state.chats = []
-    state.embeddings = None
-    state.embedded_chunks = 0
-    state.embedding_model = ""
+    return read, errors
 
 
 # ---------------------------------------------------------------------------
@@ -1059,150 +860,16 @@ def reset_documents(state: AppState) -> None:
 UPLOAD_TYPES = ["pdf", "docx", "txt", "csv", "tsv", "xlsx", "png", "jpg", "jpeg", "webp"]
 
 
-def _notify(message: str, *, error: bool = False, place: str = "sidebar") -> None:
-    """Queue feedback that survives st.rerun()."""
-    st.session_state.setdefault("_notices", []).append((message, error, place))
-
-
-def _show_notices(place: str) -> None:
-    remaining = []
-    for message, error, target in st.session_state.get("_notices", []):
-        if not error:
-            st.toast(message, icon=":material/check_circle:")
-        elif target == place:
-            st.error(message)
-        else:
-            remaining.append((message, error, target))
-    st.session_state["_notices"] = remaining
-
-
-@st.dialog("Sign in")
-def _sign_in_dialog(reason: str, then: str = "") -> None:
-    """Sign in without leaving the page. ``then`` is what to go on with."""
-    st.write(f"{reason} Ask an admin if you don't have an account.")
-    with st.form("login_form", border=False):
-        username = st.text_input("Username", autocomplete="username")
-        password = st.text_input("Password", type="password", autocomplete="current-password")
-        submitted = st.form_submit_button("Sign in", type="primary", width="stretch")
-    if not submitted:
-        return
-    try:
-        user = sign_in(load_users(), username, password)
-    except TooManyAttempts as exc:
-        st.error(f"Too many tries. Wait {exc.minutes} "
-                 f"minute{'' if exc.minutes == 1 else 's'}, then try again.")
-        return
-    if user is None:
-        st.error("Wrong username or password.")
-        return
-    st.session_state["auth_user"] = {"username": user.username, "role": user.role}
-    st.session_state["_after_sign_in"] = then
-    st.rerun()
-
-
-def _plain(text: str) -> str:
-    """Escape Markdown, for user text in button labels and notices."""
-    return re.sub(r"([\\`*_{}\[\]()#+\-.!|<>~:$])", r"\\\1", text)
-
-
-def _format_token(token: str) -> str:
-    return "-".join(token[i : i + 5] for i in range(0, len(token), 5))
-
-
-def _join_workspace(token: str) -> None:
-    path = token_store_path(token)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    st.session_state["workspace_token"] = token
-    st.session_state["workspace_path"] = str(path)
-    for key in ("rag_state", "rag_store_mtime", "chat_id"):
-        st.session_state.pop(key, None)
-    st.rerun()
-
-
-def _leave_workspace() -> None:
-    for key in ("workspace_token", "workspace_path", "rag_state", "rag_store_mtime", "chat_id",
-                "_new_token"):
-        st.session_state.pop(key, None)
-    st.rerun()
-
-
-def _sign_out() -> None:
-    # Forget everything: someone else may sign in from this window next.
-    st.session_state.clear()
-    st.rerun()
-
-
-def _render_token_gate(role: str | None) -> None:
-    with st.container(key="gate"):
-        render_brand()
-        render_welcome(
-            "Open your workspace",
-            "Ask questions about your documents and get answers with page references."
-            + (" No account needed." if role in (None, GUEST) else ""),
-        )
-        with st.form("token_form"):
-            entered = st.text_input(
-                "Workspace token",
-                type="password",
-                help="The 20-character token shown when the workspace was created. "
-                "Dashes and spaces are ignored.",
-            )
-            join_clicked = st.form_submit_button("Open workspace", type="primary", width="stretch")
-        if join_clicked:
-            try:
-                token = normalize_workspace_token(entered)
-            except ValueError as exc:
-                st.error(str(exc))
-            else:
-                # A wrong token would open as an empty workspace of its own.
-                if can(role, "create") or token_store_path(token).exists():
-                    _join_workspace(token)
-                st.error("No workspace has this token, or it has no documents yet.")
-        create = st.session_state.pop("_after_sign_in", "") == "create"
-        if role != "viewer" and st.button(
-            "Create a new workspace", icon=":material/add:", width="stretch"
-        ):
-            if can(role, "create"):
-                create = True
-            else:
-                _sign_in_dialog("You need an account to create a workspace.", then="create")
-        if create and can(role, "create"):
-            st.session_state["_new_token"] = True
-            _join_workspace(generate_workspace_token())
-        elif create:
-            st.warning("Your account can ask questions, but it can't create workspaces.")
-        st.caption(
-            "Anyone with a workspace's token can read and change its documents, "
-            "so treat it like a password."
-            if role is None else
-            "Anyone with a workspace's token can read its documents and chats, "
-            "so treat it like a password."
-        )
-        if role not in (None, GUEST) and st.button("Sign out", icon=":material/logout:", width="stretch"):
-            _sign_out()
-
-
-def _confirm(message: str, action: str, on_confirm) -> None:
-    """Body of a confirmation dialog."""
-    st.write(message)
-    cancel, confirm = st.columns(2)
-    if cancel.button("Cancel", width="stretch", key="confirm_cancel"):
-        st.rerun()
-    with confirm.container(key="confirm_danger"):
-        if st.button(action, width="stretch", key="confirm_action"):
-            on_confirm()
-
-
-@st.dialog("Delete all documents?")
-def _clear_dialog() -> None:
+@dialog("Delete all documents?")
+def _clear_dialog(files: int) -> None:
     def clear() -> None:
-        with editing() as state:
-            reset_documents(state)
-        _notify("All documents and chats were deleted.")
-        st.rerun()
+        visit = sharing.allowed("manage")
+        if visit:
+            storage.clear_workspace(visit.space.id, visit.name)
+            notify("All documents and chats were deleted.")
+            st.rerun()
 
-    files = len({chunk.filename for chunk in get_state().chunks})
-    _confirm(
+    confirm(
         f"This deletes {files} file{'' if files == 1 else 's'} and every chat for everyone "
         "in this workspace. You can't undo it.",
         "Delete all",
@@ -1210,44 +877,44 @@ def _clear_dialog() -> None:
     )
 
 
-@st.dialog("Delete this file?")
+@dialog("Delete this file?")
 def _delete_file_dialog(name: str) -> None:
     def delete() -> None:
-        with editing() as state:
-            remove_file(state, name)
-        _notify(f"Deleted {_plain(name)}.")
-        st.rerun()
+        visit = sharing.allowed("edit")
+        if visit:
+            storage.remove_file(visit.space.id, name, visit.name)
+            notify(f"Deleted {plain(name)}.")
+            st.rerun()
 
-    _confirm(
-        f"{_plain(name)} will no longer be searched. Answers already in your chats keep the "
+    confirm(
+        f"{plain(name)} will no longer be searched. Answers already in your chats keep the "
         "passages they used. You can't undo it.",
         "Delete file",
         delete,
     )
 
 
-@st.dialog("Delete this chat?")
-def _delete_chat_dialog(chat_id: str, title: str) -> None:
-    def delete() -> None:
-        with editing() as state:
-            delete_chat(state, chat_id)
-            st.session_state["chat_id"] = state.chat_id
-        _notify("Chat deleted.")
-        st.rerun()
+def _may_delete_chat(visit: sharing.Visit, chat: Chat) -> bool:
+    return can(visit.role, "edit") or bool(visit.key) and chat.creator == visit.key
 
-    _confirm(
-        f"\"{_plain(title)}\" will be deleted for everyone in this workspace. Your documents "
+
+@dialog("Delete this chat?")
+def _delete_chat_dialog(chat: Chat) -> None:
+    def delete() -> None:
+        visit = sharing.allowed("ask")
+        if visit and _may_delete_chat(visit, chat):
+            storage.delete_chat(visit.space.id, chat.id, visit.name)
+            if st.session_state.get("chat_id") == chat.id:
+                st.session_state.pop("chat_id")
+            notify("Chat deleted.")
+            st.rerun()
+
+    confirm(
+        f"\"{plain(chat.title)}\" will be deleted for everyone in this workspace. Your documents "
         "stay. You can't undo it.",
         "Delete chat",
         delete,
     )
-
-
-@st.dialog("Leave this workspace?")
-def _leave_dialog() -> None:
-    st.write("Your documents stay saved, but you need this token to get back in. Copy it first.")
-    st.code(_format_token(st.session_state["workspace_token"]), language=None)
-    _confirm("", "Leave workspace", _leave_workspace)
 
 
 def _finish_indexing(
@@ -1255,19 +922,19 @@ def _finish_indexing(
 ) -> None:
     """Report the outcome, and redraw so counts and lists are current."""
     for error in errors:
-        _notify(_plain(error), error=True, place=place)
+        notify(plain(error), error=True, place=place)
     if replaced:
-        _notify(f"Replaced {_plain(', '.join(replaced))} with the new version.")
+        notify(f"Replaced {plain(', '.join(replaced))} with the new version.")
     elif added:
-        _notify(f"Documents added ({added} passage{'' if added == 1 else 's'}).")
+        notify(f"Documents added ({added} passage{'' if added == 1 else 's'}).")
     elif not errors:
-        _notify("Nothing new to add: these documents are already here.")
+        notify("Nothing new to add: these documents are already here.")
     # A new widget key empties the file picker.
     st.session_state["_upload_round"] = st.session_state.get("_upload_round", 0) + 1
     st.rerun()
 
 
-def _render_upload(place: str) -> None:
+def _render_upload(state: AppState, place: str) -> None:
     files = st.file_uploader(
         "Upload documents",
         type=UPLOAD_TYPES,
@@ -1277,7 +944,7 @@ def _render_upload(place: str) -> None:
         "need the optional OCR packages (requirements-ocr.txt).",
     )
     replace = True
-    existing = {chunk.filename for chunk in get_state().chunks}
+    existing = {chunk.filename for chunk in state.chunks}
     repeated = sorted({file.name for file in files or []} & existing)
     if repeated:
         replace = st.checkbox(
@@ -1286,7 +953,7 @@ def _render_upload(place: str) -> None:
             key=f"replace_{place}",
             help="Turn off to keep both, for example when two different files share a name.",
         )
-        st.caption(f"Already added: {_plain(', '.join(repeated))}")
+        st.caption(f"Already added: {plain(', '.join(repeated))}")
     if st.button(
         "Add documents",
         type="primary",
@@ -1296,9 +963,13 @@ def _render_upload(place: str) -> None:
         key=f"add_{place}",
     ):
         with st.spinner("Reading documents ..."):
-            added, errors, replaced = add_documents(
-                files, replace=repeated if replace else ()
-            )
+            read, errors = read_documents(files)
+        visit = sharing.allowed("edit")
+        if visit is None:
+            return
+        added, replaced = storage.add_files(
+            visit.space.id, read, visit.name, replace=repeated if replace else ()
+        ) if read else (0, [])
         _finish_indexing(added, errors, place, replaced)
 
 
@@ -1324,8 +995,8 @@ def _render_other_sources() -> None:
             width="stretch",
         ):
             with st.spinner("Reading web pages ..."):
-                added, errors = index_urls(url_input.splitlines(), max_pages=max_pages)
-            _finish_indexing(added, errors, "sidebar")
+                found, errors = read_urls(url_input.splitlines(), max_pages=max_pages)
+            _finish_indexing(save_found(found), errors, "sidebar")
     with drive:
         configured = Path(
             os.environ.get(CREDENTIALS_ENV_VAR) or DEFAULT_CREDENTIALS_PATH
@@ -1349,8 +1020,8 @@ def _render_other_sources() -> None:
             width="stretch",
         ):
             with st.spinner("Syncing Drive folder ..."):
-                added, errors = sync_drive_folder(folder_id)
-            _finish_indexing(added, errors, "sidebar")
+                found, errors = read_drive_folder(folder_id)
+            _finish_indexing(save_found(found), errors, "sidebar")
     with sharepoint:
         configured = all(
             os.environ.get(name) or get_secret(name)
@@ -1374,19 +1045,20 @@ def _render_other_sources() -> None:
             width="stretch",
         ):
             with st.spinner("Syncing SharePoint folder ..."):
-                added, errors = sync_sharepoint_folder(folder_url)
-            _finish_indexing(added, errors, "sidebar")
+                found, errors = read_sharepoint_folder(folder_url)
+            _finish_indexing(save_found(found), errors, "sidebar")
 
 
-def _switch_chat(state: AppState, chat_id: str = "") -> None:
+def _switch_chat(chat_id: str = "") -> None:
     """Open a saved chat, or a new one without an id."""
-    if not (chat_id and open_chat(state, chat_id)):
-        start_chat(state)
-    st.session_state["chat_id"] = state.chat_id
+    st.session_state["chat_id"] = chat_id or secrets.token_hex(4)
     st.rerun()
 
 
-def _render_chats_section(state: AppState, role: str | None) -> None:
+MAX_CHAT_ROWS = 15
+
+
+def _render_chats_section(state: AppState, visit: sharing.Visit) -> None:
     st.header("Chats", anchor=False)
     if st.button(
         "New chat",
@@ -1395,32 +1067,45 @@ def _render_chats_section(state: AppState, role: str | None) -> None:
         disabled=not state.messages,
         help=None if state.messages else "You're already in a new chat.",
     ):
-        _switch_chat(state)
-    chats = list_chats(state)
-    if not chats:
+        _switch_chat()
+    if not state.chats:
         return
-    with st.container(key="chat_rows", height=220 if len(chats) > 5 else "content", border=False):
-        for chat_id, title in chats:
-            is_open = chat_id == state.chat_id
+    chats = state.chats
+    if len(chats) > MAX_CHAT_ROWS:
+        wanted = st.text_input("Find a chat", placeholder="Type part of a question").strip().lower()
+        chats = [chat for chat in chats if wanted in chat.title.lower()]
+        if not chats:
+            st.caption("No chat has that text.")
+    with st.container(
+        key="chat_rows", height=220 if len(chats) > 5 else "content", border=False
+    ):
+        for chat in chats[:MAX_CHAT_ROWS]:
+            is_open = chat.id == state.chat_id
             with st.container(
-                key=f"row_{'open' if is_open else 'chat'}_{chat_id}",
+                key=f"row_{'open' if is_open else 'chat'}_{chat.id}",
                 horizontal=True, vertical_alignment="center", gap="small",
             ):
                 if st.button(
-                    _plain(title), key=f"open_chat_{chat_id}", type="tertiary", width="stretch"
+                    plain(chat.title), key=f"open_chat_{chat.id}", type="tertiary",
+                    width="stretch",
                 ) and not is_open:
-                    _switch_chat(state, chat_id)
-                if can(role, "clear") and st.button(
-                    f"Delete chat {_plain(title)}", key=f"delete_chat_{chat_id}",
+                    _switch_chat(chat.id)
+                if _may_delete_chat(visit, chat) and st.button(
+                    f"Delete chat {plain(chat.title)}", key=f"delete_chat_{chat.id}",
                     icon=":material/delete:", type="tertiary",
                 ):
-                    _delete_chat_dialog(chat_id, title)
+                    _delete_chat_dialog(chat)
+    if len(chats) > MAX_CHAT_ROWS:
+        st.caption(f"Showing the latest {MAX_CHAT_ROWS} of {len(chats)}.")
+    if visit.space.chat_days is not None:
+        st.caption(f"Each chat clears {visit.space.chat_days} "
+                   f"day{'' if visit.space.chat_days == 1 else 's'} after its last message.")
 
 
 MAX_FILE_ROWS = 50
 
 
-def _render_file_list(state: AppState, role: str | None) -> None:
+def _render_file_list(state: AppState, visit: sharing.Visit) -> None:
     counts: dict[str, int] = {}
     for chunk in state.chunks:
         counts[chunk.filename] = counts.get(chunk.filename, 0) + 1
@@ -1440,17 +1125,20 @@ def _render_file_list(state: AppState, role: str | None) -> None:
                         f'<div class="doc-item"><span>{html.escape(name)}</span>'
                         f'<span class="doc-count" title="Passages">{counts[name]}</span></div>'
                     )
-                    if can(role, "clear") and st.button(
-                        f"Delete {_plain(name)}", key=f"delete_file_{name}",
+                    if can(visit.role, "edit") and st.button(
+                        f"Delete {plain(name)}", key=f"delete_file_{name}",
                         icon=":material/delete:", type="tertiary",
                     ):
                         _delete_file_dialog(name)
         if len(names) > MAX_FILE_ROWS:
             st.caption(f"Showing {MAX_FILE_ROWS} of {len(names)}. Search to find the others.")
-        if can(role, "clear") and st.button(
+        if can(visit.role, "manage") and st.button(
             "Delete all documents", icon=":material/delete:", width="stretch"
         ):
-            _clear_dialog()
+            _clear_dialog(len(counts))
+    note = sharing.clearing_note(visit.space)
+    if note:
+        st.caption(note)
 
 
 def _render_file_filter(state: AppState) -> list[str]:
@@ -1473,25 +1161,26 @@ def _render_file_filter(state: AppState) -> list[str]:
     return [] if len(chosen) == len(names) else chosen
 
 
-def _render_documents_section(state: AppState, role: str | None) -> None:
+def _render_documents_section(state: AppState, visit: sharing.Visit) -> None:
     st.header("Documents", anchor=False)
-    _show_notices("sidebar")
-    if can(role, "index"):
+    show_notices("sidebar")
+    if can(visit.role, "edit"):
         if state.chunks:  # with no documents yet, the main page shows the upload box
-            _render_upload("sidebar")
+            _render_upload(state, "sidebar")
         with st.expander("Add from web, Drive or SharePoint"):
             _render_other_sources()
-    elif role == GUEST:
+    elif visit.user is None:
         st.caption("You can ask questions without an account.")
         if st.button("Sign in to make changes", icon=":material/login:", width="stretch"):
-            _sign_in_dialog("You need an account to add or delete documents.")
+            sharing.sign_in_dialog("You need an account to add or delete documents.")
     else:
-        st.caption("You can ask questions here. Ask an admin or member to add documents.")
+        st.caption("You can read and ask questions here. "
+                   "To add documents, ask the owner to make you an editor.")
     if state.chunks:
-        _render_file_list(state, role)
+        _render_file_list(state, visit)
 
 
-def _render_model_section(state: AppState, role: str | None) -> dict:
+def _render_model_section(state: AppState, visit: sharing.Visit) -> dict:
     """Draw the model settings and return the ones the question needs."""
     st.header("AI model", anchor=False)
     provider = st.selectbox("Provider", list(PROVIDERS.keys()))
@@ -1547,7 +1236,7 @@ def _render_model_section(state: AppState, role: str | None) -> dict:
         effective_key = resolve_api_key(api_key_input, provider, base_url, get_secret)
         url_problem = check_base_url(provider, base_url)
         usable = bool(effective_key and model and not url_problem)
-        if can(role, "embed") and st.button(
+        if can(visit.role, "edit") and st.button(
             "Build embeddings",
             icon=":material/scatter_plot:",
             disabled=not (embedding_model and state.chunks and effective_key and not url_problem),
@@ -1556,7 +1245,7 @@ def _render_model_section(state: AppState, role: str | None) -> dict:
             try:
                 with st.spinner("Building embeddings ..."):
                     made = update_embeddings(
-                        effective_key, base_url, embedding_model,
+                        visit.space.id, effective_key, base_url, embedding_model,
                         deny_training=privacy_deny, provider=provider,
                     )
                 st.success(f"Embedded {made} passages." if made else "Embeddings are up to date.")
@@ -1609,21 +1298,7 @@ def _render_model_section(state: AppState, role: str | None) -> dict:
     }
 
 
-def _render_workspace_section(state: AppState) -> None:
-    st.header("Workspace", anchor=False)
-    auth_user = st.session_state.get("auth_user")
-    token = st.session_state.get("workspace_token")
-    if auth_user:
-        st.caption(f"Signed in as {auth_user['username']} ({auth_user['role']})")
-    if token:
-        with st.expander("Workspace token"):
-            st.code(_format_token(token), language=None)
-            st.caption("Enter it on another device to open the same documents. "
-                       "Share it only with people who should see them.")
-    if st.button("Refresh", icon=":material/refresh:", width="stretch",
-                 help="Load changes made on other devices now."):
-        _notify("Workspace is up to date.")
-        st.rerun()
+def _render_view_section(visit: sharing.Visit) -> None:
     is_light = st.session_state["theme"] == "Light"
     if st.button(
         "Dark mode" if is_light else "Light mode",
@@ -1631,14 +1306,11 @@ def _render_workspace_section(state: AppState) -> None:
         width="stretch",
     ):
         st.session_state["theme"] = "Dark" if is_light else "Light"
-        with editing():
-            pass  # saves the theme with the workspace
+        if can(visit.role, "manage"):  # what others see first
+            storage.set_theme(visit.space.id, st.session_state["theme"])
         st.rerun()
-    if st.button("Leave workspace", icon=":material/meeting_room:", width="stretch"):
-        _leave_dialog()
-    if auth_user and st.button("Sign out", icon=":material/logout:", width="stretch"):
-        _sign_out()
-    metrics = state.metrics
+    sharing.render_leaving(visit)
+    metrics = st.session_state["metrics"]
     if metrics.queries:
         st.caption(
             f"This session: {metrics.queries} question{'' if metrics.queries == 1 else 's'}, "
@@ -1646,56 +1318,64 @@ def _render_workspace_section(state: AppState) -> None:
         )
 
 
-def _render_new_token_notice() -> None:
-    if not st.session_state.get("_new_token"):
-        return
-    with st.container(key="new_token"):
-        st.warning("Save your workspace token now. It's the only way back to these documents.")
-        st.code(_format_token(st.session_state["workspace_token"]), language=None)
-        if st.button("I've saved it", icon=":material/check:"):
-            st.session_state.pop("_new_token")
-            st.rerun()
+# After this long without an answer, a question was abandoned and not just slow.
+ABANDONED_SECONDS = 180
 
 
-def _retry_last_question() -> None:
+def _may_retry(message: dict) -> bool:
+    if message["role"] == "assistant":
+        return bool(message.get("is_error"))
+    return (message["visitor"] == st.session_state["visitor"]
+            or storage.now() - message["at"] > ABANDONED_SECONDS)
+
+
+def _retry(visit: sharing.Visit, chat_id: str, message: dict) -> None:
     """Drop the failed turn and ask its question again."""
-    with editing() as state:
-        if state.messages and state.messages[-1].get("is_error"):
-            state.messages.pop()
-        if state.messages and state.messages[-1]["role"] == "user":
-            st.session_state["pending_question"] = state.messages.pop()["content"]
+    question = storage.drop_failed_turn(visit.space.id, chat_id, message["id"])
+    if question:
+        st.session_state["pending_question"] = question
     st.rerun()
 
 
-def _render_history(state: AppState, busy: bool) -> None:
+def _ask_next(question: str) -> None:
+    st.session_state["pending_question"] = question
+
+
+def _bubble(question: str, by: str, at: str) -> str:
+    caption = f"{html.escape(by)} · {at}" if by else at
+    return (f'<div class="user-bubble">{html.escape(question)}</div>'
+            f'<div class="ts-caption user-ts">{caption}</div>')
+
+
+def _render_history(state: AppState, visit: sharing.Visit, busy: bool) -> None:
     last = len(state.messages) - 1
     for idx, message in enumerate(state.messages):
         author = message["role"]
-        content = message["content"]
-        ts = message.get("ts", "")
+        content = message["content"] if message["content"].strip() else FALLBACK_ANSWER
+        ts = message.get("ts") or sharing.when(message["at"])
         with st.chat_message(author):
             if author == "user":
                 st.markdown(
-                    f'<div class="user-bubble">{html.escape(content)}</div>'
-                    f'<div class="ts-caption user-ts">{ts}</div>',
-                    unsafe_allow_html=True,
+                    _bubble(content, message.get("by", ""), ts), unsafe_allow_html=True
                 )
             elif message.get("is_error"):
                 st.warning(content.strip("_").removesuffix(" Retrieved sources are shown below."))
             else:
                 st.markdown(format_citations(content), unsafe_allow_html=True)
                 for note in message.get("note", "").splitlines():
-                    st.caption(_plain(note))
+                    st.caption(plain(note))
 
             if message.get("sources"):
                 render_sources_panel(
                     message["sources"], expanded=message.get("sources_expanded", False)
                 )
             if idx == last and not busy:
-                if author == "user" or message.get("is_error"):
+                if _may_retry(message):
                     # Failed, or stopped before an answer was saved.
                     if st.button("Try again", icon=":material/refresh:", key="retry"):
-                        _retry_last_question()
+                        _retry(visit, state.chat_id, message)
+                elif author == "user":
+                    st.caption("The answer is being written ...")
                 elif content.strip():
                     render_copy_button(content)
             if author == "assistant" and ts:
@@ -1707,44 +1387,68 @@ def main() -> None:
         page_title="DocuAsk", page_icon=":material/description:", layout="centered"
     )
     apply_theme(st.session_state.get("theme", "Dark"))
+    st.session_state["_dialog_open"] = False  # a full redraw closes any dialog
+    st.session_state.setdefault("visitor", secrets.token_hex(8))
+    st.session_state.setdefault("metrics", Metrics())
     try:
-        users = load_users()
+        storage.purge()  # before anything is shown
+        visit = sharing.current_visit()
+        nobody = login_required() and not sharing.all_accounts()
     except ValueError as exc:
         # Visitors haven't signed in yet: names and roles go to the log only.
         get_logger().error("login misconfigured: %s", exc)
         st.error("Sign-in is not set up correctly. The server log says why.")
         return
-    if not users and login_required():
+    except StorageError as exc:
+        get_logger().error("storage: %s", exc)
+        st.error(str(exc))
+        return
+    if nobody:
         st.error("Sign-in is not set up yet. Add an account to APP_USERS on the server.")
         return
-    signed_in = st.session_state.get("auth_user")
-    role = None  # no accounts: everyone may do everything
-    if users:
-        role = GUEST
-        if signed_in:
-            account = users.get(signed_in["username"])
-            if account is None:  # it was removed
-                _sign_out()
-            role = signed_in["role"] = account.role
-    if not st.session_state.get("workspace_token"):
-        _render_token_gate(role)
+    if st.session_state.get("auth_user") and visit.user is None:
+        sharing.sign_out()  # the account was removed or its password changed
+    invitation = st.query_params.get("invite")
+    if invitation:
+        sharing.render_invitation(visit, invitation)
         return
-    theme_shown = st.session_state.get("theme", "Dark")
-    state = refresh_state_from_store()
-    _live_sync_watcher()
-    st.session_state.setdefault("theme", "Dark")
-    if st.session_state["theme"] != theme_shown:  # the workspace's saved theme
-        apply_theme(st.session_state["theme"])
+    if visit.role is None:
+        if st.session_state.pop("workspace_id", None):
+            st.session_state["_gate_note"] = "You no longer have access to this workspace."
+        sharing.render_gate(visit)
+        return
+    try:
+        _render_workspace(visit)
+    except Gone:  # deleted while this page was being drawn
+        st.session_state["_gate_note"] = "This workspace was deleted."
+        sharing.leave()
+
+
+def _render_workspace(visit: sharing.Visit) -> None:
+    space = visit.space
+    storage.touch(space)
+    chat_id = st.session_state.setdefault("chat_id", secrets.token_hex(4))
+    # Read before the contents, so a change in between is noticed later.
+    seen = storage.signal(space.id, chat_id)
+    if seen is None:
+        raise Gone
+    state = storage.load_state(space, chat_id)
+    if "theme" not in st.session_state:
+        st.session_state["theme"] = space.theme
+        apply_theme(space.theme)
 
     with st.sidebar:
+        sharing.render_workspace_buttons(visit, chat_id, seen)
+        st.divider()
         if state.chunks or state.messages or state.chats:
-            _render_chats_section(state, role)
+            _render_chats_section(state, visit)
             st.divider()
-        _render_documents_section(state, role)
+        _render_documents_section(state, visit)
         st.divider()
-        settings = _render_model_section(state, role)
+        settings = _render_model_section(state, visit)
         st.divider()
-        _render_workspace_section(state)
+        sharing.render_workspace_section(visit)
+        _render_view_section(visit)
 
     provider, model = settings["provider"], settings["model"]
     base_url, effective_key = settings["base_url"], settings["effective_key"]
@@ -1752,11 +1456,8 @@ def main() -> None:
     embedding_model = settings["embedding_model"]
 
     render_top_bar(state, provider, model, ready=effective_key is not None)
-    _render_new_token_notice()
-    _show_notices("main")
-    sync_notice = st.session_state.pop("_sync_notice", None)
-    if sync_notice:
-        st.toast(sync_notice, icon=":material/sync:")
+    sharing.render_new_token()
+    show_notices("main")
 
     if not state.chunks:
         render_welcome(
@@ -1764,13 +1465,15 @@ def main() -> None:
             "Upload files, then ask questions in plain English. "
             "Every answer shows the page it came from.",
         )
-        if can(role, "index"):
-            _render_upload("main")
+        if can(visit.role, "edit"):
+            _render_upload(state, "main")
             st.caption("To add web pages or a shared folder, open the sidebar.")
         else:
-            st.info("There are no documents yet. Ask an admin or member to add some.")
-            if role == GUEST and st.button("Sign in to add documents", icon=":material/login:"):
-                _sign_in_dialog("You need an account to add documents.")
+            st.info("There are no documents yet. Ask the owner or an editor to add some.")
+            if visit.user is None and st.button(
+                "Sign in to add documents", icon=":material/login:"
+            ):
+                sharing.sign_in_dialog("You need an account to add documents.")
         return
 
     assert state.index is not None
@@ -1786,7 +1489,7 @@ def main() -> None:
     if not question:
         question = st.session_state.pop("pending_question", None)
 
-    _render_history(state, busy=bool(question))
+    _render_history(state, visit, busy=bool(question))
 
     if not question:
         if not state.messages:
@@ -1800,26 +1503,26 @@ def main() -> None:
                     "What are the key topics?",
                     "How many pages are indexed?",
                 ):
-                    if st.button(suggestion, key=f"suggest_{suggestion}", width="stretch"):
-                        st.session_state["pending_question"] = suggestion
-                        st.rerun()
+                    # A callback, so the click counts even when someone else's
+                    # question has just taken the place of these buttons.
+                    st.button(suggestion, key=f"suggest_{suggestion}", width="stretch",
+                              on_click=_ask_next, args=(suggestion,))
             if effective_key is None:
                 st.caption("To get written answers, choose a provider and enter an API key "
                            "in the sidebar, under AI model.")
         return
 
     # Append user message and render it once
-    asked_at = datetime.now().strftime("%H:%M")
-    question_message = {"role": "user", "content": question, "ts": asked_at}
-    add_message(question_message)
-    state = get_state()
+    question_id = storage.add_message(
+        space.id, chat_id, {"role": "user", "content": question, "by": visit.name},
+        creator=visit.key, visitor=st.session_state["visitor"],
+    )
+    earlier = [m for m in storage.messages(space.id, chat_id) if m["id"] != question_id]
     # What this question may see: every step below reads ``docs``, not ``state``.
     docs = only_files(state, chosen_files) if chosen_files else state
     with st.chat_message("user"):
         st.markdown(
-            f'<div class="user-bubble">{html.escape(question)}</div>'
-            f'<div class="ts-caption user-ts">{asked_at}</div>',
-            unsafe_allow_html=True,
+            _bubble(question, visit.name, sharing.when(storage.now())), unsafe_allow_html=True
         )
 
     has_key = effective_key is not None
@@ -1862,7 +1565,7 @@ def main() -> None:
 
         try:
             # ---- Step 1: query rewrite (skipped when already self-contained) ----
-            planned = plan_query(question, state.messages[:-1], docs.index)
+            planned = plan_query(question, earlier, docs.index)
             if planned is not None:
                 rewrite = planned
                 set_activity("Query ready", f"intent: {rewrite['intent']} · no rewrite needed")
@@ -1870,7 +1573,7 @@ def main() -> None:
                 set_activity("Rewriting query", "resolving pronouns & typos")
                 rewrite_t0 = time.time()
                 rewrite = rewrite_question(
-                    question, state.messages[:-1], effective_key, model, base_url,
+                    question, earlier, effective_key, model, base_url,
                     deny_training=privacy_deny, provider=provider,
                 )
                 rewrite_ms = (time.time() - rewrite_t0) * 1000
@@ -2032,11 +1735,11 @@ def main() -> None:
             error = str(explain_error(exc, provider, used_model))
             activity_placeholder.empty()
 
-        state.metrics.record(latency_ms, len(results_ui), error=bool(error))
+        st.session_state["metrics"].record(latency_ms, len(results_ui), error=bool(error))
         get_logger().info(
             "query user=%s provider=%s model=%s intent=%s retrieved=%d latency_ms=%.1f "
             "rewrite_ms=%.1f ttft_ms=%.1f generation_ms=%.1f error=%s",
-            (st.session_state.get("auth_user") or {}).get("username", "local"),
+            visit.user.username if visit.user else "guest" if visit.accounts else "local",
             provider,
             used_model,
             intent,
@@ -2056,7 +1759,6 @@ def main() -> None:
             "sources": results_ui,
             # Open the sources when there is no written answer to read.
             "sources_expanded": bool(error) or answer.strip() == FALLBACK_ANSWER,
-            "ts": datetime.now().strftime("%H:%M"),
         }
         notes = [switch_note] if switch_note else []
         if chosen_files:
@@ -2067,7 +1769,8 @@ def main() -> None:
             message["is_error"] = True
         elif notes:
             message["note"] = "\n".join(notes)
-        add_message(message, answers=question_message)
+        # Dropped when the question was deleted while the answer was being written.
+        storage.add_message(space.id, chat_id, message, question=question_id)
     st.rerun()
 
 

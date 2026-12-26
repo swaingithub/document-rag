@@ -74,7 +74,7 @@ pip install -r requirements.txt
 export OPENROUTER_API_KEY="sk-or-..."
 
 # 5. Run
-streamlit run app.py
+streamlit run server.py
 ```
 
 ## Model Providers
@@ -131,11 +131,17 @@ With `REQUIRE_LOGIN=1` (the default in Docker) the app stays closed until an acc
 - **Working at the same time**: every change is one transaction, so nobody undoes someone else's work. Other people's changes appear within a few seconds.
 - **Size**: in a test on a laptop with 1,182 passages, 25 people asking within ten seconds got their answers without delay; with 50 it took about four seconds longer. Run one copy of the app: it uses one database file.
 
+## Staying signed in
+
+"Stay signed in for 14 days" keeps a random token in a cookie that scripts on the page can't read; the database holds only its hash. Signing out or changing the password ends it. It needs `streamlit run server.py`; with `streamlit run app.py` everything else works and the box isn't shown.
+
 ## Where the data is
 
 `rag_stores/docuask.db`, encrypted with AES-256-GCM. The key is `DATA_KEY`, or on your own computer the file `.streamlit/data.key`, made on the first start. **Keep a copy of the key somewhere else: without it nobody can read the documents again.** Usernames, times and sizes are not encrypted. API keys are never saved. The original files are not kept, only their text.
 
-Workspaces from earlier versions (`rag_store_*.json`) are imported on the first start and never clear until their owner says so. The first admin who opens one with its token becomes its owner. The old files, which are not encrypted, are kept in `rag_stores/old`; delete them when you have checked the import.
+Workspaces from earlier versions (`rag_store_*.json`) are imported on the first start and never clear until their owner says so. The first admin who opens one with its token becomes its owner. The old files, which are not encrypted, are kept in `rag_stores/old`. An admin can delete them under **Backup** after checking the import.
+
+**Backup** (admins only) downloads everything as one encrypted file and can restore it. What a restore replaces is kept for 7 days as `rag_stores/before-restore.db`.
 
 ## Optional Google Drive sync
 
@@ -221,7 +227,9 @@ For 10k documents and 100 users: move chunks to a vector store (Chroma/pgvector)
 ```
 app.py               Streamlit entrypoint: ingestion, session state, main flow
 auth.py              Accounts from settings, passwords, role permissions (stdlib only)
-sharing.py           Opening, inviting, settings, history, who is online
+sharing.py           Opening, inviting, settings, history, backup, who is online
+server.py            Starts the app and sets the sign-in cookie
+staying.py           Staying signed in after a refresh
 drive.py             Optional Google Drive folder sync (lazy google-api imports)
 sharepoint.py        Optional SharePoint sync via Microsoft Graph (stdlib only)
 retrieval.py         Chunk model, BM25, RRF fusion, lexical reranker

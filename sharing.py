@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 import streamlit as st
 
+import staying
 import storage
 from auth import (
     EDITOR, GUEST, OWNER, VIEWER, TooManyAttempts, User, can, hash_password, load_users,
@@ -41,6 +42,11 @@ class Visit:
         if not self.accounts:
             return typed
         return f"{typed} (guest)" if typed else "Guest"
+
+    @property
+    def admin(self) -> bool:
+        """Looks after the whole app. Needs an account: a token is one workspace's."""
+        return self.user is not None and self.user.role == "admin"
 
     @property
     def key(self) -> str:
@@ -96,11 +102,38 @@ def allowed(action: str) -> Visit | None:
 
 def remember_user(user: User) -> None:
     st.session_state["auth_user"] = {"username": user.username, "proof": _proof(user)}
+    if st.session_state.pop("_stay", False):
+        token = storage.start_session(user.username, _proof(user), staying.SECONDS)
+        st.session_state["_cookie_code"] = staying.one_time_code(token)
+        st.session_state["_session_token"] = token
+
+
+def recognise() -> None:
+    """Sign in a returning browser, and open the workspace in its address."""
+    if not st.session_state.get("_greeted"):
+        st.session_state["_greeted"] = True
+        token = staying.token()
+        found = storage.find_session(token) if token else None
+        user = all_accounts().get(found[0]) if found else None
+        if user and _proof(user) == found[1] and not st.session_state.get("auth_user"):
+            st.session_state["auth_user"] = {"username": user.username, "proof": found[1]}
+            st.session_state["_session_token"] = token
+    wanted = st.query_params.get("w")
+    if wanted and not st.session_state.get("workspace_id"):
+        user = current_visit().user
+        if user and storage.role_of(wanted, user.username):
+            st.session_state["workspace_id"] = wanted
+            st.session_state["workspace_token"] = ""
 
 
 def sign_out() -> None:
+    token = st.session_state.get("_session_token")
+    if token:
+        storage.end_session(token)
     # Forget everything: someone else may sign in from this window next.
     st.session_state.clear()
+    st.session_state["_greeted"] = True
+    st.query_params.clear()
     st.rerun()
 
 
@@ -108,12 +141,15 @@ def enter(workspace_id: str, token: str = "") -> None:
     st.session_state["workspace_id"] = workspace_id
     st.session_state["workspace_token"] = token
     st.session_state.pop("chat_id", None)
+    st.query_params.clear()
+    st.query_params["w"] = workspace_id  # opens it again after a refresh, for its people
     st.rerun()
 
 
 def leave() -> None:
     for key in ("workspace_id", "workspace_token", "chat_id", "_new_token"):
         st.session_state.pop(key, None)
+    st.query_params.clear()
     st.rerun()
 
 
@@ -209,10 +245,19 @@ def _check_password(username: str, password: str) -> User | None:
     return user
 
 
+def _stay_box() -> None:
+    if staying.available:
+        st.session_state["_stay"] = st.checkbox(
+            f"Stay signed in for {staying.DAYS} days",
+            help="Only on your own device. Signing out or changing your password ends it.",
+        )
+
+
 def _sign_in_form() -> User | None:
     with st.form("login_form", border=False):
         username = st.text_input("Username", autocomplete="username")
         password = st.text_input("Password", type="password", autocomplete="current-password")
+        _stay_box()
         submitted = st.form_submit_button("Sign in", type="primary", width="stretch")
     return _check_password(username, password) if submitted else None
 
@@ -226,6 +271,7 @@ def _new_account_form(role: str, action: str) -> User | None:
             help="At least 12 characters. A few unrelated words work well.",
         )
         again = st.text_input("Same password again", type="password", autocomplete="new-password")
+        _stay_box()
         submitted = st.form_submit_button(action, type="primary", width="stretch")
     if not submitted:
         return None
@@ -349,6 +395,8 @@ def _account_row(visit: Visit) -> None:
     st.caption(f"Signed in as {plain(visit.user.username)}")
     if st.button("Change password", icon=":material/key:", width="stretch"):
         _password_dialog()
+    if visit.admin and st.button("Backup", icon=":material/database:", width="stretch"):
+        _backup_dialog()
     if st.button("Sign out", icon=":material/logout:", width="stretch"):
         sign_out()
 
@@ -382,6 +430,52 @@ def _password_dialog() -> None:
         st.rerun()
 
 
+@dialog("Backup")
+def _backup_dialog() -> None:
+    if not current_visit().admin:
+        st.error("Only an admin can do this.")
+        return
+    st.write("A backup holds every workspace, account and chat in one encrypted file.")
+    if st.button("Make a backup", icon=":material/database:", type="primary", width="stretch"):
+        st.session_state["_backup"] = storage.backup()
+    data = st.session_state.get("_backup")
+    if data:
+        st.download_button(
+            f"Download ({max(len(data) / 1e6, 0.1):.1f} MB)", data,
+            file_name=f"docuask-{when(time.time(), '%Y-%m-%d')}.db", icon=":material/download:",
+            mime="application/octet-stream", width="stretch", on_click="ignore",
+        )
+    st.caption("Keep the app's DATA_KEY as well, in another place: without it nobody can open "
+               "the backup. A backup still holds what clears later, so delete old ones.")
+
+    if st.toggle("Restore a backup"):
+        chosen = st.file_uploader("Backup file", type=["db"])
+        st.warning("This replaces every workspace, account and chat with the ones in the backup. "
+                   f"What is here now is kept for {storage.REPLACED_DAYS} days on the server.")
+        sure = st.checkbox("Yes, replace everything")
+        if st.button("Restore", width="stretch", disabled=not (chosen and sure)):
+            try:
+                count = storage.restore(chosen.getvalue())
+            except StorageError as exc:
+                st.error(str(exc))
+            else:
+                notify(f"Restored {count} workspace{'' if count == 1 else 's'}.")
+                leave()
+
+    old = storage.old_copies()
+    if old and st.toggle("Delete old copies without encryption"):
+        size = sum(path.stat().st_size for path in old) / 1e6
+        st.write(f"{len(old)} file{'' if len(old) == 1 else 's'} from before the database, "
+                 f"{size:.1f} MB. Their documents and chats were moved to the database, "
+                 "but anyone who can read the server's files can read these.")
+        checked = st.checkbox("I opened my workspaces and everything is there")
+        st.caption("You can't undo this.")
+        if st.button("Delete old copies", width="stretch", disabled=not checked):
+            count = storage.delete_old_copies()
+            notify(f"Deleted {count} old file{'' if count == 1 else 's'}.")
+            st.rerun()
+
+
 def render_invitation(visit: Visit, code: str) -> None:
     """The page an invitation link opens."""
     def join(new_account: User | None = None) -> None:
@@ -393,7 +487,6 @@ def render_invitation(visit: Visit, code: str) -> None:
             return
         if new_account:
             remember_user(all_accounts()[user_key(user.username)])
-        st.query_params.clear()
         enter(workspace_id)
 
     with st.container(key="gate"):

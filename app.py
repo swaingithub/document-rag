@@ -1315,6 +1315,17 @@ def main() -> None:
             key=f"api_key_{provider}",
             help=f"Optional if {preset['env']} is set in the environment.",
         )
+        if preset.get("langchain") == "google":
+            st.caption(
+                "Use a Google AI Studio key for Gemini "
+                "(aistudio.google.com/apikey) — OpenRouter/Anthropic keys "
+                "will be rejected. Clear any autofilled key first."
+            )
+        elif preset.get("langchain") == "anthropic":
+            st.caption(
+                "Use an Anthropic API key for Claude "
+                "(console.anthropic.com) — OpenRouter/Google keys will be rejected."
+            )
         embedding_model = st.text_input(
             "Embedding model (optional)",
             value=state.embedding_model,

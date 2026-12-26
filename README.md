@@ -26,6 +26,7 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 - **Encrypted storage**: documents, chats and names are kept in one SQLite database, encrypted with a key that is not stored in it
 - **Multi-file upload**: PDF, DOCX, TXT, CSV, TSV, XLSX, PNG/JPG/WEBP — indexed with deduplication. Spreadsheets are indexed row by row (`Row 2: Name=Alice | Amount=500`) with the header repeated on every page and the sheet name in the text; saved values are used, not formulas, and legacy `.xls` is not supported
 - **Optional OCR for scanned documents**: with `requirements-ocr.txt` installed, PDF pages without a text layer and uploaded images are OCR'd automatically (RapidOCR models ship in the wheel — no Tesseract binary, no downloads). Without it, a scanned-only PDF is rejected with install instructions and a mixed PDF keeps its text pages
+- **Any language**: search works in Hindi, Odia and other Indian scripts, Arabic, Cyrillic, Chinese, Thai and more. A question in another language than the documents is translated for the search, and the answer comes in the language of the question
 - **Shared workspaces**: invite people by link as `owner`, `editor` or `viewer`; see who is here, who asked what, and a history of changes. Anyone with a workspace's token can read and ask without an account, if the owner allows it
 - **Clears itself**: chats and documents are deleted after 1, 7, 30 or 90 days, or never. New workspaces start with 30 days
 - **Optional Google Drive sync**: with `requirements-drive.txt` installed, sync a whole Drive folder (subfolders included, Google Docs/Sheets/Slides exported to TXT/CSV/PDF) using a read-only service account — no per-user OAuth flow. Re-syncing deduplicates unchanged files
@@ -131,6 +132,15 @@ With `REQUIRE_LOGIN=1` (the default in Docker) the app stays closed until an acc
 - **Working at the same time**: every change is one transaction, so nobody undoes someone else's work. Other people's changes appear within a few seconds.
 - **Size**: in a test on a laptop with 1,182 passages, 25 people asking within ten seconds got their answers without delay; with 50 it took about four seconds longer. Run one copy of the app: it uses one database file.
 
+## Languages
+
+- **Matching**: besides whole words, groups of letters are matched. That finds words with endings (ଛୁଟି, ଛୁଟିରେ) and words that a PDF cut apart (कर्मचा री). Spellings that mean the same (हिन्दी, हिंदी; २०, 20) count as one.
+- **PDFs** in these scripts are read with PDFium, because the usual reader loses letters. In a small test with 20 questions on Hindi and Odia files, the right page came first every time.
+- **Old fonts** such as Kruti Dev or Akruti draw Hindi or Odia over unrelated English letters. Such files are refused with an explanation: save them again as Unicode.
+- **Scanned pages** need OCR, and the optional OCR packages don't read Indian scripts.
+- **Documents added before this version** should be uploaded again if they are PDFs in one of these scripts. Their stored text has the old reading mistakes.
+- **Translation** of a question needs a working AI key. Without one, ask in the language of the documents.
+
 ## Staying signed in
 
 "Stay signed in for 14 days" keeps a random token in a cookie that scripts on the page can't read; the database holds only its hash. Signing out or changing the password ends it. It needs `streamlit run server.py`; with `streamlit run app.py` everything else works and the box isn't shown.
@@ -228,6 +238,8 @@ For 10k documents and 100 users: move chunks to a vector store (Chroma/pgvector)
 app.py               Streamlit entrypoint: ingestion, session state, main flow
 auth.py              Accounts from settings, passwords, role permissions (stdlib only)
 sharing.py           Opening, inviting, settings, history, backup, who is online
+language.py          Words, spellings and scripts for searching in any language
+pdf.py               PDF text, with a second reader for non-English scripts
 server.py            Starts the app and sets the sign-in cookie
 staying.py           Staying signed in after a refresh
 drive.py             Optional Google Drive folder sync (lazy google-api imports)

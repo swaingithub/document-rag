@@ -14,12 +14,14 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import threading
 import time
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import cached_property
 from datetime import datetime
 from pathlib import Path
 
@@ -34,6 +36,7 @@ from telemetry import get_logger
 DATA_DIR = Path("./rag_stores")
 KEY_PATH = Path("./.streamlit/data.key")
 WORKSPACE_TOKEN_CHARS = 20  # hex chars (80 bits of entropy)
+PAGE_LIMIT = 2000  # pages of text (about 350 words) a workspace may have
 DEFAULT_DAYS = 30  # new workspaces clear themselves; imported ones don't
 DAY = 86400.0
 EVENT_DAYS = 90
@@ -45,6 +48,12 @@ now = time.time  # replaced in tests
 
 class StorageError(Exception):
     """A problem to show to the person as it is."""
+
+
+class Full(StorageError):
+    def __init__(self) -> None:
+        super().__init__("The server's storage is full. Delete documents that are no longer "
+                         "needed, or ask the app's admin.")
 
 
 class Gone(StorageError):
@@ -126,6 +135,11 @@ CREATE TABLE IF NOT EXISTS events (
     at REAL NOT NULL, data BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY, account TEXT NOT NULL, proof TEXT NOT NULL, expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS limits (
+    workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE, pages INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS sources (
+    file INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS drive_files (id_hash TEXT PRIMARY KEY, account TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS files_of ON files(workspace);
 CREATE INDEX IF NOT EXISTS passages_of ON passages(file);
 CREATE INDEX IF NOT EXISTS messages_of ON messages(workspace, chat);
@@ -241,10 +255,13 @@ def _transaction(store: _Store, write: bool = True):
         db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         try:
             yield db
-        except BaseException:
-            db.execute("ROLLBACK")
+            db.execute("COMMIT")
+        except BaseException as exc:
+            if db.in_transaction:  # SQLite ends it by itself on some errors
+                db.execute("ROLLBACK")
+            if isinstance(exc, sqlite3.OperationalError) and "full" in str(exc):
+                raise Full from None
             raise
-        db.execute("COMMIT")
 
 
 def _reading():
@@ -657,11 +674,24 @@ class Library:
     index: BM25Index | None = None
     embeddings: np.ndarray | None = None  # only when every passage has one
 
+    @cached_property
+    def size(self) -> int:
+        """About how many bytes of memory it takes.
+
+        The contents times three: that is what was measured, with what
+        building the index leaves behind.
+        """
+        size = sum(len(c.text.encode()) + 500 for c in self.chunks)
+        if self.index is not None:
+            size += self.index.rows.nbytes + self.index.counts.nbytes
+            size += 130 * len(self.index.vocabulary)
+        return 3 * size + (self.embeddings.nbytes if self.embeddings is not None else 0)
+
 
 _libraries: OrderedDict[str, tuple[int, Library]] = OrderedDict()
 _libraries_lock = threading.Lock()
 _loading: dict[str, threading.Lock] = {}
-MAX_LIBRARIES = 8
+LIBRARY_MEMORY = 200e6  # bytes for all workspaces kept in memory
 
 
 def library(space: Workspace) -> Library:
@@ -678,7 +708,10 @@ def library(space: Workspace) -> Library:
         with _libraries_lock:
             _libraries[space.id] = (current, loaded)
             _libraries.move_to_end(space.id)
-            while len(_libraries) > MAX_LIBRARIES:
+            # The one just opened always stays, even when it is larger than that.
+            while len(_libraries) > 1 and (
+                sum(kept.size for _v, kept in _libraries.values()) > LIBRARY_MEMORY
+            ):
                 _libraries.popitem(last=False)
         return loaded
 
@@ -741,58 +774,134 @@ def _names(names: list[str]) -> str:
     return ", ".join(names[:3]) + (f" and {more} more" if more > 0 else "")
 
 
+def _room(db, workspace_id: str, limit: int | None) -> float:
+    """How many more pages fit into the workspace."""
+    if limit is None:
+        return float("inf")
+    used = db.execute(
+        "SELECT COUNT(*) FROM passages p JOIN files f ON f.id = p.file WHERE f.workspace = ?",
+        (workspace_id,),
+    ).fetchone()[0]
+    return limit - used
+
+
+def _check_storage(db) -> None:
+    """Raises Full, which undoes the change, when the server has no space for it."""
+    if _used_bytes(db) > capacity():
+        raise Full
+
+
 def add_files(
-    workspace_id: str, read: list[tuple[str, list[Chunk]]], by: str, replace=()
-) -> tuple[int, list[str]]:
-    """Save uploads; returns (passages added, names replaced)."""
-    added, new, replaced = 0, [], []
+    workspace_id: str, read: list[tuple[str, list[Chunk]]], by: str, replace=(),
+    limit: int | None = None, sources: dict[str, dict] | None = None,
+) -> tuple[int, list[str], dict[str, int]]:
+    """Save uploads; returns (pages added, names replaced, names refused).
+
+    A file that doesn't fit into ``limit`` is refused as a whole, with the
+    number of pages it needs, and the version it would replace stays.
+    ``sources`` says where a file came from, to open or read it again.
+    """
+    added, new, replaced, refused = 0, [], [], {}
     with _writing() as db:
         _changed(db, workspace_id, docs=True)
         ids = _file_ids(db, workspace_id)
         earlier = set(ids) & set(replace)
+        room = _room(db, workspace_id, limit)
         for name, chunks in read:
-            known = {(c.page, c.text) for c in _passages(db, workspace_id, ids[name])} \
-                if name in ids else set()
-            if name in earlier and known != {(c.page, c.text) for c in chunks}:
-                db.execute("DELETE FROM files WHERE id = ?", (ids.pop(name),))
-                replaced.append(name)
+            old = _passages(db, workspace_id, ids[name]) if name in ids else []
+            known = {(c.page, c.text) for c in old}
+            replacing = name in earlier and known != {(c.page, c.text) for c in chunks}
+            if replacing:
                 known = set()
-            # Two uploads in one batch may share a name: the second adds to the first.
-            earlier.discard(name)
             fresh = []
             for chunk in chunks:
                 if (chunk.page, chunk.text) not in known:
                     known.add((chunk.page, chunk.text))
                     fresh.append(chunk)
+            if len(fresh) > room + (len(old) if replacing else 0):
+                refused[name] = len(fresh)
+                continue
+            # Two uploads in one batch may share a name: the second adds to the first.
+            earlier.discard(name)
+            if replacing:
+                db.execute("DELETE FROM files WHERE id = ?", (ids.pop(name),))
+                replaced.append(name)
+                room += len(old)
             _add_passages(db, workspace_id, ids, fresh)
             added += len(fresh)
+            room -= len(fresh)
             if fresh and name not in replaced and name not in new:
                 new.append(name)
+            if sources and name in sources and name in ids:
+                db.execute(
+                    "INSERT OR REPLACE INTO sources VALUES (?, ?)",
+                    (ids[name], _store().lock(sources[name], f"source:{workspace_id}")),
+                )
         if new:
             _log(db, workspace_id, by, f"added {_names(new)}")
         if replaced:
             _log(db, workspace_id, by, f"replaced {_names(replaced)}")
-    return added, replaced
+        _check_storage(db)
+    return added, replaced, refused
 
 
-def add_passages(workspace_id: str, found: list[Chunk], by: str) -> int:
-    """Save the passages the workspace doesn't have yet; returns how many."""
+def add_passages(
+    workspace_id: str, found: list[Chunk], by: str, limit: int | None = None
+) -> tuple[int, dict[str, int]]:
+    """Save what the workspace doesn't have yet; returns (pages added, names refused)."""
     if not found:
-        return 0
+        return 0, {}
+    refused: dict[str, int] = {}
     with _writing() as db:
         _changed(db, workspace_id, docs=True)
         known = {(c.url or c.filename, c.page, c.text) for c in _passages(db, workspace_id)}
-        fresh = []
+        files: dict[str, list[Chunk]] = {}
         for chunk in found:
             key = (chunk.url or chunk.filename, chunk.page, chunk.text)
             if key not in known:
                 known.add(key)
-                fresh.append(chunk)
-        _add_passages(db, workspace_id, _file_ids(db, workspace_id), fresh)
-        if fresh:
-            _log(db, workspace_id, by,
-                 f"added {_names(list(dict.fromkeys(c.filename for c in fresh)))}")
-    return len(fresh)
+                files.setdefault(chunk.filename, []).append(chunk)
+        room = _room(db, workspace_id, limit)
+        ids, names, added = _file_ids(db, workspace_id), [], 0
+        for name, fresh in files.items():
+            if len(fresh) > room:
+                refused[name] = len(fresh)
+                continue
+            _add_passages(db, workspace_id, ids, fresh)
+            room -= len(fresh)
+            added += len(fresh)
+            names.append(name)
+        if names:
+            _log(db, workspace_id, by, f"added {_names(names)}")
+        _check_storage(db)
+    return added, refused
+
+
+def file_sources(workspace_id: str) -> dict[str, dict]:
+    """Where files came from, by name. Files that were uploaded are not in it."""
+    store = _store()
+    with _reading() as db:
+        rows = db.execute(
+            "SELECT f.name, s.data FROM sources s JOIN files f ON f.id = s.file "
+            "WHERE f.workspace = ?", (workspace_id,),
+        ).fetchall()
+    return {store.open(r["name"], f"file:{workspace_id}"):
+            store.open(r["data"], f"source:{workspace_id}") for r in rows}
+
+
+def claim_drive_file(drive_id: str, account: str) -> bool:
+    """Whether this person may add a private Drive file.
+
+    The app's Google address can open every file that was shared with it, by
+    anyone. So a private file belongs to the first person who adds it: knowing
+    its link must not be enough to read it through the app.
+    """
+    with _writing() as db:
+        db.execute("INSERT OR IGNORE INTO drive_files VALUES (?, ?)",
+                   (_hash_code(drive_id), account))
+        row = db.execute("SELECT account FROM drive_files WHERE id_hash = ?",
+                         (_hash_code(drive_id),)).fetchone()
+    return row["account"] == account
 
 
 def remove_file(workspace_id: str, name: str, by: str) -> None:
@@ -1065,6 +1174,130 @@ def _empty_journal() -> None:
 
 
 # ---------------------------------------------------------------------------
+# How full the server is
+# ---------------------------------------------------------------------------
+
+def _disk_bytes() -> float:
+    """The size of the disk the database is on."""
+    try:
+        return float(os.environ["STORAGE_LIMIT_MB"]) * 1e6
+    except (KeyError, ValueError):
+        return float(shutil.disk_usage(_store().path.parent).total)
+
+
+def capacity() -> float:
+    """What the database may grow to: a third of the disk.
+
+    A restore needs the rest, for the uploaded backup and for the copy of what
+    it replaces.
+    """
+    return _disk_bytes() / 3
+
+
+def _used_bytes(db) -> int:
+    pages, free, size = (
+        db.execute(f"PRAGMA {name}").fetchone()[0]
+        for name in ("page_count", "freelist_count", "page_size")
+    )
+    return (pages - free) * size  # deleted space is used again
+
+
+def memory() -> tuple[float, float] | None:
+    """(used, allowed) bytes of memory in a container, None elsewhere."""
+    try:
+        allowed = float((CGROUP / "memory.max").read_text())
+        stat = dict(line.split() for line in (CGROUP / "memory.stat").read_text().splitlines())
+        return float(stat["anon"]), allowed
+    except (OSError, ValueError, KeyError):  # "max" means there is no limit
+        return None
+
+
+CGROUP = Path("/sys/fs/cgroup")
+WARN_AT = 0.7
+
+
+@dataclass
+class Usage:
+    used: float
+    capacity: float
+    memory: tuple[float, float] | None
+
+    @property
+    def share(self) -> float:
+        return min(1.0, self.used / self.capacity) if self.capacity else 1.0
+
+    @property
+    def memory_share(self) -> float:
+        return min(1.0, self.memory[0] / self.memory[1]) if self.memory else 0.0
+
+    @property
+    def warning(self) -> str:
+        """For admins, "" while there is plenty of room."""
+        if self.share >= WARN_AT:
+            return (f"Storage is {self.share:.0%} full. Delete documents that are no longer "
+                    "needed, shorten the clearing times, or move to a larger plan.")
+        if self.memory_share >= WARN_AT:
+            return (f"Memory is {self.memory_share:.0%} full. If the app gets slow or restarts, "
+                    "move to a larger plan or split large workspaces.")
+        return ""
+
+
+def usage() -> Usage:
+    with _reading() as db:
+        used = _used_bytes(db)
+    return Usage(used, capacity(), memory())
+
+
+def default_page_limit() -> int:
+    with _reading() as db:
+        row = db.execute("SELECT value FROM meta WHERE name = 'page limit'").fetchone()
+    return int(row["value"]) if row else PAGE_LIMIT
+
+
+def set_default_page_limit(pages: int) -> None:
+    with _writing() as db:
+        db.execute("INSERT OR REPLACE INTO meta VALUES ('page limit', ?)", (int(pages),))
+
+
+def page_limit(workspace_id: str) -> int:
+    with _reading() as db:
+        row = db.execute(
+            "SELECT pages FROM limits WHERE workspace = ?", (workspace_id,)
+        ).fetchone()
+    return row["pages"] if row else default_page_limit()
+
+
+def set_page_limit(workspace_id: str, pages: int | None) -> None:
+    """A limit of its own for one workspace; None goes back to the usual one."""
+    with _writing() as db:
+        _changed(db, workspace_id)
+        db.execute("DELETE FROM limits WHERE workspace = ?", (workspace_id,))
+        if pages is not None:
+            db.execute("INSERT INTO limits VALUES (?, ?)", (workspace_id, int(pages)))
+
+
+@dataclass
+class Size:
+    workspace: str
+    owner: str  # account key, "" without one
+    pages: int
+    limit: int
+
+
+def largest_workspaces(count: int = 10) -> list[Size]:
+    usual = default_page_limit()
+    with _reading() as db:
+        rows = db.execute(
+            "SELECT w.id, COUNT(p.id) AS pages, l.pages AS own_limit, "
+            "(SELECT MIN(account) FROM members WHERE workspace = w.id AND role = 'owner') AS owner "
+            "FROM workspaces w LEFT JOIN files f ON f.workspace = w.id "
+            "LEFT JOIN passages p ON p.file = f.id LEFT JOIN limits l ON l.workspace = w.id "
+            "GROUP BY w.id ORDER BY pages DESC, w.id LIMIT ?", (count,),
+        ).fetchall()
+    return [Size(r["id"], r["owner"] or "", r["pages"], r["own_limit"] or usual) for r in rows]
+
+
+# ---------------------------------------------------------------------------
 # Backup, restore, and files from before the database
 # ---------------------------------------------------------------------------
 
@@ -1173,6 +1406,7 @@ class AppState:
     messages: list[dict] = field(default_factory=list)  # of the open chat
     chat_id: str = ""
     chats: list[Chat] = field(default_factory=list)
+    sources: dict[str, dict] = field(default_factory=dict)
 
 
 def load_state(space: Workspace, chat_id: str) -> AppState:
@@ -1180,7 +1414,7 @@ def load_state(space: Workspace, chat_id: str) -> AppState:
     return AppState(
         chunks=docs.chunks, index=docs.index, embeddings=docs.embeddings,
         embedding_model=space.embedding_model, messages=messages(space.id, chat_id),
-        chat_id=chat_id, chats=chats(space.id),
+        chat_id=chat_id, chats=chats(space.id), sources=file_sources(space.id),
     )
 
 

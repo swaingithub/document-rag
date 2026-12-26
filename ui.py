@@ -368,10 +368,11 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
 }
 [class*="st-key-row_open_"] [class*="st-key-open_chat_"] button { background: var(--accent-soft) !important; }
 [class*="st-key-row_open_"] [class*="st-key-open_chat_"] button p { color: var(--accent); font-weight: 600; }
-:is([class*="st-key-delete_chat_"], [class*="st-key-delete_file_"]) button { width: 36px; padding: 0; }
+:is([class*="st-key-delete_chat_"], [class*="st-key-delete_file_"], [class*="st-key-update_file_"]) button { width: 36px; padding: 0; }
 :is([class*="st-key-delete_chat_"], [class*="st-key-delete_file_"]) button:hover * { color: var(--danger) !important; }
+[class*="st-key-update_file_"] button:hover * { color: var(--accent) !important; }
 /* The label stays available to screen readers. */
-:is([class*="st-key-delete_chat_"], [class*="st-key-delete_file_"]) button [data-testid="stMarkdownContainer"] {
+:is([class*="st-key-delete_chat_"], [class*="st-key-delete_file_"], [class*="st-key-update_file_"]) button [data-testid="stMarkdownContainer"] {
   position: absolute; width: 1px; height: 1px;
   overflow: hidden; clip-path: inset(50%); white-space: nowrap;
 }
@@ -394,6 +395,12 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
 [data-testid="stMultiSelect"] [data-tag], [data-testid="stMultiSelect"] [data-tag] * { color: #FFF !important; }
 
 /* File list */
+[data-testid="stNumberInputContainer"], [data-testid="stNumberInputContainer"] :is(div, input, button) {
+  background: var(--bg) !important; color: var(--text) !important; border-color: var(--line-strong);
+}
+[data-testid="stNumberInputContainer"] button:hover { background: var(--raised) !important; }
+.doc-item a, .source-url a { color: var(--accent); text-decoration: none; }
+.doc-item a:hover, .source-url a:hover { text-decoration: underline; }
 .space-name { font-size: 1.05rem; font-weight: 650; color: var(--text); overflow-wrap: anywhere; }
 .online { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: .84rem; }
 .online span { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
@@ -427,7 +434,7 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
   [role="dialog"] button[data-testid^="stBaseButton-secondary"], .copy-btn,
   [data-testid="stExpander"] summary { min-height: 44px; }
   :is(.st-key-chat_rows, .st-key-file_rows) button { min-height: 44px; }
-  :is([class*="st-key-delete_chat_"], [class*="st-key-delete_file_"]) button { width: 44px; }
+  :is([class*="st-key-delete_chat_"], [class*="st-key-delete_file_"], [class*="st-key-update_file_"]) button { width: 44px; }
   [data-testid="stChatInputSubmitButton"] { min-width: 44px; min-height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -472,6 +479,9 @@ def render_welcome(title: str, text: str) -> None:
     )
 
 
+DRIVE = ("https://drive.google.com/", "https://docs.google.com/")
+
+
 def _source_card(chunk: Chunk, score: float, is_last: bool) -> str:
     score_html = (
         f'<span class="source-score" title="Relevance score">{score:.3f}</span>'
@@ -481,7 +491,12 @@ def _source_card(chunk: Chunk, score: float, is_last: bool) -> str:
     url_html = ""
     if chunk.url:
         section = f"{html.escape(chunk.section)} · " if chunk.section else ""
-        url_html = f'<div class="source-url">{section}{html.escape(chunk.url)}</div>'
+        address = html.escape(chunk.url)
+        # Only web addresses: a document must not be able to plant a script here.
+        link = (f'<a href="{address}" target="_blank" rel="noopener noreferrer">Open original</a>'
+                if chunk.url.startswith(("https://", "http://")) else address)
+        shown = "" if chunk.url.startswith(DRIVE) else f" · {address}"
+        url_html = f'<div class="source-url">{section}{link}{shown}</div>'
     return (
         f'<div class="source-card{" last" if is_last else ""}">'
         f'<div class="source-head">'

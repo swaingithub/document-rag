@@ -29,7 +29,7 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 - **Any language**: search works in Hindi, Odia and other Indian scripts, Arabic, Cyrillic, Chinese, Thai and more. A question in another language than the documents is translated for the search, and the answer comes in the language of the question
 - **Shared workspaces**: invite people by link as `owner`, `editor` or `viewer`; see who is here, who asked what, and a history of changes. Anyone with a workspace's token can read and ask without an account, if the owner allows it
 - **Clears itself**: chats and documents are deleted after 1, 7, 30 or 90 days, or never. New workspaces start with 30 days
-- **Optional Google Drive sync**: with `requirements-drive.txt` installed, sync a whole Drive folder (subfolders included, Google Docs/Sheets/Slides exported to TXT/CSV/PDF) using a read-only service account — no per-user OAuth flow. Re-syncing deduplicates unchanged files
+- **Google Drive links**: paste links to files or folders. The documents stay in Drive; the app keeps their text and the link, so even a 200 MB PDF takes little space. Sources have an **Open original** link, and changed files can be read again
 - **Optional SharePoint sync**: sync a Microsoft 365 document-library folder via Microsoft Graph (app-only Azure AD credentials, stdlib-only client — no new dependencies). Subfolders are recursed and re-syncs deduplicate
 - **Documentation URLs**: index any public docs page (one per line); crawls up to 12 same-path pages, extracts headings and sections, and shows the source URL under each citation
 - **BM25 retrieval**: Top-K lexical search, no embeddings, no model downloads
@@ -132,6 +132,15 @@ With `REQUIRE_LOGIN=1` (the default in Docker) the app stays closed until an acc
 - **Working at the same time**: every change is one transaction, so nobody undoes someone else's work. Other people's changes appear within a few seconds.
 - **Size**: in a test on a laptop with 1,182 passages, 25 people asking within ten seconds got their answers without delay; with 50 it took about four seconds longer. Run one copy of the app: it uses one database file.
 
+## Storage and limits
+
+Only the text of documents is stored: 4 to 5 KB for a full page of about 350 words. Admins see under **Storage** how full the server is and which workspaces are largest.
+
+- **Limit**: each workspace may have 2,000 pages. Admins can change that for all or for one workspace. A file that doesn't fit is refused as a whole, with the numbers. Without accounts there is no limit.
+- **Capacity**: the database may use a third of the disk, so that a restore always has room for the backup and for a copy of what it replaces. Set `STORAGE_LIMIT_MB` when the disk is larger than the space you may use.
+- **Memory** is what small servers run out of first. Text in Indian scripts takes about three to four times as much as English. Workspaces nobody used lately are unloaded when all together take more than about 200 MB.
+- **Warnings**: from 70% on, admins see a notice.
+
 ## Languages
 
 - **Matching**: besides whole words, groups of letters are matched. That finds words with endings (ଛୁଟି, ଛୁଟିରେ) and words that a PDF cut apart (कर्मचा री). Spellings that mean the same (हिन्दी, हिंदी; २०, 20) count as one.
@@ -153,9 +162,18 @@ Workspaces from earlier versions (`rag_store_*.json`) are imported on the first 
 
 **Backup** (admins only) downloads everything as one encrypted file and can restore it. What a restore replaces is kept for 7 days as `rag_stores/before-restore.db`.
 
-## Optional Google Drive sync
+## Google Drive links
 
-`pip install -r requirements-drive.txt`, create a Google Cloud service account key (JSON), share the Drive folder read-only with the service account's email, and save the key at `.streamlit/drive-credentials.json` (gitignored) or point `GOOGLE_SERVICE_ACCOUNT_FILE` at it. Paste the folder ID (from its Drive URL) in the sidebar and click **Sync Drive folder**; subfolders are recursed, unsupported types are skipped, files over 25 MB are reported and skipped, and re-syncs deduplicate. This uses a service account, so it suits a self-hosted server; per-user OAuth is not included.
+Under **Add from web, Drive or SharePoint**, paste one link per line. The app downloads each file for a moment, reads its text and deletes it again.
+
+- **Anyone with the link**: works without setup, for files and folders (up to 50 files). Google has no official way to list a public folder without an account, so folders may stop working if Google changes that page; links to files don't depend on it.
+- **Only chosen people**: give the app a Google address of its own once, and share files or folders with it as Viewer.
+  1. In the [Google Cloud console](https://console.cloud.google.com/), create a project and enable the **Google Drive API**.
+  2. Create a **service account** and a **JSON key** for it.
+  3. Put the content of that file in the environment variable `GOOGLE_SERVICE_ACCOUNT_JSON`, or save it as `.streamlit/drive-credentials.json`.
+- **Who can read what**: everyone in the workspace can ask about the text. Who can open the original is up to Drive. A private file can only be added to other workspaces by the person who added it first.
+- **Changes in Drive** are read when you click the update icon next to the file.
+- **Limits**: PDFs up to 200 MB and 5,000 pages, other files up to 25 MB, one file at a time. PDFs are read in a separate process, 50 pages at a time; a 196 MB PDF needed 70 MB of memory. Pages that are only pictures have no text to search.
 
 ## Optional SharePoint sync
 
@@ -242,7 +260,7 @@ language.py          Words, spellings and scripts for searching in any language
 pdf.py               PDF text, with a second reader for non-English scripts
 server.py            Starts the app and sets the sign-in cookie
 staying.py           Staying signed in after a refresh
-drive.py             Optional Google Drive folder sync (lazy google-api imports)
+drive.py             Google Drive links: public files, and private ones shared with the app
 sharepoint.py        Optional SharePoint sync via Microsoft Graph (stdlib only)
 retrieval.py         Chunk model, BM25, RRF fusion, lexical reranker
 storage.py           Encrypted SQLite database: workspaces, people, documents, chats, clearing

@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import io
+import json
 import re
+import subprocess
+import sys
 import threading
+import time
+from pathlib import Path
 
 from pypdf import PdfReader
 
@@ -125,3 +130,104 @@ def read_pdf(data: bytes) -> list[tuple[int, str]]:
         (number, "" if number <= len(problems) and problems[number - 1] else text)
         for number, text in enumerate(pages, start=1)
     ]
+
+
+# ---------------------------------------------------------------------------
+# Large files
+# ---------------------------------------------------------------------------
+
+SMALL_BYTES = 10_000_000
+MAX_PAGES = 5000
+PAGES_AT_ONCE = 50
+
+
+def _read_large(path: Path, on_page) -> list[tuple[int, str]]:
+    """Page by page from the disk, so memory stays small however big the file is."""
+    import pypdfium2 as pdfium
+
+    pages, count = [], None
+    while count is None or len(pages) < count:
+        # PDFium keeps every picture it has met. Opening the file again now
+        # and then lets go of them.
+        document = pdfium.PdfDocument(path)
+        try:
+            count = len(document)
+            if count > MAX_PAGES:
+                raise ValueError(f"has {count:,} pages; the app reads at most {MAX_PAGES:,}")
+            for number in range(len(pages), min(count, len(pages) + PAGES_AT_ONCE)):
+                page = document[number]
+                text_page = page.get_textpage()
+                text = text_page.get_text_bounded()
+                if _needs_pdfium(text):
+                    text = _without_false_gaps(text_page)
+                pages.append((number + 1, text))
+                text_page.close()
+                page.close()
+                on_page(number + 1, count)
+        finally:
+            document.close()
+    with path.open("rb") as file:
+        first = PdfReader(file).pages
+        for i in range(min(3, len(pages))):
+            problem = old_font_problem(_fonts(first[i]), pages[i][1])
+            if problem:
+                raise ValueError(problem)
+    return pages
+
+
+def _child(source: str, target: str) -> None:
+    """Runs in a process of its own; tells its parent how far it is."""
+    try:  # when memory runs out, Linux should stop this process and not the app
+        Path("/proc/self/oom_score_adj").write_text("1000")
+    except OSError:
+        pass
+    path = Path(source)
+    try:
+        if path.stat().st_size <= SMALL_BYTES:
+            pages = read_pdf(path.read_bytes())
+        else:
+            pages = _read_large(path, lambda n, of: print(f"page {n} {of}", flush=True))
+        result = {"pages": pages}
+    except Exception as exc:
+        result = {"error": str(exc)[:300] or type(exc).__name__}
+    Path(target).write_text(json.dumps(result), encoding="utf-8")
+
+
+def read_pdf_apart(path: Path, on_page=lambda _n, _of: None, seconds: float = 600
+                   ) -> list[tuple[int, str]]:
+    """Read a PDF in a process of its own.
+
+    The memory it needs is returned when it ends, and a file that crashes the
+    reader can't take the app down with it.
+    """
+    target = path.with_suffix(".json")
+    child = subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), str(path), str(target)],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    )
+    timer = threading.Timer(seconds, child.kill)
+    timer.start()
+    shown = 0.0
+    try:
+        for line in child.stdout:
+            if line.startswith("page ") and time.monotonic() - shown > 0.5:
+                shown = time.monotonic()
+                _word, number, of = line.split()
+                on_page(int(number), int(of))
+        child.wait()
+    finally:
+        timer.cancel()
+        if child.poll() is None:  # the visitor closed the page
+            child.kill()
+            child.wait()
+        child.stdout.close()
+    if child.returncode or not target.exists():
+        raise ValueError("could not be read: the file is damaged, or too large for this server")
+    result = json.loads(target.read_text(encoding="utf-8"))
+    if "error" in result:
+        raise ValueError(result["error"])
+    return [(number, text) for number, text in result["pages"]]
+
+
+if __name__ == "__main__":
+    _child(sys.argv[1], sys.argv[2])

@@ -137,7 +137,7 @@ def test_add_web_pages_reports_problems(team):
     app.text_area[0].set_value("ftp://example.com/x").run()
     press(app, "Add web pages")
     assert "only http/https" in app.error[0].value
-    assert button(app, "Sync Drive folder").disabled
+    assert button(app, "Add from Drive").disabled
     assert button(app, "Sync SharePoint folder").disabled
 
 

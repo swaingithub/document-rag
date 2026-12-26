@@ -1,8 +1,7 @@
-# Optional login accounts. Copy to .streamlit/users.toml (gitignored) to
-# enable login; without that file the app runs as a no-login shared workspace.
-# Generate each password_hash with:  python auth.py
-# Roles: admin (all actions) | member (ask/index/embed) | viewer (ask only)
-# All signed-in users share one workspace of documents/chat.
+# Optional accounts. Copy to .streamlit/users.toml (gitignored) to turn on
+# sign-in. People sign in, then open a workspace with its token.
+# `python auth.py` prints name:role:hash; the last part is the password_hash.
+# Roles: admin (all actions) | member (ask, add documents, new workspaces) | viewer (ask only)
 
 [[users]]
 username = "alice"

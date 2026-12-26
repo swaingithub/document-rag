@@ -16,11 +16,13 @@ import io
 import ipaddress
 import os
 import re
+import secrets
 import socket
 import time
 import urllib.request
 import urllib.robotparser
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from html.parser import HTMLParser
 from pathlib import Path
 from datetime import datetime
@@ -32,7 +34,7 @@ from docx import Document
 from openpyxl import load_workbook
 from pypdf import PdfReader
 
-from auth import authenticate, can, load_users
+from auth import TooManyAttempts, can, load_users, login_required, sign_in
 from drive import CREDENTIALS_ENV_VAR, DEFAULT_CREDENTIALS_PATH, build_service, fetch_file, iter_folder_files
 from sharepoint import ENV_CLIENT_ID, ENV_CLIENT_SECRET, ENV_TENANT_ID
 from sharepoint import build_client as build_sharepoint_client
@@ -42,13 +44,19 @@ from sharepoint import resolve_folder as resolve_sharepoint_folder
 from llm import (
     MISSING_KEY_ERROR,
     PROVIDERS,
-    SYSTEM_PROMPT,
+    QUERY_EMBED_TIMEOUT,
     build_messages,
+    check_base_url,
+    check_connection,
     embed_texts,
-    get_api_key,
+    explain_error,
+    generate_answer,
     plan_query,
+    resolve_api_key,
     rewrite_question,
-    stream_answer,
+    run_with_deadline,
+    server_key_allowed,
+    warm_up,
 )
 from retrieval import (
     BM25Index,
@@ -62,11 +70,18 @@ from retrieval import (
 from storage import (
     STORE_PATH,
     AppState,
+    delete_chat,
     generate_workspace_token,
+    list_chats,
     load_state,
     load_state_if_changed,
     normalize_workspace_token,
+    only_files,
+    open_chat,
+    remove_file,
     save_state,
+    start_chat,
+    store_lock,
     store_mtime,
     token_store_path,
     store_changed,
@@ -79,12 +94,12 @@ from text_utils import (
     normalize_math,
 )
 from ui import (
-    ANIMATION_CSS,
-    LIGHT_CSS,
-    SPARKLE_SVG,
-    render_kpi_strip,
-    render_message_actions,
+    apply_theme,
+    render_brand,
+    render_copy_button,
     render_sources_panel,
+    render_top_bar,
+    render_welcome,
 )
 
 # ---------------------------------------------------------------------------
@@ -551,13 +566,22 @@ def source_label(url: str, title: str) -> str:
     return f"{parsed.netloc}{parsed.path.rstrip('/') or '/'}"[:60]
 
 
-def _store_chunk(state: "AppState", known: set, chunk: Chunk) -> int:
-    key = (chunk.url or chunk.filename, chunk.page, chunk.text)
-    if key in known:
+def _add_new_passages(found: list[Chunk]) -> int:
+    """Save the passages the workspace doesn't have yet; returns how many."""
+    if not found:
         return 0
-    state.chunks.append(chunk)
-    known.add(key)
-    return 1
+    added = 0
+    with editing() as state:
+        known = {(c.url or c.filename, c.page, c.text) for c in state.chunks}
+        for chunk in found:
+            key = (chunk.url or chunk.filename, chunk.page, chunk.text)
+            if key not in known:
+                state.chunks.append(chunk)
+                known.add(key)
+                added += 1
+        if added:
+            state.index = BM25Index.build(state.chunks)
+    return added
 
 
 def discover_sitemap_urls(
@@ -604,9 +628,7 @@ def index_urls(
     Coverage comes from the seed page, its sitemap and same-scope links.
     Web chunks are smaller than file chunks to keep prompt tokens low.
     """
-    state = get_state()
-    known = {(c.url or c.filename, c.page, c.text) for c in state.chunks}
-    added = 0
+    found: list[Chunk] = []
     errors: list[str] = []
     queue: list[str] = []
     scopes: list[tuple[str, str, str]] = []  # scheme, netloc, path prefix
@@ -681,7 +703,7 @@ def index_urls(
                 ):
                     chunk.url = final_url
                     chunk.section = heading
-                    added += _store_chunk(state, known, chunk)
+                    found.append(chunk)
 
             if len(visited) < max_pages:
                 for href in parser.links:
@@ -704,30 +726,26 @@ def index_urls(
             for page_number, page_text in extract_pages(name, data):
                 for chunk in chunk_pages([(page_number, page_text)], name):
                     chunk.url = final_url
-                    added += _store_chunk(state, known, chunk)
+                    found.append(chunk)
 
         elif "text/plain" in content_type or suffix in (".txt", ".md", ".rst", ".text"):
             name = urlparse(final_url).path.rsplit("/", 1)[-1] or final_url
             text = data.decode("utf-8", errors="replace")
             for chunk in chunk_pages([(1, text)], name):
                 chunk.url = final_url
-                added += _store_chunk(state, known, chunk)
+                found.append(chunk)
 
         else:
             errors.append(
                 f"{url}: skipped unsupported content type ({content_type or 'unknown'})"
             )
 
-    if added:
-        state.index = BM25Index.build(state.chunks)
-    return added, errors
+    return _add_new_passages(found), errors
 
 
 def sync_drive_folder(folder_id: str) -> tuple[int, list[str]]:
     """Index every supported file under a Google Drive folder (deduplicated)."""
-    state = get_state()
-    known = {(c.filename, c.page, c.text) for c in state.chunks}
-    added = 0
+    found: list[Chunk] = []
     errors: list[str] = []
     try:
         service = build_service()
@@ -742,22 +760,13 @@ def sync_drive_folder(folder_id: str) -> tuple[int, list[str]]:
         except Exception as exc:
             errors.append(f"{label}: {exc}")
             continue
-        for chunk in chunk_pages(pages, name):
-            key = (chunk.filename, chunk.page, chunk.text)
-            if key not in known:
-                state.chunks.append(chunk)
-                known.add(key)
-                added += 1
-    if added:
-        state.index = BM25Index.build(state.chunks)
-    return added, errors
+        found.extend(chunk_pages(pages, name))
+    return _add_new_passages(found), errors
 
 
 def sync_sharepoint_folder(folder_url: str) -> tuple[int, list[str]]:
     """Index every supported file under a SharePoint folder (deduplicated)."""
-    state = get_state()
-    known = {(c.filename, c.page, c.text) for c in state.chunks}
-    added = 0
+    found: list[Chunk] = []
     errors: list[str] = []
     try:
         client = build_sharepoint_client(
@@ -777,33 +786,13 @@ def sync_sharepoint_folder(folder_url: str) -> tuple[int, list[str]]:
         except Exception as exc:
             errors.append(f"{label}: {exc}")
             continue
-        for chunk in chunk_pages(pages, name):
-            key = (chunk.filename, chunk.page, chunk.text)
-            if key not in known:
-                state.chunks.append(chunk)
-                known.add(key)
-                added += 1
-    if added:
-        state.index = BM25Index.build(state.chunks)
-    return added, errors
+        found.extend(chunk_pages(pages, name))
+    return _add_new_passages(found), errors
 
 
 # ---------------------------------------------------------------------------
 # Session state
 # ---------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 def _current_store_path() -> Path:
     """Store file for this session's workspace (token workspace or default)."""
@@ -814,19 +803,28 @@ def _current_store_path() -> Path:
     return token_store_path(token) if token else STORE_PATH
 
 
+def _keep_open_chat(state: AppState) -> None:
+    """Show the chat this browser had open; a new visitor starts in an empty one."""
+    chat_id = st.session_state.setdefault("chat_id", secrets.token_hex(4))
+    if not open_chat(state, chat_id):
+        start_chat(state, chat_id)
+
+
 def get_state() -> AppState:
     if "rag_state" not in st.session_state:
         path = _current_store_path()
+        # Read first: a save landing during the load is then noticed later.
+        st.session_state["rag_store_mtime"] = store_mtime(path)
         loaded = load_state(path)
         if loaded is None:
-            st.session_state.rag_state = AppState()
+            state = AppState()
         else:
-            loaded_state, theme = loaded
-            st.session_state.rag_state = loaded_state
+            state, theme = loaded
             if "theme" not in st.session_state:
                 st.session_state["theme"] = theme
-        st.session_state["rag_store_mtime"] = store_mtime(path)
-    state = st.session_state.rag_state
+        _keep_open_chat(state)
+        st.session_state["rag_state"] = state
+    state = st.session_state["rag_state"]
     # Repair empty assistant turns persisted by earlier app versions.
     for message in state.messages:
         if message.get("role") == "assistant" and not message.get("content", "").strip():
@@ -834,12 +832,8 @@ def get_state() -> AppState:
     return state
 
 
-def refresh_state_from_store() -> AppState:
-    """Adopt changes saved by other visitors on this one server.
-
-    Called once at the start of each run (never mid-operation, so a
-    reload cannot discard the current run's own edits).
-    """
+def _adopt_saved_changes() -> AppState:
+    """Load what other visitors saved, if anything. Call with the store locked."""
     if "rag_state" not in st.session_state:
         return get_state()
     changed = load_state_if_changed(
@@ -849,8 +843,9 @@ def refresh_state_from_store() -> AppState:
     if changed is None:
         return get_state()
     loaded_state, _theme, current_mtime = changed
-    loaded_state.metrics = st.session_state.rag_state.metrics
-    st.session_state.rag_state = loaded_state
+    loaded_state.metrics = st.session_state["rag_state"].metrics
+    _keep_open_chat(loaded_state)
+    st.session_state["rag_state"] = loaded_state
     st.session_state["rag_store_mtime"] = current_mtime
     file_count = len({chunk.filename for chunk in loaded_state.chunks})
     st.session_state["_sync_notice"] = (
@@ -858,6 +853,36 @@ def refresh_state_from_store() -> AppState:
         f"chunks across {file_count} file(s)."
     )
     return get_state()
+
+
+def refresh_state_from_store() -> AppState:
+    """The workspace as last saved by anyone on this server."""
+    path = _current_store_path()
+    if "rag_state" in st.session_state and not store_changed(
+        path, st.session_state.get("rag_store_mtime")
+    ):
+        return get_state()
+    with store_lock(path):
+        return _adopt_saved_changes()
+
+
+@contextmanager
+def editing():
+    """The only way to change a workspace: ``with editing() as state: ...``.
+
+    Changes are made to the latest saved version and saved before anyone else
+    can change it, so people sharing a workspace never undo each other's work.
+    Do slow work (reading files, calling a model) before entering.
+    """
+    with store_lock(_current_store_path()):
+        state = _adopt_saved_changes()
+        try:
+            yield state
+            _persist_state()
+        except BaseException:
+            # Not saved, so forget it: the next read loads the saved version.
+            st.session_state.pop("rag_state", None)
+            raise
 
 
 @st.fragment(run_every=3)
@@ -876,15 +901,31 @@ def get_secret(name: str) -> str | None:
     return str(value) if value else None
 
 
-def persist_state() -> None:
+def _persist_state() -> None:
     path = _current_store_path()
     save_state(get_state(), st.session_state.get("theme", "Dark"), path=path)
     st.session_state["rag_store_mtime"] = store_mtime(path)
 
 
-def add_message(state: AppState, message: dict) -> None:
-    state.messages.append(message)
-    persist_state()
+def add_message(message: dict, answers: dict | None = None) -> None:
+    """Save a message to the open chat.
+
+    An answer goes right after the question it ``answers``: someone else may
+    have asked another one in the same chat meanwhile.
+    """
+    with editing() as state:
+        spot = len(state.messages)
+        if answers is not None:
+            waiting = [
+                i for i, m in enumerate(state.messages, start=1)
+                if all(m.get(k) == answers[k] for k in ("role", "content", "ts"))
+                and (i == len(state.messages) or state.messages[i]["role"] == "user")
+            ]
+            if not waiting:
+                return  # the chat was deleted while the answer was being written
+            spot = waiting[-1]
+        state.messages.insert(spot, message)
+        state.chat_updated = datetime.now().isoformat(timespec="seconds")
 
 
 def update_embeddings(
@@ -893,52 +934,78 @@ def update_embeddings(
 ) -> int:
     """Embed any newly indexed chunks (enables dense hybrid retrieval)."""
     state = get_state()
-    pending = state.chunks[state.embedded_chunks :]
+    vectors = {}  # by text: other people may add or delete files meanwhile
+    # Vectors from different models can't be mixed.
+    if state.embeddings is not None and model == state.embedding_model:
+        vectors = {c.text: row for c, row in zip(state.chunks, state.embeddings)}
+    pending = state.chunks[len(state.embeddings) if vectors else 0 :]
     if not pending:
         return 0
-    vectors = embed_texts(
+    made = embed_texts(
         api_key, model, [c.text for c in pending], base_url=base_url,
         deny_training=deny_training, provider=provider,
     )
-    matrix = np.asarray(vectors, dtype=np.float32)
-    state.embeddings = (
-        matrix if state.embeddings is None else np.vstack([state.embeddings, matrix])
-    )
-    state.embedded_chunks = len(state.chunks)
-    state.embedding_model = model
-    persist_state()
+    vectors.update(zip((c.text for c in pending), made))
+    with editing() as state:
+        rows = []
+        for chunk in state.chunks:
+            if chunk.text not in vectors:
+                break  # added meanwhile: the next build starts here
+            rows.append(vectors[chunk.text])
+        state.embeddings = np.asarray(rows, dtype=np.float32) if rows else None
+        state.embedded_chunks = len(rows)
+        state.embedding_model = model
     return len(pending)
 
 
-def add_documents(files) -> tuple[int, list[str]]:
-    state = get_state()
-    known = {(c.filename, c.page, c.text) for c in state.chunks}
-    added = 0
-    errors: list[str] = []
+def add_documents(files, replace=()) -> tuple[int, list[str], list[str]]:
+    """Index uploads; returns (passages added, errors, names replaced).
 
+    A file named in ``replace`` takes the place of the earlier one.
+    """
+    errors: list[str] = []
+    read: list[tuple[str, list[Chunk]]] = []
     for file in files:
         try:
-            pages = extract_pages(file.name, file.getvalue())
+            chunks = chunk_pages(extract_pages(file.name, file.getvalue()), file.name)
         except Exception as exc:
             errors.append(f"{file.name}: {exc}")
             continue
-        for chunk in chunk_pages(pages, file.name):
-            key = (chunk.filename, chunk.page, chunk.text)
-            if key not in known:
-                state.chunks.append(chunk)
-                known.add(key)
-                added += 1
+        if chunks:
+            read.append((file.name, chunks))
+        else:
+            errors.append(f"{file.name}: no readable text found")
+    if not read:
+        return 0, errors, []
 
-    if added:
-        state.index = BM25Index.build(state.chunks)
-    return added, errors
+    added = 0
+    replaced: list[str] = []
+    with editing() as state:
+        earlier = {c.filename for c in state.chunks} & set(replace)
+        for name, chunks in read:
+            known = {(c.page, c.text) for c in state.chunks if c.filename == name}
+            if name in earlier and known != {(c.page, c.text) for c in chunks}:
+                remove_file(state, name)
+                replaced.append(name)
+                known = set()
+            # Two uploads in one batch may share a name: the second adds to the first.
+            earlier.discard(name)
+            for chunk in chunks:
+                key = (chunk.page, chunk.text)
+                if key not in known:
+                    state.chunks.append(chunk)
+                    known.add(key)
+                    added += 1
+        if added:
+            state.index = BM25Index.build(state.chunks)
+    return added, errors, replaced
 
 
-def reset_documents() -> None:
-    state = get_state()
+def reset_documents(state: AppState) -> None:
     state.chunks = []
     state.index = None
     state.messages = []
+    state.chats = []
     state.embeddings = None
     state.embedded_chunks = 0
     state.embedding_model = ""
@@ -989,28 +1056,59 @@ def reset_documents() -> None:
 # ---------------------------------------------------------------------------
 # App
 # ---------------------------------------------------------------------------
+UPLOAD_TYPES = ["pdf", "docx", "txt", "csv", "tsv", "xlsx", "png", "jpg", "jpeg", "webp"]
+
+
 def _current_role() -> str | None:
     user = st.session_state.get("auth_user")
     return user["role"] if user else None
 
 
-def _render_login(users) -> None:
-    st.header("Sign in")
-    st.caption("This workspace requires login. Ask an admin for an account.")
-    with st.form("login_form"):
-        username = st.text_input("Username")
-        password = st.text_input("Password", type="password")
-        submitted = st.form_submit_button("Sign in", type="primary")
-    if submitted:
-        user = authenticate(users, username, password)
-        if user is None:
-            st.error("Invalid username or password.")
+def _notify(message: str, *, error: bool = False, place: str = "sidebar") -> None:
+    """Queue feedback that survives st.rerun()."""
+    st.session_state.setdefault("_notices", []).append((message, error, place))
+
+
+def _show_notices(place: str) -> None:
+    remaining = []
+    for message, error, target in st.session_state.get("_notices", []):
+        if not error:
+            st.toast(message, icon=":material/check_circle:")
+        elif target == place:
+            st.error(message)
         else:
-            st.session_state["auth_user"] = {
-                "username": user.username,
-                "role": user.role,
-            }
-            st.rerun()
+            remaining.append((message, error, target))
+    st.session_state["_notices"] = remaining
+
+
+def _render_login(users) -> None:
+    with st.container(key="gate"):
+        render_brand()
+        render_welcome("Sign in", "You need an account to use this app. Ask an admin if you don't have one.")
+        with st.form("login_form"):
+            username = st.text_input("Username", autocomplete="username")
+            password = st.text_input("Password", type="password", autocomplete="current-password")
+            submitted = st.form_submit_button("Sign in", type="primary", width="stretch")
+        if submitted:
+            try:
+                user = sign_in(users, username, password)
+            except TooManyAttempts as exc:
+                st.error(f"Too many tries. Wait {exc.minutes} "
+                         f"minute{'' if exc.minutes == 1 else 's'}, then try again.")
+                return
+            if user is None:
+                st.error("Wrong username or password.")
+            else:
+                st.session_state["auth_user"] = {
+                    "username": user.username,
+                    "role": user.role,
+                }
+                st.rerun()
+
+
+def _plain(text: str) -> str:
+    """Escape Markdown, for user text in button labels and notices."""
+    return re.sub(r"([\\`*_{}\[\]()#+\-.!|<>~:$])", r"\\\1", text)
 
 
 def _format_token(token: str) -> str:
@@ -1022,455 +1120,697 @@ def _join_workspace(token: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     st.session_state["workspace_token"] = token
     st.session_state["workspace_path"] = str(path)
-    st.session_state.pop("rag_state", None)
-    st.session_state.pop("rag_store_mtime", None)
+    for key in ("rag_state", "rag_store_mtime", "chat_id"):
+        st.session_state.pop(key, None)
     st.rerun()
 
 
-def _render_token_gate() -> None:
-    st.header("Workspace token")
-    st.caption(
-        "No account needed: generate a token to create a workspace, or enter "
-        "an existing one. Devices using the same token share the same "
-        "documents and sync with each other. Treat the token like a "
-        "password — anyone who has it can access and change this workspace."
-    )
-    with st.form("token_form"):
-        entered = st.text_input(
-            "Workspace token",
-            type="password",
-            help="Dashes and spaces are ignored.",
+def _leave_workspace() -> None:
+    for key in ("workspace_token", "workspace_path", "rag_state", "rag_store_mtime", "chat_id",
+                "_new_token"):
+        st.session_state.pop(key, None)
+    st.rerun()
+
+
+def _sign_out() -> None:
+    # Forget everything: someone else may sign in from this window next.
+    st.session_state.clear()
+    st.rerun()
+
+
+def _render_token_gate(role: str | None) -> None:
+    with st.container(key="gate"):
+        render_brand()
+        render_welcome(
+            "Open your workspace",
+            "Ask questions about your documents and get answers with page references."
+            + ("" if role else " No account needed."),
         )
-        join_clicked = st.form_submit_button("Join workspace", type="primary")
-        generate_clicked = st.form_submit_button("Generate a new token")
-    if generate_clicked:
-        _join_workspace(generate_workspace_token())
-    elif join_clicked:
-        try:
-            _join_workspace(normalize_workspace_token(entered))
-        except ValueError as exc:
-            st.error(str(exc))
-
-
-def main() -> None:
-    st.set_page_config(page_title="Document Q&A", page_icon=":material/description:", layout="wide")
-    try:
-        users = load_users()
-    except ValueError as exc:
-        st.error(f"Login is misconfigured: {exc}")
-        return
-    if users and not st.session_state.get("auth_user"):
-        _render_login(users)
-        return
-    if not users and not st.session_state.get("workspace_token"):
-        _render_token_gate()
-        return
-    role = _current_role()
-    state = refresh_state_from_store()
-    _live_sync_watcher()
-    st.session_state.setdefault("theme", "Dark")
-    st.markdown(ANIMATION_CSS, unsafe_allow_html=True)
-    if st.session_state["theme"] == "Light":
-        st.markdown(LIGHT_CSS, unsafe_allow_html=True)
-
-    # ---- Header ----
-    st.markdown(
-        f'<div class="app-header">{SPARKLE_SVG}<h1 class="app-title">Document Q&A</h1></div>'
-        '<p class="app-subtitle">Ask questions across your PDF, DOCX, TXT, spreadsheet and scanned/image files. '
-        'Retrieval runs locally with BM25; answers are written by a free OpenRouter model.</p>',
-        unsafe_allow_html=True,
-    )
-
-    with st.sidebar:
-        auth_user = st.session_state.get("auth_user")
-        if auth_user:
-            st.caption(
-                f"Signed in as **{html.escape(auth_user['username'])}** "
-                f"({html.escape(auth_user['role'])})"
+        with st.form("token_form"):
+            entered = st.text_input(
+                "Workspace token",
+                type="password",
+                help="The 20-character token shown when the workspace was created. "
+                "Dashes and spaces are ignored.",
             )
-            if st.button("Sign out", icon=":material/logout:"):
-                del st.session_state["auth_user"]
-                st.rerun()
-        workspace_token = st.session_state.get("workspace_token")
-        if workspace_token and not users:
-            st.subheader("Workspace")
-            st.caption(
-                "Enter this same token on any device to sync the same "
-                "documents. Anyone with the token has full access to this "
-                "workspace."
-            )
-            st.code(_format_token(workspace_token))
-            if st.button("Leave workspace", icon=":material/exit_to_app:"):
-                st.session_state.pop("workspace_token", None)
-                st.session_state.pop("workspace_path", None)
-                st.session_state.pop("rag_state", None)
-                st.session_state.pop("rag_store_mtime", None)
-                st.rerun()
-        st.header("Documents")
-        if not users:
-            st.caption(
-                "Shared workspace via token — no account or sign-in needed."
-            )
-        if users and not can(role, "index"):
-            st.caption(
-                "View-only role: you can ask questions, but cannot index "
-                "documents, build embeddings, or clear the workspace."
-            )
-        if st.button("Refresh shared workspace", icon=":material/refresh:"):
-            st.rerun()
-        files = st.file_uploader(
-            "Upload documents",
-            type=["pdf", "docx", "txt", "csv", "tsv", "xlsx", "png", "jpg", "jpeg", "webp"],
-            accept_multiple_files=True,
-            help="Spreadsheets (CSV/TSV/XLSX) are indexed row by row, sheet by sheet. "
-            "Scanned PDFs and images are OCR'd when the optional deps are installed "
-            "(requirements-ocr.txt).",
-        )
-        if st.button(
-            "Index documents",
-            type="primary",
-            icon=":material/upload_file:",
-            disabled=not files or not can(role, "index"),
+            join_clicked = st.form_submit_button("Open workspace", type="primary", width="stretch")
+        if join_clicked:
+            try:
+                token = normalize_workspace_token(entered)
+            except ValueError as exc:
+                st.error(str(exc))
+            else:
+                _join_workspace(token)
+        if can(role, "create") and st.button(
+            "Create a new workspace", icon=":material/add:", width="stretch"
         ):
-            added, errors = add_documents(files)
-            for error in errors:
-                st.error(error)
-            if added:
-                persist_state()
-                st.success(f"Indexed {added} new chunks.")
+            st.session_state["_new_token"] = True
+            _join_workspace(generate_workspace_token())
+        st.caption(
+            "Anyone with a workspace's token can read and change its documents, "
+            "so treat it like a password."
+            if role is None else
+            "Don't have a token? Ask the person who shares the workspace with you."
+        )
+        if role and st.button("Sign out", icon=":material/logout:", width="stretch"):
+            _sign_out()
 
-        if state.metrics.queries:
-            with st.expander("Session metrics", expanded=False):
-                st.markdown(
-                    f'<div class="doc-item"><span>Queries</span>'
-                    f'<span class="doc-count">{state.metrics.queries}</span></div>'
-                    f'<div class="doc-item"><span>Avg retrieval</span>'
-                    f'<span class="doc-count">{state.metrics.avg_ms:.1f} ms</span></div>'
-                    f'<div class="doc-item"><span>Errors</span>'
-                    f'<span class="doc-count">{state.metrics.errors}</span></div>',
-                    unsafe_allow_html=True,
-                )
 
-        st.divider()
-        st.subheader("Documentation URL")
+def _confirm(message: str, action: str, on_confirm) -> None:
+    """Body of a confirmation dialog."""
+    st.write(message)
+    cancel, confirm = st.columns(2)
+    if cancel.button("Cancel", width="stretch", key="confirm_cancel"):
+        st.rerun()
+    with confirm.container(key="confirm_danger"):
+        if st.button(action, width="stretch", key="confirm_action"):
+            on_confirm()
+
+
+@st.dialog("Delete all documents?")
+def _clear_dialog() -> None:
+    def clear() -> None:
+        with editing() as state:
+            reset_documents(state)
+        _notify("All documents and chats were deleted.")
+        st.rerun()
+
+    files = len({chunk.filename for chunk in get_state().chunks})
+    _confirm(
+        f"This deletes {files} file{'' if files == 1 else 's'} and every chat for everyone "
+        "in this workspace. You can't undo it.",
+        "Delete all",
+        clear,
+    )
+
+
+@st.dialog("Delete this file?")
+def _delete_file_dialog(name: str) -> None:
+    def delete() -> None:
+        with editing() as state:
+            remove_file(state, name)
+        _notify(f"Deleted {_plain(name)}.")
+        st.rerun()
+
+    _confirm(
+        f"{_plain(name)} will no longer be searched. Answers already in your chats keep the "
+        "passages they used. You can't undo it.",
+        "Delete file",
+        delete,
+    )
+
+
+@st.dialog("Delete this chat?")
+def _delete_chat_dialog(chat_id: str, title: str) -> None:
+    def delete() -> None:
+        with editing() as state:
+            delete_chat(state, chat_id)
+            st.session_state["chat_id"] = state.chat_id
+        _notify("Chat deleted.")
+        st.rerun()
+
+    _confirm(
+        f"\"{_plain(title)}\" will be deleted for everyone in this workspace. Your documents "
+        "stay. You can't undo it.",
+        "Delete chat",
+        delete,
+    )
+
+
+@st.dialog("Leave this workspace?")
+def _leave_dialog() -> None:
+    st.write("Your documents stay saved, but you need this token to get back in. Copy it first.")
+    st.code(_format_token(st.session_state["workspace_token"]), language=None)
+    _confirm("", "Leave workspace", _leave_workspace)
+
+
+def _finish_indexing(
+    added: int, errors: list[str], place: str, replaced: list[str] | None = None
+) -> None:
+    """Report the outcome, and redraw so counts and lists are current."""
+    for error in errors:
+        _notify(_plain(error), error=True, place=place)
+    if replaced:
+        _notify(f"Replaced {_plain(', '.join(replaced))} with the new version.")
+    elif added:
+        _notify(f"Documents added ({added} passage{'' if added == 1 else 's'}).")
+    elif not errors:
+        _notify("Nothing new to add: these documents are already here.")
+    # A new widget key empties the file picker.
+    st.session_state["_upload_round"] = st.session_state.get("_upload_round", 0) + 1
+    st.rerun()
+
+
+def _render_upload(place: str) -> None:
+    files = st.file_uploader(
+        "Upload documents",
+        type=UPLOAD_TYPES,
+        accept_multiple_files=True,
+        key=f"files_{place}_{st.session_state.get('_upload_round', 0)}",
+        help="PDF, Word, text, spreadsheets and images. Scanned pages and images "
+        "need the optional OCR packages (requirements-ocr.txt).",
+    )
+    replace = True
+    existing = {chunk.filename for chunk in get_state().chunks}
+    repeated = sorted({file.name for file in files or []} & existing)
+    if repeated:
+        replace = st.checkbox(
+            "Replace the old version",
+            value=True,
+            key=f"replace_{place}",
+            help="Turn off to keep both, for example when two different files share a name.",
+        )
+        st.caption(f"Already added: {_plain(', '.join(repeated))}")
+    if st.button(
+        "Add documents",
+        type="primary",
+        icon=":material/upload_file:",
+        disabled=not files,
+        width="stretch",
+        key=f"add_{place}",
+    ):
+        with st.spinner("Reading documents ..."):
+            added, errors, replaced = add_documents(
+                files, replace=repeated if replace else ()
+            )
+        _finish_indexing(added, errors, place, replaced)
+
+
+def _render_other_sources() -> None:
+    web, drive, sharepoint = st.tabs(["Web", "Drive", "SharePoint"])
+    with web:
         url_input = st.text_area(
-            "URLs (one per line)",
+            "Page addresses, one per line",
             placeholder="https://docs.python.org/3/library/json.html",
             height=80,
-            label_visibility="collapsed",
         )
         max_pages = st.selectbox(
-            "Max pages per URL",
+            "Pages to read per address",
             [10, 25, 50, 100],
             index=1,
-            help="Crawls the docs scope discovered from the seed URL, sitemap and links.",
+            help="Also reads linked pages in the same section of the site, "
+            "where the site allows it (robots.txt).",
         )
         if st.button(
-            "Index URLs",
+            "Add web pages",
             icon=":material/link:",
-            disabled=not url_input.strip() or not can(role, "index"),
+            disabled=not url_input.strip(),
+            width="stretch",
         ):
-            with st.spinner("Fetching documentation ..."):
-                added, errors = index_urls(
-                    url_input.splitlines(), max_pages=max_pages
-                )
-            for error in errors:
-                st.error(error)
-            if added:
-                persist_state()
-                st.success(f"Indexed {added} chunks from URLs.")
-        st.caption(
-            "Uses the docs sitemap and same-scope links, honours robots.txt, "
-            "and indexes compact section chunks."
-        )
-
-        st.divider()
-        st.subheader("Google Drive folder")
-        drive_folder_id = st.text_input(
+            with st.spinner("Reading web pages ..."):
+                added, errors = index_urls(url_input.splitlines(), max_pages=max_pages)
+            _finish_indexing(added, errors, "sidebar")
+    with drive:
+        configured = Path(
+            os.environ.get(CREDENTIALS_ENV_VAR) or DEFAULT_CREDENTIALS_PATH
+        ).exists()
+        folder_id = st.text_input(
             "Drive folder ID",
-            placeholder="1AbC... folder id from the Drive URL",
-            help="Share the folder (read-only) with your service account email, "
-            "save its key at .streamlit/drive-credentials.json (or set "
-            "GOOGLE_SERVICE_ACCOUNT_FILE), then sync. Subfolders are included; "
-            "Google Docs/Sheets/Slides export to TXT/CSV/PDF.",
+            placeholder="1AbC...",
+            disabled=not configured,
+            help="The last part of the folder's address. Share the folder with your "
+            "service account first; subfolders are included.",
         )
-        drive_configured = (
-            Path(os.environ.get(CREDENTIALS_ENV_VAR) or DEFAULT_CREDENTIALS_PATH).exists()
-        )
-        if not drive_configured:
+        if not configured:
             st.caption(
-                "Not set up yet: add the service-account key at "
-                ".streamlit/drive-credentials.json (or set "
-                f"{CREDENTIALS_ENV_VAR}) before syncing."
+                "Not set up. Save a service-account key at "
+                f"`.streamlit/drive-credentials.json`, or set `{CREDENTIALS_ENV_VAR}`."
             )
         if st.button(
             "Sync Drive folder",
             icon=":material/folder_open:",
-            disabled=not drive_folder_id.strip() or not can(role, "index") or not drive_configured,
+            disabled=not configured or not folder_id.strip(),
+            width="stretch",
         ):
             with st.spinner("Syncing Drive folder ..."):
-                added, errors = sync_drive_folder(drive_folder_id)
-            for error in errors:
-                st.error(error)
-            if added:
-                persist_state()
-                st.success(f"Indexed {added} new chunks from Drive.")
-
-        st.divider()
-        st.subheader("SharePoint folder")
-        sharepoint_url = st.text_input(
-            "SharePoint folder URL",
-            placeholder="https://contoso.sharepoint.com/sites/team/Shared Documents/Reports",
-            help="Paste the folder URL from the SharePoint library address bar. "
-            "Requires an Azure AD app with Microsoft Graph Sites.Read.All "
-            "(admin consent) and SHAREPOINT_TENANT_ID / SHAREPOINT_CLIENT_ID / "
-            "SHAREPOINT_CLIENT_SECRET set in the environment or secrets.",
-        )
-        sharepoint_configured = all(
+                added, errors = sync_drive_folder(folder_id)
+            _finish_indexing(added, errors, "sidebar")
+    with sharepoint:
+        configured = all(
             os.environ.get(name) or get_secret(name)
             for name in (ENV_TENANT_ID, ENV_CLIENT_ID, ENV_CLIENT_SECRET)
         )
-        if not sharepoint_configured:
+        folder_url = st.text_input(
+            "SharePoint folder address",
+            placeholder="https://contoso.sharepoint.com/sites/...",
+            disabled=not configured,
+            help="Copy it from the address bar. Subfolders are included.",
+        )
+        if not configured:
             st.caption(
-                "Not set up yet: set SHAREPOINT_TENANT_ID / "
-                "SHAREPOINT_CLIENT_ID / SHAREPOINT_CLIENT_SECRET in the "
-                "environment or Streamlit secrets before syncing."
+                f"Not set up. Set `{ENV_TENANT_ID}`, `{ENV_CLIENT_ID}` and "
+                f"`{ENV_CLIENT_SECRET}` on the server."
             )
         if st.button(
             "Sync SharePoint folder",
             icon=":material/folder_shared:",
-            disabled=not sharepoint_url.strip() or not can(role, "index") or not sharepoint_configured,
+            disabled=not configured or not folder_url.strip(),
+            width="stretch",
         ):
             with st.spinner("Syncing SharePoint folder ..."):
-                added, errors = sync_sharepoint_folder(sharepoint_url)
-            for error in errors:
-                st.error(error)
-            if added:
-                persist_state()
-                st.success(f"Indexed {added} new chunks from SharePoint.")
+                added, errors = sync_sharepoint_folder(folder_url)
+            _finish_indexing(added, errors, "sidebar")
 
-        if state.chunks:
-            file_counts: dict[str, int] = {}
-            for c in state.chunks:
-                file_counts[c.filename] = file_counts.get(c.filename, 0) + 1
-            with st.expander(f"Indexed files ({len(file_counts)})", expanded=False):
-                for name, count in sorted(file_counts.items()):
-                    st.markdown(
-                        f'<div class="doc-item"><span>{html.escape(name)}</span>'
-                        f'<span class="doc-count">{count}</span></div>',
-                        unsafe_allow_html=True,
-                    )
 
-        st.divider()
-        if st.button(
-            "Clear documents",
-            icon=":material/delete_outline:",
-            disabled=not state.chunks or not can(role, "clear"),
+def _switch_chat(state: AppState, chat_id: str = "") -> None:
+    """Open a saved chat, or a new one without an id."""
+    if not (chat_id and open_chat(state, chat_id)):
+        start_chat(state)
+    st.session_state["chat_id"] = state.chat_id
+    st.rerun()
+
+
+def _render_chats_section(state: AppState, role: str | None) -> None:
+    st.header("Chats", anchor=False)
+    if st.button(
+        "New chat",
+        icon=":material/add_comment:",
+        width="stretch",
+        disabled=not state.messages,
+        help=None if state.messages else "You're already in a new chat.",
+    ):
+        _switch_chat(state)
+    chats = list_chats(state)
+    if not chats:
+        return
+    with st.container(key="chat_rows", height=220 if len(chats) > 5 else "content", border=False):
+        for chat_id, title in chats:
+            is_open = chat_id == state.chat_id
+            with st.container(
+                key=f"row_{'open' if is_open else 'chat'}_{chat_id}",
+                horizontal=True, vertical_alignment="center", gap="small",
+            ):
+                if st.button(
+                    _plain(title), key=f"open_chat_{chat_id}", type="tertiary", width="stretch"
+                ) and not is_open:
+                    _switch_chat(state, chat_id)
+                if can(role, "clear") and st.button(
+                    f"Delete chat {_plain(title)}", key=f"delete_chat_{chat_id}",
+                    icon=":material/delete:", type="tertiary",
+                ):
+                    _delete_chat_dialog(chat_id, title)
+
+
+MAX_FILE_ROWS = 50
+
+
+def _render_file_list(state: AppState, role: str | None) -> None:
+    counts: dict[str, int] = {}
+    for chunk in state.chunks:
+        counts[chunk.filename] = counts.get(chunk.filename, 0) + 1
+    with st.expander(f"Files ({len(counts)})"):
+        names = sorted(counts, key=str.lower)
+        if len(names) > 10:
+            wanted = st.text_input("Find a file", placeholder="Type part of a name").strip().lower()
+            names = [name for name in names if wanted in name.lower()]
+            if not names:
+                st.caption("No file has that name.")
+        with st.container(
+            key="file_rows", height=320 if len(names) > 7 else "content", border=False
         ):
-            reset_documents()
-            persist_state()
-            st.rerun()
+            for name in names[:MAX_FILE_ROWS]:
+                with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+                    st.html(
+                        f'<div class="doc-item"><span>{html.escape(name)}</span>'
+                        f'<span class="doc-count" title="Passages">{counts[name]}</span></div>'
+                    )
+                    if can(role, "clear") and st.button(
+                        f"Delete {_plain(name)}", key=f"delete_file_{name}",
+                        icon=":material/delete:", type="tertiary",
+                    ):
+                        _delete_file_dialog(name)
+        if len(names) > MAX_FILE_ROWS:
+            st.caption(f"Showing {MAX_FILE_ROWS} of {len(names)}. Search to find the others.")
+        if can(role, "clear") and st.button(
+            "Delete all documents", icon=":material/delete:", width="stretch"
+        ):
+            _clear_dialog()
 
-        st.divider()
-        st.subheader("Model")
-        provider = st.selectbox("Provider", list(PROVIDERS.keys()))
-        preset = PROVIDERS[provider]
-        if preset.get("langchain"):
-            base_url = preset["base_url"]
-            st.caption(
-                "Connects via LangChain (no base URL needed). If this "
-                "provider fails, install the optional extras: "
-                "`pip install -r requirements.txt`."
-            )
-        else:
-            base_url = st.text_input(
-                "Base URL",
-                value=preset["base_url"],
-                key=f"base_url_{provider}",
-                help="Any OpenAI-compatible endpoint, cloud or local.",
-            )
-        model = st.text_input(
-            "Model",
-            value=preset["model"],
-            key=f"model_{provider}",
-        )
-        privacy_deny = st.checkbox(
-            "Block training (OpenRouter)",
-            value=True,
-            help="Ask OpenRouter not to route to providers that train on "
-            "prompts (data_collection=deny). Some models may become "
-            "unavailable. Ignored by non-OpenRouter and local providers. "
-            "Obvious secrets in documents are always redacted before sending.",
-        )
-        _model_name = model.strip().lower()
-        if _model_name.endswith(":free") or _model_name == "openrouter/free":
-            st.warning(
-                "Free model: the hosting provider may log or train on the "
-                "document chunks sent to it. For private documents use a "
-                "local model (Ollama/LM Studio) or a no-training endpoint."
-            )
+
+def _render_file_filter(state: AppState) -> list[str]:
+    """Let the user limit questions to some files; an empty list means all."""
+    names = sorted({chunk.filename for chunk in state.chunks}, key=str.lower)
+    if len(names) < 2:
+        return []
+    # Files can disappear between runs, here or on another device.
+    if "file_filter" in st.session_state:
+        st.session_state["file_filter"] = [
+            name for name in st.session_state["file_filter"] if name in names
+        ]
+    chosen = st.multiselect(
+        "Search in",
+        names,
+        key="file_filter",
+        placeholder="Search in all files, or choose some",
+        label_visibility="collapsed",
+    )
+    return [] if len(chosen) == len(names) else chosen
+
+
+def _render_documents_section(state: AppState, role: str | None) -> None:
+    st.header("Documents", anchor=False)
+    _show_notices("sidebar")
+    if can(role, "index"):
+        if state.chunks:  # with no documents yet, the main page shows the upload box
+            _render_upload("sidebar")
+        with st.expander("Add from web, Drive or SharePoint"):
+            _render_other_sources()
+    else:
+        st.caption("You can ask questions here. Ask an admin or member to add documents.")
+    if state.chunks:
+        _render_file_list(state, role)
+
+
+def _render_model_section(state: AppState, role: str | None) -> dict:
+    """Draw the model settings and return the ones the question needs."""
+    st.header("AI model", anchor=False)
+    provider = st.selectbox("Provider", list(PROVIDERS.keys()))
+    preset = PROVIDERS[provider]
+    warm_up(provider)
+    custom_url = st.container()
+    model = st.text_input("Model", value=preset["model"], key=f"model_{provider}").strip()
+    api_key_input = ""
+    if not preset["local"]:
         api_key_input = st.text_input(
             "API key",
             type="password",
             key=f"api_key_{provider}",
-            help=f"Optional if {preset['env']} is set in the environment.",
+            help=f"Kept for this session only. Not needed if {preset['env']} is set on the server.",
         )
-        if preset.get("langchain") == "google":
-            st.caption(
-                "Use a Google AI Studio key for Gemini "
-                "(aistudio.google.com/apikey) — OpenRouter/Anthropic keys "
-                "will be rejected. Clear any autofilled key first."
-            )
-        elif preset.get("langchain") == "anthropic":
-            st.caption(
-                "Use an Anthropic API key for Claude "
-                "(console.anthropic.com) — OpenRouter/Google keys will be rejected."
+    notes = st.container()
+    test_slot = st.container()
+
+    with st.expander("Advanced settings"):
+        base_url = preset["base_url"]
+        if not preset.get("langchain"):
+            # A custom provider cannot work without an address, so show it up front.
+            with custom_url if provider == "Custom" else st.container():
+                base_url = st.text_input(
+                    "Base URL",
+                    value=preset["base_url"],
+                    key=f"base_url_{provider}",
+                    placeholder="https://api.example.com/v1",
+                    help="Any OpenAI-compatible endpoint, cloud or local.",
+                )
+        allow_fallback = st.checkbox(
+            "Switch model if slow or unavailable",
+            value=True,
+            help="If the model is retired, rate-limited, silent for 20 seconds or "
+            "returns nothing, try another model from the same provider with the "
+            "same key. Your documents are never sent to a different provider.",
+        )
+        privacy_deny = True
+        if provider == "OpenRouter":
+            privacy_deny = st.checkbox(
+                "Block training (OpenRouter)",
+                value=True,
+                help="Only use hosts that don't train on prompts. Some models may "
+                "become unavailable.",
             )
         embedding_model = st.text_input(
             "Embedding model (optional)",
             value=state.embedding_model,
             key=f"embed_model_{provider}",
-            help="Enables hybrid (BM25 + dense) retrieval. Example: text-embedding-3-small.",
-        )
-        if st.button(
+            help="Also finds passages by meaning, not only by matching words. "
+            "Example: text-embedding-3-small.",
+        ).strip()
+        effective_key = resolve_api_key(api_key_input, provider, base_url, get_secret)
+        url_problem = check_base_url(provider, base_url)
+        usable = bool(effective_key and model and not url_problem)
+        if can(role, "embed") and st.button(
             "Build embeddings",
             icon=":material/scatter_plot:",
-            disabled=not (embedding_model.strip() and state.chunks) or not can(role, "embed"),
+            disabled=not (embedding_model and state.chunks and effective_key and not url_problem),
+            width="stretch",
         ):
-            embed_key = (
-                get_api_key(api_key_input, preset["env"])
-                or get_secret(preset["env"])
-                or ("local" if preset["local"] else None)
-            )
-            if not embed_key:
-                st.error("Missing API key for embeddings.")
-            else:
-                try:
-                    with st.spinner("Embedding chunks ..."):
-                        made = update_embeddings(
-                            embed_key, base_url, embedding_model.strip(),
-                            deny_training=privacy_deny, provider=provider,
-                        )
-                    st.success(
-                        f"Embedded {made} chunks." if made else "Embeddings are up to date."
+            try:
+                with st.spinner("Building embeddings ..."):
+                    made = update_embeddings(
+                        effective_key, base_url, embedding_model,
+                        deny_training=privacy_deny, provider=provider,
                     )
-                except Exception as exc:
-                    st.warning(f"Embedding failed; using BM25 only: {exc}")
+                st.success(f"Embedded {made} passages." if made else "Embeddings are up to date.")
+            except Exception as exc:
+                st.error(
+                    f"{explain_error(exc, provider, embedding_model)} "
+                    "Word search still works."
+                )
+
+    with notes:
+        if url_problem and (base_url or provider != "Custom"):
+            st.warning(url_problem)
+        elif not effective_key and not server_key_allowed(provider, base_url):
+            st.caption("Enter your own key: a key stored on the server is only sent "
+                       "to the provider's own address.")
+        if model == "openrouter/free" or model.endswith(":free"):
+            st.caption("Free models may keep or train on what you send. "
+                       "For private documents, use a local model.")
+        elif preset.get("langchain") == "google":
+            st.caption("Get a key at aistudio.google.com/apikey. On the free tier, Google uses "
+                       "your content to improve its products.")
+        elif preset["local"]:
+            st.caption("Runs on this computer, so your documents stay private.")
+    with test_slot:
+        if st.button(
+            "Test connection",
+            icon=":material/network_check:",
+            disabled=not usable,
+            width="stretch",
+        ):
+            with st.spinner("Testing ..."):
+                report = check_connection(
+                    provider, effective_key, base_url, model, deny_training=privacy_deny
+                )
+            if report["ok"]:
+                st.success(report["message"])
+            else:
+                st.error(report["message"])
+                if report["models"]:
+                    st.caption("Models your key can use:")
+                    st.code("\n".join(report["models"]), language=None, height=200)
+    return {
+        "provider": provider,
+        "model": model,
+        "base_url": base_url,
+        "effective_key": effective_key,
+        "privacy_deny": privacy_deny,
+        "allow_fallback": allow_fallback,
+        "embedding_model": embedding_model,
+    }
+
+
+def _render_workspace_section(state: AppState) -> None:
+    st.header("Workspace", anchor=False)
+    auth_user = st.session_state.get("auth_user")
+    token = st.session_state.get("workspace_token")
+    if auth_user:
+        st.caption(f"Signed in as {auth_user['username']} ({auth_user['role']})")
+    if token:
+        with st.expander("Workspace token"):
+            st.code(_format_token(token), language=None)
+            st.caption("Enter it on another device to open the same documents. "
+                       "Share it only with people who should see them.")
+    if st.button("Refresh", icon=":material/refresh:", width="stretch",
+                 help="Load changes made on other devices now."):
+        _notify("Workspace is up to date.")
+        st.rerun()
+    is_light = st.session_state["theme"] == "Light"
+    if st.button(
+        "Dark mode" if is_light else "Light mode",
+        icon=":material/dark_mode:" if is_light else ":material/light_mode:",
+        width="stretch",
+    ):
+        st.session_state["theme"] = "Dark" if is_light else "Light"
+        with editing():
+            pass  # saves the theme with the workspace
+        st.rerun()
+    if st.button("Leave workspace", icon=":material/meeting_room:", width="stretch"):
+        _leave_dialog()
+    if auth_user and st.button("Sign out", icon=":material/logout:", width="stretch"):
+        _sign_out()
+    metrics = state.metrics
+    if metrics.queries:
         st.caption(
-            "Works with any OpenAI-compatible API (OpenRouter, OpenAI, Groq, "
-            "Together, DeepSeek, Mistral, xAI, Fireworks, Cerebras, Ollama, "
-            "LM Studio, custom) plus Anthropic and Google Gemini via LangChain."
+            f"This session: {metrics.queries} question{'' if metrics.queries == 1 else 's'}, "
+            f"{metrics.errors} failed"
         )
 
-        st.divider()
-        is_light = st.session_state["theme"] == "Light"
-        if st.button(
-            "Dark mode" if is_light else "Light mode",
-            icon=":material/dark_mode:" if is_light else ":material/light_mode:",
-        ):
-            st.session_state["theme"] = "Dark" if is_light else "Light"
-            persist_state()
+
+def _render_new_token_notice() -> None:
+    if not st.session_state.get("_new_token"):
+        return
+    with st.container(key="new_token"):
+        st.warning("Save your workspace token now. It's the only way back to these documents.")
+        st.code(_format_token(st.session_state["workspace_token"]), language=None)
+        if st.button("I've saved it", icon=":material/check:"):
+            st.session_state.pop("_new_token")
             st.rerun()
 
-    # ---- KPI strip (after the sidebar, so counts reflect indexing done
-    # by a button click earlier in this same run) ----
-    render_kpi_strip(state)
+
+def _retry_last_question() -> None:
+    """Drop the failed turn and ask its question again."""
+    with editing() as state:
+        if state.messages and state.messages[-1].get("is_error"):
+            state.messages.pop()
+        if state.messages and state.messages[-1]["role"] == "user":
+            st.session_state["pending_question"] = state.messages.pop()["content"]
+    st.rerun()
+
+
+def _render_history(state: AppState, busy: bool) -> None:
+    last = len(state.messages) - 1
+    for idx, message in enumerate(state.messages):
+        author = message["role"]
+        content = message["content"]
+        ts = message.get("ts", "")
+        with st.chat_message(author):
+            if author == "user":
+                st.markdown(
+                    f'<div class="user-bubble">{html.escape(content)}</div>'
+                    f'<div class="ts-caption user-ts">{ts}</div>',
+                    unsafe_allow_html=True,
+                )
+            elif message.get("is_error"):
+                st.warning(content.strip("_").removesuffix(" Retrieved sources are shown below."))
+            else:
+                st.markdown(format_citations(content), unsafe_allow_html=True)
+                for note in message.get("note", "").splitlines():
+                    st.caption(_plain(note))
+
+            if message.get("sources"):
+                render_sources_panel(
+                    message["sources"], expanded=message.get("sources_expanded", False)
+                )
+            if idx == last and not busy:
+                if author == "user" or message.get("is_error"):
+                    # Failed, or stopped before an answer was saved.
+                    if st.button("Try again", icon=":material/refresh:", key="retry"):
+                        _retry_last_question()
+                elif content.strip():
+                    render_copy_button(content)
+            if author == "assistant" and ts:
+                st.markdown(f'<div class="ts-caption">{ts}</div>', unsafe_allow_html=True)
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="Document Q&A", page_icon=":material/description:", layout="centered"
+    )
+    apply_theme(st.session_state.get("theme", "Dark"))
+    try:
+        users = load_users()
+    except ValueError as exc:
+        # Visitors haven't signed in yet: names and roles go to the log only.
+        get_logger().error("login misconfigured: %s", exc)
+        st.error("Sign-in is not set up correctly. The server log says why.")
+        return
+    if not users and login_required():
+        st.error("Sign-in is not set up yet. Add an account to APP_USERS on the server.")
+        return
+    signed_in = st.session_state.get("auth_user")
+    if users:
+        account = users.get(signed_in["username"]) if signed_in else None
+        if account is None:  # never signed in, or the account was removed
+            if signed_in:
+                _sign_out()
+            _render_login(users)
+            return
+        signed_in["role"] = account.role
+    role = _current_role()
+    if not st.session_state.get("workspace_token"):
+        _render_token_gate(role)
+        return
+    theme_shown = st.session_state.get("theme", "Dark")
+    state = refresh_state_from_store()
+    _live_sync_watcher()
+    st.session_state.setdefault("theme", "Dark")
+    if st.session_state["theme"] != theme_shown:  # the workspace's saved theme
+        apply_theme(st.session_state["theme"])
+
+    with st.sidebar:
+        if state.chunks or state.messages or state.chats:
+            _render_chats_section(state, role)
+            st.divider()
+        _render_documents_section(state, role)
+        st.divider()
+        settings = _render_model_section(state, role)
+        st.divider()
+        _render_workspace_section(state)
+
+    provider, model = settings["provider"], settings["model"]
+    base_url, effective_key = settings["base_url"], settings["effective_key"]
+    privacy_deny, allow_fallback = settings["privacy_deny"], settings["allow_fallback"]
+    embedding_model = settings["embedding_model"]
+
+    render_top_bar(state, provider, model, ready=effective_key is not None)
+    _render_new_token_notice()
+    _show_notices("main")
     sync_notice = st.session_state.pop("_sync_notice", None)
     if sync_notice:
-        st.success(sync_notice)
+        st.toast(sync_notice, icon=":material/sync:")
 
     if not state.chunks:
-        st.info("Upload and index documents in the sidebar, then ask a question below.")
+        render_welcome(
+            "Add your first document",
+            "Upload files, then ask questions in plain English. "
+            "Every answer shows the page it came from.",
+        )
+        if can(role, "index"):
+            _render_upload("main")
+            st.caption("To add web pages or a shared folder, open the sidebar.")
+        else:
+            st.info("There are no documents yet. Ask an admin or member to add some.")
         return
 
     assert state.index is not None
 
-    # Reserve the empty-state slot now, but fill it only after we know this
-    # run has no submitted question (typed, retried, or suggested).
-    empty_placeholder = st.empty()
-    pending_question = st.session_state.pop("pending_question", None)
-
-    # ---- Render chat history strictly once ----
-    for idx, message in enumerate(state.messages):
-        role = message["role"]
-        raw_content = message["content"]
-        content = format_citations(raw_content) if role == "assistant" else raw_content
-        ts = message.get("ts", "")
-        sources = message.get("sources")
-        sources_expanded = message.get("sources_expanded", False)
-
-        with st.chat_message(role):
-            if role == "user":
-                st.markdown(
-                    f'<div class="user-bubble">{html.escape(raw_content)}</div>',
-                    unsafe_allow_html=True,
-                )
-            else:
-                st.markdown(content, unsafe_allow_html=True)
-
-            if sources:
-                render_sources_panel(
-                    sources,
-                    expanded=sources_expanded,
-                    key_prefix=f"hist_{idx}",
-                )
-            # Actions only on the most recent, non-empty assistant answer
-            if (
-                role == "assistant"
-                and idx == len(state.messages) - 1
-                and raw_content.strip()
-                and not message.get("is_error")
-            ):
-                render_message_actions(raw_content, f"hist_{idx}")
-
-            # Timestamp belongs to its own message, at the bottom.
-            if ts:
-                ts_class = "ts-caption user-ts" if role == "user" else "ts-caption"
-                st.markdown(
-                    f'<div class="{ts_class}">{ts}</div>',
-                    unsafe_allow_html=True,
-                )
-
-    # ---- New query ----
-    question = st.chat_input("Ask anything about your documents...")
+    chosen_files = _render_file_filter(state)
+    if len(chosen_files) == 1:
+        prompt = f"Ask about {chosen_files[0]}"
+    elif chosen_files:
+        prompt = f"Ask about {len(chosen_files)} files"
+    else:
+        prompt = "Ask about your documents"
+    question = st.chat_input(prompt, key="question")
     if not question:
-        question = pending_question
+        question = st.session_state.pop("pending_question", None)
+
+    _render_history(state, busy=bool(question))
 
     if not question:
         if not state.messages:
-            with empty_placeholder.container():
-                st.markdown(
-                    '<div class="empty-state">What would you like to know?</div>',
-                    unsafe_allow_html=True,
-                )
-                suggestions = (
+            render_welcome(
+                "What would you like to know?",
+                "Ask anything about your documents, or start with one of these.",
+            )
+            with st.container(key="suggestions"):
+                for suggestion in (
                     "Summarize the documents",
                     "What are the key topics?",
                     "How many pages are indexed?",
-                )
-                for suggestion in suggestions:
-                    if st.button(suggestion, key=f"suggest_{suggestion}"):
+                ):
+                    if st.button(suggestion, key=f"suggest_{suggestion}", width="stretch"):
                         st.session_state["pending_question"] = suggestion
                         st.rerun()
+            if effective_key is None:
+                st.caption("To get written answers, choose a provider and enter an API key "
+                           "in the sidebar, under AI model.")
         return
 
     # Append user message and render it once
-    add_message(state, 
-        {"role": "user", "content": question, "ts": datetime.now().strftime("%H:%M")}
-    )
+    asked_at = datetime.now().strftime("%H:%M")
+    question_message = {"role": "user", "content": question, "ts": asked_at}
+    add_message(question_message)
+    state = get_state()
+    # What this question may see: every step below reads ``docs``, not ``state``.
+    docs = only_files(state, chosen_files) if chosen_files else state
     with st.chat_message("user"):
         st.markdown(
-            f'<div class="user-bubble">{html.escape(question)}</div>',
-            unsafe_allow_html=True,
-        )
-        st.markdown(
-            f'<div class="ts-caption user-ts">{datetime.now().strftime("%H:%M")}</div>',
+            f'<div class="user-bubble">{html.escape(question)}</div>'
+            f'<div class="ts-caption user-ts">{asked_at}</div>',
             unsafe_allow_html=True,
         )
 
-    api_key = get_api_key(api_key_input, preset["env"]) or get_secret(preset["env"])
-    # Local providers (Ollama, LM Studio) accept any non-empty key.
-    effective_key = api_key or ("local" if preset["local"] else None)
     has_key = effective_key is not None
     embed_model = (embedding_model or "").strip() or state.embedding_model
 
@@ -1494,6 +1834,9 @@ def main() -> None:
             )
 
         full_answer = ""
+        answer = ""
+        used_model = model
+        switch_note = ""
         error = None
         retrieved: list[tuple[Chunk, float]] = []
         results_for_llm: list[tuple[Chunk, float]] = []
@@ -1508,7 +1851,7 @@ def main() -> None:
 
         try:
             # ---- Step 1: query rewrite (skipped when already self-contained) ----
-            planned = plan_query(question, state.messages[:-1], state.index)
+            planned = plan_query(question, state.messages[:-1], docs.index)
             if planned is not None:
                 rewrite = planned
                 set_activity("Query ready", f"intent: {rewrite['intent']} · no rewrite needed")
@@ -1527,17 +1870,17 @@ def main() -> None:
             # ---- Step 2: retrieve / route by intent ----
             set_activity("Searching chunks", f"intent: {intent}")
             t0 = time.time()
-            messages: list[dict] | None = None
 
             if intent == "metadata":
                 file_info: dict[str, dict] = {}
-                for c in state.chunks:
+                for c in docs.chunks:
                     if c.filename not in file_info:
                         file_info[c.filename] = {"max_page": c.page, "chunks": 0}
                     file_info[c.filename]["max_page"] = max(file_info[c.filename]["max_page"], c.page)
                     file_info[c.filename]["chunks"] += 1
                 inventory_lines = [
-                    f"- {name}: {info['chunks']} chunks, up to Page {info['max_page']}"
+                    f"- {name}: {info['max_page']} page{'' if info['max_page'] == 1 else 's'}, "
+                    f"{info['chunks']} chunk{'' if info['chunks'] == 1 else 's'}"
                     for name, info in file_info.items()
                 ]
                 results_ui = [
@@ -1545,17 +1888,16 @@ def main() -> None:
                     for name, info in sorted(file_info.items())
                 ]
                 latency_ms = (time.time() - t0) * 1000
-                context_text = "Uploaded files inventory:\n" + "\n".join(inventory_lines) + "\n\n"
-                messages = [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": f"{context_text}QUESTION: Answer about the uploaded document inventory using only the facts above. Cite [Filename, Page 1] when referencing specific files."},
-                ]
-                results_for_llm = results_ui
+                # Known facts: answer instantly instead of asking a model.
+                answer = (
+                    f"**{len(file_info)} source{'' if len(file_info) == 1 else 's'}** "
+                    f"indexed, in {len(docs.chunks)} chunks:\n\n" + "\n".join(inventory_lines)
+                )
                 retrieved = results_ui
-                set_activity("Reading file inventory", f"{len(file_info)} file(s) · {len(state.chunks)} chunks · {latency_ms:.0f} ms")
+                set_activity("Reading file inventory", f"{len(file_info)} file(s) · {len(docs.chunks)} chunks · {latency_ms:.0f} ms")
 
             elif intent == "summary":
-                summary_chunks = select_summary_chunks(state.chunks)
+                summary_chunks = select_summary_chunks(docs.chunks)
                 retrieved = [(c, 1.0) for c in summary_chunks]
                 latency_ms = (time.time() - t0) * 1000
                 results_for_llm = sorted(
@@ -1568,31 +1910,35 @@ def main() -> None:
             else:
                 # Always retrieve so sources can be shown even without an API key.
                 fused = rrf_fusion(
-                    state.index,
+                    docs.index,
                     standalone_query,
                     query_variants,
                 )
                 # Optional dense half of hybrid retrieval.
                 if (
-                    state.embeddings is not None
-                    and len(state.embeddings) == len(state.chunks)
+                    docs.embeddings is not None
+                    and len(docs.embeddings) == len(docs.chunks)
                     and embed_model
                     and has_key
                 ):
                     try:
                         query_vector = np.asarray(
-                            embed_texts(
-                                effective_key,
-                                embed_model,
-                                [standalone_query],
-                                base_url=base_url,
-                                deny_training=privacy_deny,
-                                provider=provider,
+                            # Optional extra: never let it hold up the answer.
+                            run_with_deadline(
+                                lambda: embed_texts(
+                                    effective_key,
+                                    embed_model,
+                                    [standalone_query],
+                                    base_url=base_url,
+                                    deny_training=privacy_deny,
+                                    provider=provider,
+                                ),
+                                QUERY_EMBED_TIMEOUT,
                             )[0],
                             dtype=np.float32,
                         )
                         dense = dense_ranking(
-                            query_vector, state.embeddings, state.chunks
+                            query_vector, docs.embeddings, docs.chunks
                         )
                         if dense:
                             fused = fuse_rankings(
@@ -1603,9 +1949,6 @@ def main() -> None:
                 retrieved = rerank(standalone_query, fused)
                 latency_ms = (time.time() - t0) * 1000
 
-                if not has_key:
-                    error = MISSING_KEY_ERROR
-
                 results_for_llm = sorted(
                     retrieved,
                     key=lambda r: (r[0].filename, r[0].page, r[0].chunk_id),
@@ -1613,27 +1956,40 @@ def main() -> None:
                 results_ui = retrieved
                 set_activity("Fusing results with RRF", f"{len(retrieved)} chunk{'' if len(retrieved) == 1 else 's'} · {latency_ms:.0f} ms")
 
-            if not error:
-                # ---- Step 3: order context ----
-                set_activity("Ordering context", "by document, page and chunk")
-                # ---- Step 4: generate ----
-                set_activity("Writing answer", model)
-
-            if not retrieved:
+            if answer:
+                answer_placeholder.markdown(format_citations(answer), unsafe_allow_html=True)
+            elif not retrieved:
                 st.markdown(FALLBACK_ANSWER)
                 answer = FALLBACK_ANSWER
             elif not has_key:
                 error = MISSING_KEY_ERROR
             else:
                 first_token = True
-                llm_messages = messages or build_messages(
-                    question, results_for_llm, state.chunks
+                llm_messages = build_messages(
+                    question, results_for_llm, docs.chunks,
+                    standalone=standalone_query if rewrite.get("rewritten") else "",
                 )
+
+                def on_wait(seconds: float) -> None:
+                    set_activity("Waiting for the model", f"{used_model} · {seconds:.0f}s")
+
+                def on_switch(failed: str, following: str, reason: Exception) -> None:
+                    nonlocal used_model, switch_note
+                    used_model = following
+                    switch_note = f"Answered by {following}, because {reason}"
+                    set_activity("Trying another model", following)
+                    get_logger().info(
+                        "model_switch provider=%s from=%s to=%s reason=%s",
+                        provider, failed, following, getattr(reason, "kind", "other"),
+                    )
+
+                set_activity("Writing answer", model)
                 gen_t0 = time.time()
                 last_render = 0.0
-                for token in stream_answer(
+                for token in generate_answer(
                     effective_key, model, llm_messages, base_url,
                     deny_training=privacy_deny, provider=provider,
+                    allow_fallback=allow_fallback, on_wait=on_wait, on_switch=on_switch,
                 ):
                     if first_token:
                         # The streaming text is the indicator now.
@@ -1658,13 +2014,11 @@ def main() -> None:
                     format_citations(answer),
                     unsafe_allow_html=True,
                 )
-                if not answer.strip():
-                    error = "The model returned an empty answer. Try again or switch models."
 
             activity_placeholder.empty()
 
         except Exception as exc:
-            error = str(exc)
+            error = str(explain_error(exc, provider, used_model))
             activity_placeholder.empty()
 
         state.metrics.record(latency_ms, len(results_ui), error=bool(error))
@@ -1673,7 +2027,7 @@ def main() -> None:
             "rewrite_ms=%.1f ttft_ms=%.1f generation_ms=%.1f error=%s",
             (st.session_state.get("auth_user") or {}).get("username", "local"),
             provider,
-            model,
+            used_model,
             intent,
             len(results_ui),
             latency_ms,
@@ -1683,68 +2037,27 @@ def main() -> None:
             error or "none",
         )
 
-        # ---- Error handling ----
+        # Saved, then redrawn from history: one code path draws every message, so
+        # its buttons work the same on a new answer as on an old one.
+        message = {
+            "role": "assistant",
+            "content": error or answer,
+            "sources": results_ui,
+            # Open the sources when there is no written answer to read.
+            "sources_expanded": bool(error) or answer.strip() == FALLBACK_ANSWER,
+            "ts": datetime.now().strftime("%H:%M"),
+        }
+        notes = [switch_note] if switch_note else []
+        if chosen_files:
+            more = len(chosen_files) - 3
+            notes.insert(0, f"Searched only: {', '.join(chosen_files[:3])}"
+                         + (f" and {more} more" if more > 0 else ""))
         if error:
-            if error == MISSING_KEY_ERROR:
-                st.warning(error)
-                note = f"_{error} Retrieved sources are shown below._"
-            else:
-                st.warning(f"{provider} request failed: {error}")
-                note = f"_The API request failed ({error}). Retrieved sources are shown below._"
-            if results_ui:
-                render_sources_panel(results_ui, expanded=True, key_prefix="error")
-            add_message(state, 
-                {
-                    "role": "assistant",
-                    "content": note,
-                    "sources": results_ui,
-                    "sources_expanded": True,
-                    "is_error": True,
-                    "ts": datetime.now().strftime("%H:%M"),
-                }
-            )
-            st.markdown(
-                f'<div class="ts-caption">{datetime.now().strftime("%H:%M")}</div>',
-                unsafe_allow_html=True,
-            )
-            return
-
-        # ---- Sources panel ----
-        sources_expanded = False
-        if results_ui:
-            # Auto-expand sources when the LLM couldn't find an answer,
-            # so users can see what WAS retrieved even if the model refused.
-            sources_expanded = answer.strip() == FALLBACK_ANSWER
-            render_sources_panel(
-                results_ui,
-                expanded=sources_expanded,
-                key_prefix="live",
-            )
-
-        # When LLM refused to answer but chunks were retrieved, show a note
-        # with the retrieved chunk count so users know what was found.
-        if results_ui and answer.strip() == FALLBACK_ANSWER:
-            st.info(
-                f"Retrieved {len(results_ui)} relevant chunk(s) from your documents, "
-                "but the model couldn't synthesize an answer from them. "
-                "Expand Sources below to see the retrieved passages."
-            )
-
-        # ---- Persist assistant message (raw text; citations formatted on render) ----
-        add_message(state, 
-            {
-                "role": "assistant",
-                "content": answer,
-                "sources": results_ui,
-                "sources_expanded": sources_expanded,
-                "ts": datetime.now().strftime("%H:%M"),
-            }
-        )
-        render_message_actions(answer, "live")
-        st.markdown(
-            f'<div class="ts-caption">{datetime.now().strftime("%H:%M")}</div>',
-            unsafe_allow_html=True,
-        )
+            message["is_error"] = True
+        elif notes:
+            message["note"] = "\n".join(notes)
+        add_message(message, answers=question_message)
+    st.rerun()
 
 
 if __name__ == "__main__":

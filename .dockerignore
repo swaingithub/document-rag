@@ -5,6 +5,10 @@ __pycache__
 .github
 tests
 eval_docs
-rag_store.json
+rag_store*
+.streamlit/secrets.toml
+.streamlit/users.toml
+.streamlit/drive-credentials.json
+*.env
 rag_app.log
 .pytest_cache

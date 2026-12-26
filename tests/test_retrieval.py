@@ -1,5 +1,6 @@
 import numpy as np
 
+from language import words
 from retrieval import (
     BM25Index,
     Chunk,
@@ -8,7 +9,6 @@ from retrieval import (
     rerank,
     rrf_fusion,
     select_summary_chunks,
-    tokenize,
 )
 
 
@@ -22,7 +22,7 @@ def make_chunks():
 
 
 def test_tokenize_normalizes_plurals():
-    assert tokenize("meals expenses policies") == ["meal", "expense", "policy"]
+    assert words("meals expenses policies") == ["meal", "expense", "policy"]
 
 
 def test_bm25_ranks_matching_chunk_first():

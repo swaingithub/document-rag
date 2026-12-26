@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-import re
+from array import array
+from collections import Counter
 from dataclasses import dataclass
 
 import numpy as np
+
+from language import document_terms, scripts_in, squeeze, word_terms, words
 
 
 BM25_K1 = 1.5
@@ -22,35 +25,6 @@ FUSED_TOP_K = 4
 
 SUMMARY_MAX_CHUNKS = 12
 
-TOKEN_PATTERN = re.compile(r"[a-z0-9]+")
-
-STOPWORDS = frozenset(
-    """a an and are as at be but by do does for from had has have he her his how i if
-    in into is it its of on or she so than that the their them then there these they
-    this to was we were what when where which who why will with you your""".split()
-)
-
-def _stem(token: str) -> str:
-    """Light plural normalization so 'meals' matches 'meal' and 'policies' 'policy'."""
-    if len(token) > 4 and token.endswith("ies"):
-        return token[:-3] + "y"
-    if len(token) > 3 and token.endswith("s") and not token.endswith("ss"):
-        return token[:-1]
-    return token
-
-def tokenize(text: str) -> list[str]:
-    return [
-        _stem(token)
-        for token in TOKEN_PATTERN.findall(text.lower())
-        if token not in STOPWORDS
-    ]
-
-def term_frequencies(tokens: list[str]) -> dict[str, int]:
-    freqs: dict[str, int] = {}
-    for token in tokens:
-        freqs[token] = freqs.get(token, 0) + 1
-    return freqs
-
 @dataclass
 class Chunk:
     text: str
@@ -62,51 +36,65 @@ class Chunk:
 
 @dataclass
 class BM25Index:
+    """Okapi BM25 over an inverted index.
+
+    ``vocabulary`` gives each term a number t; the documents that contain it
+    are ``rows[starts[t]:starts[t + 1]]``, how often is in ``counts``. Flat
+    arrays keep the many letter groups of non-English text small in memory.
+    """
+
     chunks: list[Chunk]
-    doc_tokens: list[list[str]]
-    doc_freqs: list[dict[str, int]]
-    idf: dict[str, float]
-    avg_len: float
+    vocabulary: dict[str, int]
+    starts: np.ndarray
+    rows: np.ndarray
+    counts: np.ndarray
+    lengths: np.ndarray
+    scripts: tuple[str, ...] = ()
     k1: float = BM25_K1
     b: float = BM25_B
 
     @classmethod
     def build(cls, chunks: list[Chunk], k1: float = BM25_K1, b: float = BM25_B) -> "BM25Index":
-        doc_tokens = [tokenize(chunk.text) for chunk in chunks]
-        doc_freqs = [term_frequencies(tokens) for tokens in doc_tokens]
-
-        n_docs = len(doc_tokens)
-        doc_frequency: dict[str, int] = {}
-        for freqs in doc_freqs:
-            for term in freqs:
-                doc_frequency[term] = doc_frequency.get(term, 0) + 1
-        idf = {
-            term: float(np.log(1 + (n_docs - df + 0.5) / (df + 0.5)))
-            for term, df in doc_frequency.items()
-        }
-        avg_len = (
-            float(np.mean([len(tokens) for tokens in doc_tokens])) if doc_tokens else 0.0
+        vocabulary: dict[str, int] = {}
+        terms, rows, counts = array("i"), array("i"), array("i")
+        lengths = np.zeros(len(chunks), dtype=np.float64)
+        for row, chunk in enumerate(chunks):
+            found = document_terms(chunk.text)
+            lengths[row] = len(found)
+            for term, count in Counter(found).items():
+                terms.append(vocabulary.setdefault(term, len(vocabulary)))
+                rows.append(row)
+                counts.append(count)
+        term_ids = np.frombuffer(terms, dtype=np.int32) if terms else np.zeros(0, np.int32)
+        order = np.argsort(term_ids, kind="stable")
+        starts = np.zeros(len(vocabulary) + 1, dtype=np.int64)
+        np.cumsum(np.bincount(term_ids, minlength=len(vocabulary)), out=starts[1:])
+        return cls(
+            chunks, vocabulary, starts,
+            np.asarray(rows, dtype=np.int32)[order], np.asarray(counts, dtype=np.int32)[order],
+            lengths, scripts_in([chunk.text for chunk in chunks]), k1, b,
         )
-        return cls(chunks, doc_tokens, doc_freqs, idf, avg_len, k1, b)
+
+    def knows(self, word: str) -> bool:
+        """Whether the documents have this word, or most of its letter groups."""
+        found = [term in self.vocabulary for term in word_terms(word)]
+        return found[0] or sum(found) > len(found) / 2
 
     def scores(self, query: str) -> np.ndarray:
-        query_terms = tokenize(query)
-        result = np.zeros(len(self.chunks), dtype=np.float32)
-        if not query_terms or not self.chunks or self.avg_len == 0:
-            return result
-
-        for i, freqs in enumerate(self.doc_freqs):
-            length = len(self.doc_tokens[i])
-            score = 0.0
-            for term in query_terms:
-                tf = freqs.get(term)
-                if not tf:
+        result = np.zeros(len(self.chunks), dtype=np.float64)
+        if not len(self.rows):
+            return result.astype(np.float32)
+        longest = 1 - self.b + self.b * self.lengths / self.lengths.mean()
+        for word in words(query):
+            for term in word_terms(word):
+                number = self.vocabulary.get(term)
+                if number is None:
                     continue
-                idf = self.idf.get(term, 0.0)
-                denominator = tf + self.k1 * (1 - self.b + self.b * length / self.avg_len)
-                score += idf * (tf * (self.k1 + 1)) / denominator
-            result[i] = score
-        return result
+                part = slice(self.starts[number], self.starts[number + 1])
+                rows, tf = self.rows[part], self.counts[part]
+                idf = np.log(1 + (len(self.chunks) - len(rows) + 0.5) / (len(rows) + 0.5))
+                result[rows] += idf * tf * (self.k1 + 1) / (tf + self.k1 * longest[rows])
+        return result.astype(np.float32)
 
     def search(self, query: str, top_k: int = TOP_K) -> list[tuple[Chunk, float]]:
         scores = self.scores(query)
@@ -184,15 +172,15 @@ def rerank(
 
     It is model-free, so it adds accuracy at negligible cost and works offline.
     """
-    query_terms = set(tokenize(query))
-    phrase = " ".join(query.lower().split())
+    query_terms = set(words(query))
+    phrase = " ".join(squeeze(query).split())
     if not query_terms or not candidates:
         return candidates[:top_k]
 
     reranked: list[tuple[Chunk, float]] = []
     for chunk, base in candidates:
-        text = chunk.text.lower()
-        title = f"{chunk.section} {chunk.filename}".lower()
+        text = squeeze(chunk.text)
+        title = squeeze(f"{chunk.section} {chunk.filename}")
         coverage = sum(1 for term in query_terms if term in text) / len(query_terms)
         title_hits = sum(1 for term in query_terms if term in title) / len(query_terms)
         exact = 1.0 if len(phrase) > 3 and phrase in text else 0.0

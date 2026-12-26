@@ -83,3 +83,16 @@ def test_summary_selection_sorted_deduped_and_capped():
     assert keys == sorted(keys)
     assert len(keys) == len(set(keys))
     assert 1 in [c.page for c in selected]  # opening chunk included
+
+
+def test_summary_selection_caps_total_across_many_files():
+    chunks = [
+        Chunk(f"text {f} {i}", f"file{f}.txt", i + 1, 0)
+        for f in range(24)
+        for i in range(3)
+    ]
+    selected = select_summary_chunks(chunks)
+    assert len(selected) == 12
+    keys = [(c.filename, c.page, c.chunk_id) for c in selected]
+    assert keys == sorted(keys)
+    assert len(keys) == len(set(keys))

@@ -1491,6 +1491,9 @@ def main() -> None:
         intent = "qa"
         query_variants = [question]
         latency_ms = 0.0
+        rewrite_ms = 0.0
+        generation_ms = 0.0
+        ttft_ms = 0.0
 
         try:
             # ---- Step 1: query rewrite (skipped when already self-contained) ----
@@ -1500,10 +1503,12 @@ def main() -> None:
                 set_activity("Query ready", f"intent: {rewrite['intent']} · no rewrite needed")
             else:
                 set_activity("Rewriting query", "resolving pronouns & typos")
+                rewrite_t0 = time.time()
                 rewrite = rewrite_question(
                     question, state.messages[:-1], effective_key, model, base_url,
                     deny_training=privacy_deny, provider=provider,
                 )
+                rewrite_ms = (time.time() - rewrite_t0) * 1000
             standalone_query = rewrite["standalone_query"]
             intent = rewrite["intent"]
             query_variants = rewrite["query_variants"]
@@ -1613,20 +1618,29 @@ def main() -> None:
                 llm_messages = messages or build_messages(
                     question, results_for_llm, state.chunks
                 )
+                gen_t0 = time.time()
+                last_render = 0.0
                 for token in stream_answer(
                     effective_key, model, llm_messages, base_url,
                     deny_training=privacy_deny, provider=provider,
                 ):
                     if first_token:
                         # The streaming text is the indicator now.
+                        ttft_ms = (time.time() - gen_t0) * 1000
                         activity_placeholder.empty()
                         first_token = False
                     full_answer += token
-                    answer_placeholder.markdown(
-                        format_citations(full_answer)
-                        + '<span class="stream-caret"></span>',
-                        unsafe_allow_html=True,
-                    )
+                    # Throttle UI renders to ~10/sec: re-rendering markdown
+                    # on every token makes long answers progressively slower.
+                    now = time.monotonic()
+                    if now - last_render >= 0.1:
+                        last_render = now
+                        answer_placeholder.markdown(
+                            format_citations(full_answer)
+                            + '<span class="stream-caret"></span>',
+                            unsafe_allow_html=True,
+                        )
+                generation_ms = (time.time() - gen_t0) * 1000
                 answer = normalize_answer(full_answer)
                 # Final render without the streaming caret.
                 answer_placeholder.markdown(
@@ -1644,11 +1658,15 @@ def main() -> None:
 
         state.metrics.record(latency_ms, len(results_ui), error=bool(error))
         get_logger().info(
-            "query user=%s intent=%s retrieved=%d latency_ms=%.1f error=%s",
+            "query user=%s intent=%s retrieved=%d latency_ms=%.1f "
+            "rewrite_ms=%.1f ttft_ms=%.1f generation_ms=%.1f error=%s",
             (st.session_state.get("auth_user") or {}).get("username", "local"),
             intent,
             len(results_ui),
             latency_ms,
+            rewrite_ms,
+            ttft_ms,
+            generation_ms,
             error or "none",
         )
 

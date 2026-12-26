@@ -20,6 +20,8 @@ RRF_K = 60
 
 FUSED_TOP_K = 4
 
+SUMMARY_MAX_CHUNKS = 12
+
 TOKEN_PATTERN = re.compile(r"[a-z0-9]+")
 
 STOPWORDS = frozenset(
@@ -201,8 +203,14 @@ def rerank(
     return reranked[:top_k]
 
 
-def select_summary_chunks(all_chunks: list[Chunk]) -> list[Chunk]:
-    """First 3 chunks of each file + up to 4 evenly spaced from the remainder."""
+def select_summary_chunks(
+    all_chunks: list[Chunk], max_total: int = SUMMARY_MAX_CHUNKS
+) -> list[Chunk]:
+    """First 3 chunks of each file + up to 4 evenly spaced from the remainder.
+
+    Capped at ``max_total`` chunks (evenly spaced when many files are
+    indexed) so a summary prompt stays small and generation stays fast.
+    """
     file_chunks: dict[str, list[Chunk]] = {}
     for c in all_chunks:
         file_chunks.setdefault(c.filename, []).append(c)
@@ -229,4 +237,8 @@ def select_summary_chunks(all_chunks: list[Chunk]) -> list[Chunk]:
             deduped.append(c)
 
     deduped.sort(key=lambda c: (c.filename, c.page, c.chunk_id))
+    if max_total and len(deduped) > max_total:
+        indices = np.linspace(0, len(deduped) - 1, max_total).astype(int)
+        picked = {int(i) for i in indices}
+        deduped = [c for i, c in enumerate(deduped) if i in picked]
     return deduped

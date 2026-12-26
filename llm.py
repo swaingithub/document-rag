@@ -83,7 +83,7 @@ PROVIDERS: dict[str, dict] = {
     },
     "Google Gemini": {
         "base_url": "",
-        "model": "gemini-2.0-flash",
+        "model": "gemini-3.8-flash",
         "env": "GOOGLE_API_KEY",
         "local": False,
         "langchain": "google",

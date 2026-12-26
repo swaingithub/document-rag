@@ -240,7 +240,7 @@ def test_rewrite_question_via_langchain_google(monkeypatch):
     from llm import rewrite_question
 
     result = rewrite_question(
-        "what is teh leave polcy", [], "gemini-key", "gemini-2.0-flash",
+        "what is teh leave polcy", [], "gemini-key", "gemini-3.8-flash",
         provider="Google Gemini",
     )
     assert result["standalone_query"] == "What is the leave policy?"

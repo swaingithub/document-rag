@@ -5,3 +5,9 @@ pypdf>=4.0
 python-docx>=1.1
 openpyxl>=3.1
 tomli>=2; python_version<"3.11"
+# LangChain connectivity for Anthropic Claude + Google Gemini providers.
+# Included here (not only in requirements-langchain.txt) because Streamlit
+# Community Cloud installs only requirements.txt.
+langchain-core>=0.3
+langchain-anthropic>=0.3
+langchain-google-genai>=1.0

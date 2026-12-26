@@ -1280,7 +1280,7 @@ def main() -> None:
             st.caption(
                 "Connects via LangChain (no base URL needed). If this "
                 "provider fails, install the optional extras: "
-                "`pip install -r requirements-langchain.txt`."
+                "`pip install -r requirements.txt`."
             )
         else:
             base_url = st.text_input(
@@ -1658,7 +1658,7 @@ def main() -> None:
                 st.warning(error)
                 note = f"_{error} Retrieved sources are shown below._"
             else:
-                st.warning(f"OpenRouter request failed: {error}")
+                st.warning(f"{provider} request failed: {error}")
                 note = f"_The API request failed ({error}). Retrieved sources are shown below._"
             if results_ui:
                 render_sources_panel(results_ui, expanded=True, key_prefix="error")

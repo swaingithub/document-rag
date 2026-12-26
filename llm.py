@@ -202,7 +202,7 @@ def get_api_key(sidebar_value: str | None, env_name: str = "OPENROUTER_API_KEY")
 
 LANGCHAIN_INSTALL_HINT = (
     "This provider connects via LangChain, which is not installed. "
-    "Install the optional extras with: pip install -r requirements-langchain.txt"
+    "Install dependencies with: pip install -r requirements.txt"
 )
 
 

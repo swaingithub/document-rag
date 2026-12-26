@@ -254,7 +254,7 @@ def test_langchain_missing_install_is_actionable(monkeypatch):
 
     import pytest
 
-    with pytest.raises(RuntimeError, match="requirements-langchain"):
+    with pytest.raises(RuntimeError, match="pip install -r requirements.txt"):
         list(stream_answer(
             "key", "claude-sonnet-4-5", [{"role": "user", "content": "hi"}],
             provider="Anthropic (Claude)",

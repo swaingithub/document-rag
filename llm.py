@@ -12,7 +12,8 @@ import threading
 import time
 from urllib.parse import urlparse
 
-from retrieval import BM25Index, Chunk, tokenize
+from language import asks_for_summary, script_name, scripts_in, words
+from retrieval import BM25Index, Chunk
 from text_utils import FALLBACK_ANSWER
 
 
@@ -145,6 +146,8 @@ Rules:
 2. After every claim, add an inline citation in the exact format [Filename, Page X], taking the filename and page number from the context headers.
 3. If the CONTEXT does not contain the answer, reply only with: {FALLBACK_ANSWER}
 4. If sources disagree, say so and cite both.
+5. Answer in the language of the QUESTION, even when the CONTEXT is in another language. Citations stay exactly as in rule 2: the filename unchanged, the English word Page, and the digits 0-9.
+6. Some CONTEXT comes from PDFs with wrong gaps inside words. Read over them and write the words correctly.
 
 Answer style (clean and scannable):
 - Start directly with the answer in the first sentence. Never restate the question or add filler.
@@ -649,15 +652,16 @@ MIN_TERMS_WITH_HISTORY = 5
 def heuristic_intent(question: str) -> str:
     """Cheap intent detection with typo tolerance (used to skip an LLM call)."""
     q = question.lower()
-    words = re.findall(r"[a-z]+", q)
+    found = re.findall(r"[a-z]+", q)
 
     def has(word: str) -> bool:
-        return word in words or bool(
-            difflib.get_close_matches(word, words, n=1, cutoff=0.82)
+        return word in found or bool(
+            difflib.get_close_matches(word, found, n=1, cutoff=0.82)
         )
 
     if (
         any(has(word) for word in SUMMARY_WORDS)
+        or asks_for_summary(question)
         or "what is this about" in q
         or "key topics" in q
         or "main topics" in q
@@ -673,10 +677,18 @@ def heuristic_intent(question: str) -> str:
 def cheap_query_variants(question: str) -> list[str]:
     """Two BM25 queries for RRF without paying for an LLM rewrite."""
     variants = [question.strip()]
-    keywords = " ".join(tokenize(question))
+    keywords = " ".join(words(question))
     if keywords and keywords.lower() != question.strip().lower():
         variants.append(keywords)
     return variants
+
+def other_language(question: str, scripts: tuple[str, ...]) -> bool:
+    """Whether some documents are written in letters the question doesn't use.
+
+    Matching words can't find those, so the search needs a translation.
+    """
+    return bool(set(scripts) - set(scripts_in([question])))
+
 
 def plan_query(
     question: str, history: list[dict], index: BM25Index
@@ -693,12 +705,16 @@ def plan_query(
 
     if len(question.split()) < 5 or FOLLOWUP_RE.search(question):
         return None
+    if other_language(question, index.scripts):
+        return None
+    if history and scripts_in([question]) != ("LATIN",):
+        return None  # follow-ups are only recognised in English
 
     # Many unknown terms usually means a typo: let the LLM normalize them.
-    terms = tokenize(question)
+    terms = words(question)
     if history and len(set(terms)) < MIN_TERMS_WITH_HISTORY:
         return None
-    unknown = sum(1 for term in terms if term not in index.idf)
+    unknown = sum(1 for term in terms if not index.knows(term))
     if terms and unknown / len(terms) > 0.3:
         return None
 
@@ -749,6 +765,7 @@ def rewrite_question(
     deny_training: bool = True,
     provider: str = "",
     timeout: float = REWRITE_TIMEOUT,
+    scripts: tuple[str, ...] = (),
 ) -> dict:
     """Use the LLM to rewrite the question into a standalone query, detect intent,
     and generate keyword variants. Falls back to a plain search on failure,
@@ -762,11 +779,20 @@ def rewrite_question(
         content = redact_secrets((m.get("content") or "")[:REWRITE_HISTORY_CHARS])
         context_lines.append(f"{role.upper()}: {content}")
     conversation = "\n".join(context_lines)
+    languages = ""
+    if other_language(question, scripts):
+        languages = (
+            f"\n\nTHE DOCUMENTS ARE WRITTEN IN: {', '.join(script_name(s) for s in scripts)}. "
+            "The question uses another language or script. Keep standalone_query in the language "
+            "of the question, but write query_variants in the language and script of the "
+            "documents: translate the important words, using the terms such documents would use."
+        )
 
     messages = [
         {"role": "system", "content": REWRITE_SYSTEM_PROMPT},
         {"role": "user", "content": (
-            f"CONVERSATION HISTORY:\n{conversation}\n\nNEW QUESTION: {redact_secrets(question)}"
+            f"CONVERSATION HISTORY:\n{conversation}\n\n"
+            f"NEW QUESTION: {redact_secrets(question)}{languages}"
         )},
     ]
 

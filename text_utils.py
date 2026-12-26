@@ -12,6 +12,31 @@ FALLBACK_ANSWER = "I could not find the answer to that in the uploaded documents
 CITATION_RE = re.compile(r"\[([^\[\]]+),\s*Page\s*(\d+)\]")
 
 
+# Only real Markdown code: a loose match would let tags through unescaped.
+_CODE_RE = re.compile(
+    r"(^ {0,3}```[^`\n]*\n.*?(?:^ {0,3}```|\Z)|(?<![`\\])`[^`\n]+`(?!`))",
+    re.DOTALL | re.MULTILINE,
+)
+_TAG_START_RE = re.compile(r"<(?=[A-Za-z/!?])")
+_MATH_RE = re.compile(r"\$\$.*?\$\$|\$[^$\n]+\$", re.DOTALL)
+
+
+def neutralize_markup(text: str) -> str:
+    """Make HTML and remote images in a model answer inert.
+
+    Answers are rendered with HTML enabled (for citation pills). A document
+    could tell the model to emit an image whose URL leaks other documents, so
+    images become plain links and tags are shown as text. Code is left alone.
+    """
+    parts = _CODE_RE.split(text)
+    for i in range(0, len(parts), 2):
+        # "a<b" in a formula: a space also stops it being a tag, and keeps KaTeX happy.
+        parts[i] = _MATH_RE.sub(lambda m: _TAG_START_RE.sub("< ", m.group(0)), parts[i])
+        parts[i] = _TAG_START_RE.sub("&lt;", parts[i])
+        parts[i] = re.sub(r"!\[", "[", parts[i])
+    return "".join(parts)
+
+
 def normalize_math(text: str) -> str:
     """Convert the LaTeX variants models emit into $...$ / $$...$$ for KaTeX.
 
@@ -95,6 +120,7 @@ def normalize_math(text: str) -> str:
 def format_citations(text: str) -> str:
     """Style [Filename, Page X] citations and normalize LaTeX for KaTeX."""
     citations: list[str] = []
+    text = neutralize_markup(text)
 
     def _keep(match: re.Match) -> str:
         citations.append(

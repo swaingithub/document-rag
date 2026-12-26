@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import auth  # noqa: E402
 import llm  # noqa: E402
 import sharing  # noqa: E402
+import staying  # noqa: E402
 import storage  # noqa: E402
 
 
@@ -28,6 +29,8 @@ def fresh_app(tmp_path, monkeypatch):
     storage._stores.clear()
     storage._libraries.clear()
     sharing._online.clear()
+    staying._codes.clear()
+    monkeypatch.setattr(staying, "available", False)
 
 
 @pytest.fixture

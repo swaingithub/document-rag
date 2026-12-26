@@ -38,6 +38,7 @@ DEFAULT_DAYS = 30  # new workspaces clear themselves; imported ones don't
 DAY = 86400.0
 EVENT_DAYS = 90
 INVITE_DAYS = 7
+REPLACED_DAYS = 7  # what a restore replaced is kept this long
 
 now = time.time  # replaced in tests
 
@@ -123,6 +124,8 @@ CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
     at REAL NOT NULL, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY, account TEXT NOT NULL, proof TEXT NOT NULL, expires REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS files_of ON files(workspace);
 CREATE INDEX IF NOT EXISTS passages_of ON passages(file);
 CREATE INDEX IF NOT EXISTS messages_of ON messages(workspace, chat);
@@ -298,6 +301,28 @@ def save_account(user: User, *, new: bool) -> None:
             "SET password_hash = excluded.password_hash, role = excluded.role",
             (user_key(user.username), user.username, user.password_hash, user.role, now()),
         )
+
+
+def start_session(username: str, proof: str, seconds: float) -> str:
+    """Keep someone signed in; returns the token for their browser."""
+    token = secrets.token_urlsafe(32)
+    with _writing() as db:
+        db.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)",
+                   (_hash_code(token), user_key(username), proof, now() + seconds))
+    return token
+
+
+def find_session(token: str) -> tuple[str, str] | None:
+    """(account key, proof) of a session that is still valid."""
+    with _reading() as db:
+        row = db.execute("SELECT account, proof FROM sessions WHERE token_hash = ? AND expires > ?",
+                         (_hash_code(token), now())).fetchone()
+    return (row["account"], row["proof"]) if row else None
+
+
+def end_session(token: str) -> None:
+    with _writing() as db:
+        db.execute("DELETE FROM sessions WHERE token_hash = ?", (_hash_code(token),))
 
 
 # ---------------------------------------------------------------------------
@@ -984,6 +1009,9 @@ def purge(every: float = 60.0) -> None:
     if 0 <= now() - store.last_purge < every:
         return
     store.last_purge = now()
+    replaced = _replaced_path()
+    if replaced.exists() and now() - replaced.stat().st_mtime > REPLACED_DAYS * DAY:
+        replaced.unlink(missing_ok=True)
     cleared: list[str] = []
     with _reading() as db:  # looking is cheap and doesn't make anyone wait
         due = db.execute(
@@ -992,13 +1020,15 @@ def purge(every: float = 60.0) -> None:
             "OR EXISTS (SELECT 1 FROM files f JOIN workspaces w ON w.id = f.workspace "
             "           WHERE w.last_used < ? - w.doc_days * ?) "
             "OR EXISTS (SELECT 1 FROM invites WHERE expires < ?) "
+            "OR EXISTS (SELECT 1 FROM sessions WHERE expires < ?) "
             "OR EXISTS (SELECT 1 FROM events WHERE at < ?)",
-            (now(), DAY, now(), DAY, now(), now() - EVENT_DAYS * DAY),
+            (now(), DAY, now(), DAY, now(), now(), now() - EVENT_DAYS * DAY),
         ).fetchone()[0]
     if not due:
         return
     with _writing() as db:
         db.execute("DELETE FROM invites WHERE expires < ?", (now(),))
+        db.execute("DELETE FROM sessions WHERE expires < ?", (now(),))
         db.execute("DELETE FROM events WHERE at < ?", (now() - EVENT_DAYS * DAY,))
         for row in db.execute(
             "SELECT id, last_used, chat_days, doc_days FROM workspaces "
@@ -1032,6 +1062,102 @@ def _empty_journal() -> None:
     """Deleted text must not live on in SQLite's journal file."""
     with _connection(_store()) as db:
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+
+# ---------------------------------------------------------------------------
+# Backup, restore, and files from before the database
+# ---------------------------------------------------------------------------
+
+def _replaced_path() -> Path:
+    return _store().path.with_name("before-restore.db")
+
+
+def _copy_to(path: Path) -> None:
+    """A complete copy of the database as it is now, while others keep working."""
+    path.unlink(missing_ok=True)
+    os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
+    copy = sqlite3.connect(path)
+    try:
+        with _connection(_store()) as db:
+            db.backup(copy)
+        copy.execute("PRAGMA journal_mode=DELETE")  # one file, nothing beside it
+    finally:
+        copy.close()
+
+
+def backup() -> bytes:
+    """Everything in one file, still encrypted: it is no use without DATA_KEY."""
+    path = _store().path.with_name(f"backup-{secrets.token_hex(4)}.tmp")
+    try:
+        _copy_to(path)
+        return path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def restore(data: bytes) -> int:
+    """Replace everything with a backup; returns its number of workspaces.
+
+    What was there before is kept as before-restore.db for a week.
+    """
+    store = _store()
+    path = store.path.with_name(f"restore-{secrets.token_hex(4)}.tmp")
+    try:
+        os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
+        path.write_bytes(data)
+        copy = sqlite3.connect(path)
+        copy.row_factory = sqlite3.Row
+        try:
+            count = _check_backup(store, copy)
+            _copy_to(_replaced_path())
+            with _connection(store) as db:
+                copy.backup(db)
+                db.execute("PRAGMA journal_mode=WAL")
+                db.executescript(_SCHEMA)  # a backup from an older version
+        finally:
+            copy.close()
+    finally:
+        for left in (path, path.with_name(path.name + "-wal"), path.with_name(path.name + "-shm")):
+            left.unlink(missing_ok=True)
+    with _writing() as db:
+        # Restoring is using: the documents must not clear the moment they are
+        # back. The higher versions make every open window redraw.
+        db.execute(
+            "UPDATE workspaces SET last_used = ?, version = version + 1000, "
+            "docs_version = docs_version + 1000, chats_version = chats_version + 1000", (now(),),
+        )
+    with _libraries_lock:
+        _libraries.clear()
+    return count
+
+
+def _check_backup(store: _Store, copy: sqlite3.Connection) -> int:
+    try:
+        if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise StorageError("This backup is damaged.")
+        check = copy.execute("SELECT value FROM meta WHERE name = 'key check'").fetchone()
+        store.open(check["value"], "meta")
+        return copy.execute("SELECT COUNT(*) FROM workspaces").fetchone()[0]
+    except InvalidTag:
+        raise StorageError("This backup was made with another DATA_KEY, "
+                           "so this app can't read it.") from None
+    except (sqlite3.Error, TypeError):
+        raise StorageError("This file is not a DocuAsk backup.") from None
+
+
+def old_copies() -> list[Path]:
+    """The unencrypted files that were imported."""
+    return sorted((_store().path.parent / "old").glob("rag_store_*"))
+
+
+def delete_old_copies() -> int:
+    files = old_copies()
+    for path in files:
+        path.unlink(missing_ok=True)
+    folder = _store().path.parent / "old"
+    if folder.is_dir() and not any(folder.iterdir()):
+        folder.rmdir()
+    return len(files)
 
 
 # ---------------------------------------------------------------------------

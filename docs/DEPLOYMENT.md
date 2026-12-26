@@ -29,6 +29,7 @@ One service, built from the `Dockerfile`, with one volume.
    - `APP_USERS`: the account lines, one per line. One admin is enough: invite the others in the app
    - `RAILWAY_RUN_UID` = `0`: Railway volumes belong to root, so the app can't save otherwise
    - `PORT` = `8501`
+   - `STORAGE_LIMIT_MB`: the size of the volume, for example `500`
 5. Set the health check path to `/_stcore/health`.
 6. Deploy from a clean folder that holds only `Dockerfile`, `requirements.txt`, `*.py` and `.streamlit/config.toml`, so no workspace or key is uploaded.
 7. Generate a domain. Railway adds HTTPS.

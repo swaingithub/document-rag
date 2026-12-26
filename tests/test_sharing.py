@@ -538,3 +538,63 @@ def test_backup_restore_and_old_copies_on_screen(team):
     assert "not a DocuAsk backup" in app.error[0].value and files(ws) == []
     storage.restore(saved)
     assert files(ws) == ["guide.txt"]
+
+
+# --- storage and limits ------------------------------------------------------
+
+def test_upload_over_the_limit_is_explained(team):
+    ws, _token = team
+    storage.set_page_limit(ws, 2)
+    app = as_user("Ed", ws)
+    assert any("1 of 2 pages used" in c.value for c in app.sidebar.caption)
+    upload(app, "long.txt", b"word " * 1000)
+    assert files(ws) == ["guide.txt"]
+    message = app.error[0].value.replace("\\", "")
+    assert "long.txt: not added" in message and "1 of its 2 pages in use" in message
+    upload(app, "short.txt", b"word " * 10)
+    assert files(ws) == ["guide.txt", "short.txt"]
+
+
+def test_no_limit_without_accounts():
+    ws, token = space()
+    storage.set_default_page_limit(100)
+    storage.set_page_limit(ws, 1)
+    app = with_token(ws, token)
+    assert not any("pages used" in c.value for c in app.sidebar.caption)
+    upload(app, "long.txt", b"word " * 1000)
+    assert files(ws) == ["guide.txt", "long.txt"]
+
+
+def test_full_server_is_explained(team, monkeypatch):
+    ws, _token = team
+    app = as_user("Ed", ws)
+    monkeypatch.setattr(storage, "capacity", lambda: 1)
+    upload(app, "more.txt", b"text")
+    assert "storage is full" in app.error[0].value and files(ws) == ["guide.txt"]
+
+
+def test_storage_window(team):
+    ws, _token = team
+    private, _ = space("max", name="Private plans")
+    app = as_user("Ada", ws)
+    press(app, "Storage")
+    assert not app.exception
+    shown = str([getattr(p.proto, "text", "") for p in app.get("progress")])
+    assert "Documents and chats" in shown and "Team: 1 of 2,000 pages" in shown
+    assert "Workspace of Max" in shown and "Private plans" not in shown
+    field(app.number_input, "Pages for each workspace").set_value(500).run()
+    field(app.toggle, "Give one workspace a different limit").set_value(True).run()
+    field(app.selectbox, "Workspace").select_index(0).run()
+    field(app.number_input, "Its pages").set_value(9000).run()
+    press(app, "Save limits")
+    assert not app.exception and storage.default_page_limit() == 500
+    assert sorted((storage.page_limit(ws), storage.page_limit(private))) == [500, 9000]
+
+
+def test_only_admins_see_storage_and_its_warning(team, monkeypatch):
+    ws, token = team
+    monkeypatch.setattr(storage, "usage", lambda: storage.Usage(80, 100, None))
+    ada = as_user("Ada", ws)
+    assert "Storage" in labels(ada) and "80% full" in ada.warning[0].value
+    for app in (as_user("Ed", ws), with_token(ws, token)):
+        assert "Storage" not in labels(app) and not app.warning

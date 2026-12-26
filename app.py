@@ -32,7 +32,7 @@ from docx import Document
 from openpyxl import load_workbook
 
 from auth import can, login_required
-from drive import CREDENTIALS_ENV_VAR, DEFAULT_CREDENTIALS_PATH, build_service, fetch_file, iter_folder_files
+import drive
 from sharepoint import ENV_CLIENT_ID, ENV_CLIENT_SECRET, ENV_TENANT_ID
 from sharepoint import build_client as build_sharepoint_client
 from sharepoint import fetch_file as fetch_sharepoint_file
@@ -57,7 +57,7 @@ from llm import (
     server_key_allowed,
     warm_up,
 )
-from pdf import old_font_problem, read_pdf
+from pdf import old_font_problem, read_pdf, read_pdf_apart
 from retrieval import (
     BM25Index,
     Chunk,
@@ -70,7 +70,7 @@ from retrieval import (
 import sharing
 import staying
 import storage
-from storage import AppState, Chat, Gone, StorageError, only_files
+from storage import AppState, Chat, Full, Gone, StorageError, only_files
 from telemetry import Metrics, get_logger
 from text_utils import (
     FALLBACK_ANSWER,
@@ -561,10 +561,36 @@ def source_label(url: str, title: str) -> str:
     return f"{parsed.netloc}{parsed.path.rstrip('/') or '/'}"[:60]
 
 
-def save_found(found: list[Chunk]) -> int:
-    """Save what was read from the web or a folder; returns how many passages were new."""
+def page_limit(visit: sharing.Visit) -> int | None:
+    """No limit without accounts: that is someone's own computer."""
+    return storage.page_limit(visit.space.id) if visit.accounts else None
+
+
+def refusals(refused: dict[str, int], visit: sharing.Visit) -> list[str]:
+    if not refused:
+        return []
+    limit = page_limit(visit)
+    used = len(storage.library(storage.workspace(visit.space.id) or visit.space).chunks)
+    return [
+        f"{name}: not added, it needs {pages:,} pages. This workspace has {used:,} of its "
+        f"{limit:,} pages in use. Delete files, or ask the app's admin for more."
+        for name, pages in refused.items()
+    ]
+
+
+def save_found(found: list[Chunk], errors: list[str]) -> int:
+    """Save what was read from the web or a folder; returns how many pages were new."""
     visit = sharing.allowed("edit") if found else None
-    return storage.add_passages(visit.space.id, found, visit.name) if visit else 0
+    if visit is None:
+        return 0
+    try:
+        added, refused = storage.add_passages(
+            visit.space.id, found, visit.name, page_limit(visit))
+    except Full as exc:
+        errors.append(str(exc))
+        return 0
+    errors += refusals(refused, visit)
+    return added
 
 
 def discover_sitemap_urls(
@@ -726,25 +752,87 @@ def read_urls(
     return found, errors
 
 
-def read_drive_folder(folder_id: str) -> tuple[list[Chunk], list[str]]:
-    """The passages of every supported file under a Google Drive folder."""
-    found: list[Chunk] = []
-    errors: list[str] = []
-    try:
-        service = build_service()
-        entries = list(iter_folder_files(service, folder_id.strip()))
-    except Exception as exc:
-        return [], [f"Google Drive: {exc}"]
-    for entry in entries:
-        label = str(entry.get("name") or entry.get("id") or "file")
+def _drive_pages(name: str, path: Path, on_progress) -> list[tuple[int, str]]:
+    if path.suffix != ".pdf":
+        return extract_pages(name, path.read_bytes())
+    pages = read_pdf_apart(
+        path, lambda number, of: on_progress(f"Reading {name}: page {number:,} of {of:,}"))
+    if sum(len(text.strip()) for _number, text in pages) < OCR_MIN_TEXT_CHARS:
+        raise ValueError("has no text, only pictures of pages, which can't be searched")
+    return pages
+
+
+def _free_name(name: str, taken) -> str:
+    """Another file may have this name already: "report (2).pdf"."""
+    path, number, free = Path(name), 1, name
+    while free in taken:
+        number += 1
+        free = f"{path.stem} ({number}){path.suffix}"
+    return free
+
+
+def add_from_drive(links: list[str], on_progress) -> tuple[int, list[str], list[str]]:
+    """Read files from Drive and save each one's text and link at once.
+
+    A file that is already here is read again. Returns (pages added, names
+    replaced by a new version, errors).
+    """
+    added, replaced, errors = 0, [], []
+    for link in links:
         try:
-            name, data = fetch_file(service, entry)
-            pages = extract_pages(name, data)
-        except Exception as exc:
-            errors.append(f"{label}: {exc}")
+            items = drive.list_items(drive.parse_link(link))
+        except (drive.DriveError, OSError) as exc:
+            errors.append(str(exc) or f"{link}: could not be opened")
             continue
-        found.extend(chunk_pages(pages, name))
-    return found, errors
+        for item, _private in items:
+            try:
+                with drive.downloaded(item, on_progress) as (name, path, private):
+                    visit = sharing.allowed("edit")
+                    if visit is None:
+                        return added, replaced, errors
+                    here = {s["drive"]: known for known, s in
+                            storage.file_sources(visit.space.id).items() if "drive" in s}
+                    if private and item.id not in here and not storage.claim_drive_file(
+                        item.id, visit.key
+                    ):
+                        raise drive.DriveError(
+                            f"{name} is private and was added to the app by someone else. Ask "
+                            "them to add it here.")
+                    pages = _drive_pages(name, path, on_progress)
+                # Reading took a while: look again at what is allowed and there.
+                visit = sharing.allowed("edit")
+                if visit is None:
+                    return added, replaced, errors
+                here = {s["drive"]: known for known, s in
+                        storage.file_sources(visit.space.id).items() if "drive" in s}
+                taken = {c.filename for c in storage.library(visit.space).chunks}
+                shown = here.get(item.id) or _free_name(name, taken)
+                chunks = chunk_pages(pages, shown)
+                for chunk in chunks:
+                    chunk.url = item.url
+                new, names, refused = storage.add_files(
+                    visit.space.id, [(shown, chunks)], visit.name, replace=[shown],
+                    limit=page_limit(visit),
+                    sources={shown: {"drive": item.id, "link": item.url, "read": storage.now()}},
+                )
+                added += new
+                replaced += names
+                errors += refusals(refused, visit)
+            except Full as exc:
+                return added, replaced, [*errors, str(exc)]
+            except drive.DriveError as exc:
+                errors.append(str(exc))
+            except Exception as exc:
+                errors.append(f"{item.name or 'A file from Drive'}: {exc}")
+    return added, replaced, errors
+
+
+def _run_drive(links: list[str]) -> None:
+    progress = st.empty()
+    progress.info("Opening Google Drive ...")
+    added, replaced, errors = add_from_drive(links, lambda text: progress.info(plain(text)))
+    progress.empty()
+    _finish_indexing(added, errors, "sidebar", replaced)
 
 
 def read_sharepoint_folder(folder_url: str) -> tuple[list[Chunk], list[str]]:
@@ -976,15 +1064,22 @@ def _render_upload(state: AppState, place: str) -> None:
         visit = sharing.allowed("edit")
         if visit is None:
             return
-        added, replaced = storage.add_files(
-            visit.space.id, read, visit.name, replace=repeated if replace else ()
-        ) if read else (0, [])
+        added, replaced = 0, []
+        if read:
+            try:
+                added, replaced, refused = storage.add_files(
+                    visit.space.id, read, visit.name, replace=repeated if replace else (),
+                    limit=page_limit(visit),
+                )
+                errors += refusals(refused, visit)
+            except Full as exc:
+                errors.append(str(exc))
         _finish_indexing(added, errors, place, replaced)
 
 
 def _render_other_sources() -> None:
-    web, drive, sharepoint = st.tabs(["Web", "Drive", "SharePoint"])
-    with web:
+    web_tab, drive_tab, sharepoint_tab = st.tabs(["Web", "Drive", "SharePoint"])
+    with web_tab:
         url_input = st.text_area(
             "Page addresses, one per line",
             placeholder="https://docs.python.org/3/library/json.html",
@@ -1005,33 +1100,26 @@ def _render_other_sources() -> None:
         ):
             with st.spinner("Reading web pages ..."):
                 found, errors = read_urls(url_input.splitlines(), max_pages=max_pages)
-            _finish_indexing(save_found(found), errors, "sidebar")
-    with drive:
-        configured = Path(
-            os.environ.get(CREDENTIALS_ENV_VAR) or DEFAULT_CREDENTIALS_PATH
-        ).exists()
-        folder_id = st.text_input(
-            "Drive folder ID",
-            placeholder="1AbC...",
-            disabled=not configured,
-            help="The last part of the folder's address. Share the folder with your "
-            "service account first; subfolders are included.",
+            _finish_indexing(save_found(found, errors), errors, "sidebar")
+    with drive_tab:
+        links = st.text_area(
+            "Google Drive links, one per line", height=80,
+            placeholder="https://drive.google.com/file/d/...",
+            help="Files or folders. The document stays in Drive; the app keeps its text and the "
+            f"link. PDFs up to {drive.MAX_PDF_BYTES // 1_000_000} MB, other files up to "
+            f"{drive.MAX_OTHER_BYTES // 1_000_000} MB.",
         )
-        if not configured:
-            st.caption(
-                "Not set up. Save a service-account key at "
-                f"`.streamlit/drive-credentials.json`, or set `{CREDENTIALS_ENV_VAR}`."
-            )
+        address = drive.app_address()
+        st.caption(
+            "In Drive, choose Share, then General access: **Anyone with the link**."
+            + (f" For private files, share them with `{address}` instead." if address else "")
+        )
         if st.button(
-            "Sync Drive folder",
-            icon=":material/folder_open:",
-            disabled=not configured or not folder_id.strip(),
+            "Add from Drive", icon=":material/add_to_drive:", disabled=not links.strip(),
             width="stretch",
         ):
-            with st.spinner("Syncing Drive folder ..."):
-                found, errors = read_drive_folder(folder_id)
-            _finish_indexing(save_found(found), errors, "sidebar")
-    with sharepoint:
+            _run_drive([link for link in links.splitlines() if link.strip()][:20])
+    with sharepoint_tab:
         configured = all(
             os.environ.get(name) or get_secret(name)
             for name in (ENV_TENANT_ID, ENV_CLIENT_ID, ENV_CLIENT_SECRET)
@@ -1055,7 +1143,7 @@ def _render_other_sources() -> None:
         ):
             with st.spinner("Syncing SharePoint folder ..."):
                 found, errors = read_sharepoint_folder(folder_url)
-            _finish_indexing(save_found(found), errors, "sidebar")
+            _finish_indexing(save_found(found, errors), errors, "sidebar")
 
 
 def _switch_chat(chat_id: str = "") -> None:
@@ -1130,10 +1218,23 @@ def _render_file_list(state: AppState, visit: sharing.Visit) -> None:
         ):
             for name in names[:MAX_FILE_ROWS]:
                 with st.container(horizontal=True, vertical_alignment="center", gap="small"):
+                    source = state.sources.get(name, {})
+                    link = source.get("link", "")
+                    label = html.escape(name)
+                    if link.startswith("https://"):
+                        label = (f'<a href="{html.escape(link)}" target="_blank" '
+                                 f'rel="noopener noreferrer" title="Open in Google Drive">'
+                                 f'{label}</a>')
                     st.html(
-                        f'<div class="doc-item"><span>{html.escape(name)}</span>'
+                        f'<div class="doc-item"><span>{label}</span>'
                         f'<span class="doc-count" title="Passages">{counts[name]}</span></div>'
                     )
+                    if link and can(visit.role, "edit") and st.button(
+                        f"Update {plain(name)}", key=f"update_file_{name}",
+                        icon=":material/sync:", type="tertiary",
+                    ):
+                        st.session_state["_update"] = link
+                        st.rerun()
                     if can(visit.role, "edit") and st.button(
                         f"Delete {plain(name)}", key=f"delete_file_{name}",
                         icon=":material/delete:", type="tertiary",
@@ -1145,6 +1246,9 @@ def _render_file_list(state: AppState, visit: sharing.Visit) -> None:
             "Delete all documents", icon=":material/delete:", width="stretch"
         ):
             _clear_dialog(len(counts))
+    limit = page_limit(visit)
+    if limit is not None and can(visit.role, "edit"):
+        st.caption(f"{len(state.chunks):,} of {limit:,} pages used")
     note = sharing.clearing_note(visit.space)
     if note:
         st.caption(note)
@@ -1173,6 +1277,9 @@ def _render_file_filter(state: AppState) -> list[str]:
 def _render_documents_section(state: AppState, visit: sharing.Visit) -> None:
     st.header("Documents", anchor=False)
     show_notices("sidebar")
+    update = st.session_state.pop("_update", None)
+    if update and can(visit.role, "edit"):
+        _run_drive([update])
     if can(visit.role, "edit"):
         if state.chunks:  # with no documents yet, the main page shows the upload box
             _render_upload(state, "sidebar")
@@ -1420,6 +1527,7 @@ def main() -> None:
         sharing.sign_out()  # the account was removed or its password changed
     st.session_state.pop("_backup", None)  # only while its dialog is open
     staying.send_cookie()
+    sharing.warn_admin(visit)
     invitation = st.query_params.get("invite")
     if invitation:
         sharing.render_invitation(visit, invitation)
@@ -1434,6 +1542,8 @@ def main() -> None:
     except Gone:  # deleted while this page was being drawn
         st.session_state["_gate_note"] = "This workspace was deleted."
         sharing.leave()
+    except Full as exc:  # not even a question can be saved
+        st.error(str(exc))
 
 
 def _render_workspace(visit: sharing.Visit) -> None:

@@ -80,9 +80,9 @@ def test_new_version_replaces_the_old_only_when_asked():
     ws = make()
     add(ws, "20 days", name="policy.txt")
     add(ws, "other", name="other.txt")
-    assert add(ws, "25 days", name="policy.txt", replace=["policy.txt"]) == (1, ["policy.txt"])
-    assert add(ws, "25 days", name="policy.txt", replace=["policy.txt"]) == (0, [])
-    assert add(ws, "another office", name="policy.txt") == (1, [])
+    assert add(ws, "25 days", name="policy.txt", replace=["policy.txt"]) == (1, ["policy.txt"], {})
+    assert add(ws, "25 days", name="policy.txt", replace=["policy.txt"]) == (0, [], {})
+    assert add(ws, "another office", name="policy.txt") == (1, [], {})
     assert sorted(c.text for c in docs(ws)) == ["25 days", "another office", "other"]
 
 
@@ -96,8 +96,8 @@ def test_two_files_with_one_name_in_one_upload_are_both_kept():
 def test_web_pages_are_not_added_twice():
     ws = make()
     page = Chunk("text", "Title", 1, url="http://e.com/a")
-    assert storage.add_passages(ws, [page, page], "ada") == 1
-    assert storage.add_passages(ws, [page], "ada") == 0
+    assert storage.add_passages(ws, [page, page], "ada") == (1, {})
+    assert storage.add_passages(ws, [page], "ada") == (0, {})
 
 
 def test_documents_are_kept_in_memory_once_and_refreshed():
@@ -554,3 +554,119 @@ def test_old_copies_are_deleted_only_on_request():
     assert storage.delete_old_copies() == 1 and storage.old_copies() == []
     assert Path("rag_stores/old/note.txt").exists()  # not ours to delete
     assert len(docs(ws)) == 2
+
+
+# --- how full the server is --------------------------------------------------
+
+def test_page_limit_refuses_whole_files():
+    ws = make()
+    read = [(name, [Chunk(f"{name} {n}", name, n) for n in range(pages)])
+            for name, pages in (("big", 6), ("small", 4), ("one", 1))]
+    assert storage.add_files(ws, read, "ada", limit=5) == (5, [], {"big": 6})
+    assert {c.filename for c in docs(ws)} == {"small", "one"}
+    assert add(ws, "more", name="late", limit=5) == (0, [], {"late": 1})
+    web = [Chunk(f"page {n}", "site", n, url="http://e.com") for n in range(3)]
+    assert storage.add_passages(ws, web, "ada", limit=6) == (0, {"site": 3})
+    assert storage.add_passages(ws, web, "ada", limit=8) == (3, {})
+
+
+def test_replacing_counts_the_room_of_the_old_version():
+    ws = make()
+    add(ws, "1", "2", "3", name="a.txt")
+    assert add(ws, "4", "5", "6", "7", name="a.txt", replace=["a.txt"], limit=4) == (
+        4, ["a.txt"], {})
+    assert add(ws, *"abcde", name="a.txt", replace=["a.txt"], limit=4) == (0, [], {"a.txt": 5})
+    assert [c.text for c in docs(ws)] == ["4", "5", "6", "7"]  # the old version stays
+
+
+def test_two_people_cannot_pass_the_limit_together():
+    ws = make()
+    results = []
+    people = [threading.Thread(target=lambda n=n: results.append(
+        add(ws, *[f"{n}-{i}" for i in range(4)], name=f"{n}.txt", limit=10))) for n in range(8)]
+    [p.start() for p in people]
+    [p.join() for p in people]
+    assert len(docs(ws)) == 8 and sorted(r[0] for r in results) == [0] * 6 + [4, 4]
+
+
+def test_a_full_server_keeps_what_it_has(monkeypatch):
+    ws = make()
+    add(ws, "kept")
+    with storage._reading() as db:
+        used = storage._used_bytes(db)
+    monkeypatch.setenv("STORAGE_LIMIT_MB", str((used + 50_000) * 3 / 1e6))
+    with pytest.raises(storage.Full):
+        add(ws, *["x" * 2000 + str(n) for n in range(100)], name="huge.txt")
+    assert [c.text for c in docs(ws)] == ["kept"]
+    assert not any("huge" in text for _a, _b, text in storage.events(ws))
+    ask(ws, "c", "questions still work")
+    add(ws, "small", name="b.txt")
+
+
+def test_disk_full_is_explained(monkeypatch):
+    ws = make()
+
+    def fail(*_args):
+        raise storage.sqlite3.OperationalError("database or disk is full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "_add_passages", fail)
+        with pytest.raises(storage.Full, match="storage is full"):
+            add(ws, "text")
+    assert docs(ws) == []
+    add(ws, "works again")
+
+
+def test_deleted_space_is_free_again():
+    ws = make()
+    add(ws, *["x" * 2000 + str(n) for n in range(300)], name="huge.txt")
+    full = storage.usage().used
+    storage.remove_file(ws, "huge.txt", "ada")
+    assert storage.usage().used < full / 3
+
+
+def test_usage_and_warnings(monkeypatch, tmp_path):
+    monkeypatch.setenv("STORAGE_LIMIT_MB", "500")
+    assert storage.capacity() == pytest.approx(500e6 / 3)
+    monkeypatch.setattr(storage, "CGROUP", tmp_path / "none")
+    assert storage.memory() is None and storage.usage().warning == ""
+    group = tmp_path / "group"
+    group.mkdir()
+    (group / "memory.max").write_text("512000000\n")
+    (group / "memory.stat").write_text("anon 400000000\nfile 90000000\n")
+    monkeypatch.setattr(storage, "CGROUP", group)
+    assert storage.memory() == (400e6, 512e6) and "Memory is 78% full" in storage.usage().warning
+    (group / "memory.max").write_text("max\n")
+    assert storage.memory() is None
+    assert "Storage is 70% full" in storage.Usage(70, 100, None).warning
+    assert storage.Usage(69, 100, None).warning == ""
+
+
+def test_limits_and_largest():
+    big, small = make("Big"), make("Small", "ben")
+    add(big, "1", "2", "3")
+    add(small, "1")
+    assert storage.page_limit(big) == storage.PAGE_LIMIT == 2000
+    storage.set_default_page_limit(500)
+    storage.set_page_limit(big, 9000)
+    assert (storage.page_limit(big), storage.page_limit(small)) == (9000, 500)
+    assert [(s.workspace, s.owner, s.pages, s.limit) for s in storage.largest_workspaces()] == [
+        (big, "ada", 3, 9000), (small, "ben", 1, 500)]
+    storage.set_page_limit(big, None)
+    assert storage.page_limit(big) == 500
+
+
+def test_idle_workspaces_leave_memory(monkeypatch):
+    spaces = [make(str(n)) for n in range(4)]
+    for ws in spaces:
+        add(ws, *[f"some words about topic {n}" for n in range(50)])
+        docs(ws)
+    size = storage._libraries[spaces[-1]][1].size
+    assert size > 50 * 500 and len(storage._libraries) == 4
+    monkeypatch.setattr(storage, "LIBRARY_MEMORY", size * 2.5)
+    add(spaces[0], "changed", name="new.txt")
+    docs(spaces[0])
+    assert list(storage._libraries) == [spaces[3], spaces[0]]  # the most recently used
+    monkeypatch.setattr(storage, "LIBRARY_MEMORY", 1)
+    docs(spaces[1])
+    assert list(storage._libraries) == [spaces[1]]  # never the one in use

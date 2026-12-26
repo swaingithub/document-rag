@@ -213,10 +213,10 @@ def langchain_kind(provider: str = "") -> str | None:
 
 
 def _build_langchain_chat(kind: str, api_key: str, model: str):
-    # Bounded calls: default SDK retries (6x) with backoff plus unbounded
-    # thinking on Gemini 3.x can silently eat many minutes before the
-    # first visible token. Cap both; grounded extraction needs little
-    # reasoning, so ask Gemini for minimal thinking.
+    # Bounded calls: default SDK retries (6x) with backoff on throttling
+    # can silently eat many minutes before the first visible token, so
+    # cap timeout/retries. (Do not set reasoning_effort: gemini-3.8-flash
+    # rejects thinking level MINIMAL with INVALID_ARGUMENT.)
     try:
         if kind == "anthropic":
             from langchain_anthropic import ChatAnthropic
@@ -228,15 +228,10 @@ def _build_langchain_chat(kind: str, api_key: str, model: str):
         if kind == "google":
             from langchain_google_genai import ChatGoogleGenerativeAI
 
-            kwargs = dict(
+            return ChatGoogleGenerativeAI(
                 model=model, google_api_key=api_key, temperature=0.0,
                 max_output_tokens=MAX_ANSWER_TOKENS, timeout=90.0, max_retries=1,
             )
-            try:
-                return ChatGoogleGenerativeAI(**kwargs, reasoning_effort="minimal")
-            except Exception:
-                # Older langchain-google-genai without reasoning_effort.
-                return ChatGoogleGenerativeAI(**kwargs)
     except ImportError as exc:
         raise RuntimeError(LANGCHAIN_INSTALL_HINT) from exc
     raise ValueError(f"Unknown LangChain provider kind: {kind!r}")

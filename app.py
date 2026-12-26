@@ -30,7 +30,6 @@ import numpy as np
 import streamlit as st
 from docx import Document
 from openpyxl import load_workbook
-from pypdf import PdfReader
 
 from auth import can, login_required
 from drive import CREDENTIALS_ENV_VAR, DEFAULT_CREDENTIALS_PATH, build_service, fetch_file, iter_folder_files
@@ -39,6 +38,7 @@ from sharepoint import build_client as build_sharepoint_client
 from sharepoint import fetch_file as fetch_sharepoint_file
 from sharepoint import iter_folder_files as iter_sharepoint_files
 from sharepoint import resolve_folder as resolve_sharepoint_folder
+from language import script_name, split_long_words
 from llm import (
     MISSING_KEY_ERROR,
     PROVIDERS,
@@ -49,6 +49,7 @@ from llm import (
     embed_texts,
     explain_error,
     generate_answer,
+    other_language,
     plan_query,
     resolve_api_key,
     rewrite_question,
@@ -56,6 +57,7 @@ from llm import (
     server_key_allowed,
     warm_up,
 )
+from pdf import old_font_problem, read_pdf
 from retrieval import (
     BM25Index,
     Chunk,
@@ -298,17 +300,19 @@ def _pdf_pages_with_ocr(
     ]
 
 
+def _word_fonts(document) -> list[str]:
+    try:
+        return sorted(set(re.findall(r'w:ascii="([^"]+)"', document.element.xml)))
+    except AttributeError:
+        return []
+
+
 def extract_pages(filename: str, data: bytes) -> list[tuple[int, str]]:
     """Return (page_number, text) pairs for PDF/DOCX/TXT/spreadsheet/image files."""
     suffix = Path(filename).suffix.lower()
 
     if suffix == ".pdf":
-        reader = PdfReader(io.BytesIO(data))
-        pages = [
-            (page_number, page.extract_text() or "")
-            for page_number, page in enumerate(reader.pages, start=1)
-        ]
-        return _pdf_pages_with_ocr(data, pages)
+        return _pdf_pages_with_ocr(data, read_pdf(data))
 
     if suffix in (".png", ".jpg", ".jpeg", ".webp"):
         if not _ocr_available():
@@ -328,7 +332,11 @@ def extract_pages(filename: str, data: bytes) -> list[tuple[int, str]]:
                 cells = [cell.text.strip() for cell in row.cells]
                 if any(cells):
                     parts.append(" | ".join(cells))
-        return [(1, "\n".join(parts))]
+        text = "\n".join(parts)
+        problem = old_font_problem(_word_fonts(document), text)
+        if problem:
+            raise ValueError(problem)
+        return [(1, text)]
 
     if suffix == ".txt":
         return [(1, data.decode("utf-8", errors="replace"))]
@@ -384,11 +392,11 @@ def chunk_pages(
 ) -> list[Chunk]:
     chunks: list[Chunk] = []
     for page_number, text in pages:
-        words = text.split()
+        words = split_long_words(text)
         if not words:
             continue
         for idx, piece in enumerate(chunk_words(words, size, overlap)):
-            body = " ".join(piece).strip()
+            body = "".join(piece).strip()
             if body:
                 chunks.append(
                     Chunk(text=body, filename=filename, page=page_number, chunk_id=idx)
@@ -1578,7 +1586,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
                 rewrite_t0 = time.time()
                 rewrite = rewrite_question(
                     question, earlier, effective_key, model, base_url,
-                    deny_training=privacy_deny, provider=provider,
+                    deny_training=privacy_deny, provider=provider, scripts=docs.index.scripts,
                 )
                 rewrite_ms = (time.time() - rewrite_t0) * 1000
             standalone_query = rewrite["standalone_query"]
@@ -1664,7 +1672,15 @@ def _render_workspace(visit: sharing.Visit) -> None:
                             )
                     except Exception:
                         pass
-                retrieved = rerank(standalone_query, fused)
+                # Across languages only the translated words can be in the text.
+                translated = other_language(question, docs.index.scripts)
+                retrieved = rerank(
+                    " ".join(query_variants) if translated else standalone_query, fused
+                )
+                if translated and not retrieved:
+                    languages = ", ".join(script_name(s) for s in docs.index.scripts)
+                    switch_note = (f"Nothing matched. The documents use: {languages}. "
+                                   "Asking in that language may find more.")
                 latency_ms = (time.time() - t0) * 1000
 
                 results_for_llm = sorted(

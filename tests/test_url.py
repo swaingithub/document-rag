@@ -1,10 +1,8 @@
 import http.server
 import threading
-from contextlib import nullcontext
 from functools import partial
 
 import app
-from storage import AppState
 
 
 def test_ssrf_guard():
@@ -29,7 +27,7 @@ def test_html_parser_extracts_sections_and_links():
     assert "next.html" in parser.links
 
 
-def test_local_crawl(tmp_path, monkeypatch):
+def test_local_crawl(tmp_path):
     (tmp_path / "index.html").write_text(
         "<html><head><title>Index</title></head><body>"
         "<h1>Intro</h1><p>Welcome to the Adam optimizer documentation page.</p>"
@@ -50,10 +48,8 @@ def test_local_crawl(tmp_path, monkeypatch):
     )
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    state = AppState()
-    monkeypatch.setattr(app, "editing", lambda: nullcontext(state))
     try:
-        added, errors = app.index_urls(
+        found, errors = app.read_urls(
             [f"http://127.0.0.1:{server.server_address[1]}/index.html"],
             max_pages=5,
             allow_private=True,
@@ -61,8 +57,7 @@ def test_local_crawl(tmp_path, monkeypatch):
     finally:
         server.shutdown()
 
-    assert added > 0
     assert not errors
-    urls = {chunk.url for chunk in state.chunks}
+    urls = {chunk.url for chunk in found}
     assert any(url.endswith("/index.html") for url in urls)
     assert any(url.endswith("/guide.html") for url in urls)

@@ -4,11 +4,12 @@ import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
 import pytest
 
+import helpers
 import llm
+import storage
 from llm import LLMError, check_connection, generate_answer, rewrite_question, stream_answer
 from retrieval import BM25Index, Chunk
 
@@ -260,34 +261,23 @@ def test_plan_query_with_history():
 # --- whole app ---------------------------------------------------------------
 
 @pytest.fixture
-def run_app(server, tmp_path, monkeypatch):
-    from streamlit.testing.v1 import AppTest
-
-    import storage
-    from storage import AppState, save_state
-
-    root = Path(__file__).resolve().parents[1]
-    monkeypatch.chdir(tmp_path)
+def run_app(server, monkeypatch):
     monkeypatch.setenv("MOCK_API_KEY", "key")
-    store = tmp_path / "store.json"
-    chunks = [Chunk("json dumps converts python objects into text strings", "guide.txt", 1)]
-    save_state(AppState(chunks=chunks, index=BM25Index.build(chunks)), path=store)
+    ws, token = helpers.space(docs=False)
+    helpers.add_file(ws, "guide.txt", "json dumps converts python objects into text strings")
 
     def start(model):
-        app = AppTest.from_file(str(root / "app.py"), default_timeout=30)
-        app.session_state["workspace_token"] = "0" * storage.WORKSPACE_TOKEN_CHARS
-        app.session_state["workspace_path"] = str(store)
-        app.run()
-        next(b for b in app.selectbox if b.label == "Provider").select("Mock").run()
-        next(t for t in app.text_input if t.label == "Model").set_value(model).run()
+        app = helpers.with_token(ws, token)
+        helpers.field(app.selectbox, "Provider").select("Mock").run()
+        helpers.field(app.text_input, "Model").set_value(model).run()
         return app
 
-    start.store = store
+    start.store = ws
     return start
 
 
-def last_message(store):
-    return json.loads(store.read_text())["messages"][-1]
+def last_message(ws):
+    return storage.messages(ws, storage.chats(ws)[0].id)[-1]
 
 
 def test_app_recovers_from_a_retired_model(run_app):
@@ -296,7 +286,6 @@ def test_app_recovers_from_a_retired_model(run_app):
     assert not app.exception
     assert last_message(run_app.store)["content"] == "Hello world"
     assert any("Answered by good" in c.value for c in app.caption)
-    assert run_app.store.stat().st_mode & 0o077 == 0
 
 
 def test_app_shows_a_clear_error_for_a_bad_key(run_app):

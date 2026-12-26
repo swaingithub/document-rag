@@ -12,3 +12,4 @@ rag_store*
 *.env
 rag_app.log
 .pytest_cache
+.streamlit/*.key

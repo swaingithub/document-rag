@@ -25,7 +25,8 @@ One service, built from the `Dockerfile`, with one volume.
 2. Create a project and an empty service.
 3. Attach a volume at `/app/rag_stores`. Without it, every restart deletes the workspaces.
 4. Set the service variables:
-   - `APP_USERS`: the account lines, one per line
+   - `DATA_KEY`: the key for the saved documents. Make it once with `python -c "import storage; print(storage.new_data_key())"` and keep a copy in a password manager. Without it the documents can't be read again
+   - `APP_USERS`: the account lines, one per line. One admin is enough: invite the others in the app
    - `RAILWAY_RUN_UID` = `0`: Railway volumes belong to root, so the app can't save otherwise
    - `PORT` = `8501`
 5. Set the health check path to `/_stcore/health`.
@@ -38,12 +39,14 @@ Run one copy only: a volume can't be shared by several. A new deploy stops the a
 See the README.
 
 ## State recovery
-- Each workspace is one file in `rag_stores/`, named by a hash of its token. A lost token can't be recovered from it.
-- The original documents are not stored, only their text.
-- Back up the folder:
+- Everything is in `rag_stores/docuask.db`, encrypted with `DATA_KEY`. You need both to restore.
+- Only the text of documents is stored, not the original files.
+- Make a copy while the app runs:
   ```bash
-  cp -R rag_stores rag_stores.backup
+  sqlite3 rag_stores/docuask.db ".backup 'docuask-backup.db'"
   ```
+- A backup still holds what has been cleared since. Delete old backups too.
+- Files in `rag_stores/old` are from before the database and are not encrypted.
 
 ## Troubleshooting
 - **Port already in use**:

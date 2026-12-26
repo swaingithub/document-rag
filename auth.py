@@ -1,17 +1,16 @@
-"""Optional local user accounts and role permissions (stdlib only).
+"""Accounts, passwords and roles (stdlib only).
 
-Accounts come from ``.streamlit/users.toml`` (see ``users.toml.example``) and
-the ``APP_USERS`` environment variable, one ``name:role:password_hash`` per
-line. With no accounts there is no sign-in, unless ``REQUIRE_LOGIN=1`` is set:
-then the app stays closed. People open a workspace with its token and may ask
-questions as a guest; the app asks them to sign in when they want to do more.
-Roles decide what they may do then (create / index / embed / clear).
+Accounts come from invitations accepted in the app (see storage.py), the
+``APP_USERS`` environment variable, one ``name:role:password_hash`` per line,
+and ``.streamlit/users.toml``. With no accounts there is no sign-in, unless
+``REQUIRE_LOGIN=1`` is set: then the app stays closed.
 
-Make an account with ``python auth.py``. Passwords are hashed with
-PBKDF2-HMAC-SHA256.
+An account's own role (admin / member / viewer) only decides whether it may
+create workspaces. What a person may do inside a workspace is that workspace's
+decision: owner, editor or viewer, or guest for someone who opened it with the
+token and isn't on its list.
 
-This is a small local/LAN login, not an identity platform: serve it only
-behind HTTPS (or a trusted proxy/VPN) when it leaves your machine.
+Passwords are hashed with PBKDF2-HMAC-SHA256.
 """
 
 from __future__ import annotations
@@ -20,6 +19,7 @@ import hashlib
 import hmac
 import math
 import os
+import re
 import secrets
 import threading
 import time
@@ -33,15 +33,14 @@ except ModuleNotFoundError:  # Python < 3.11
 
 USERS_PATH = Path(__file__).parent / ".streamlit" / "users.toml"
 ROLES = ("admin", "member", "viewer")
-GUEST = "guest"  # not signed in, on a server that has accounts
+MIN_PASSWORD = 12
+OWNER, EDITOR, VIEWER, GUEST = "owner", "editor", "viewer", "guest"
 
-# action -> roles allowed besides the no-auth local mode (role is None)
+# What each role may do in a workspace. No role means no access.
 _PERMISSIONS: dict[str, tuple[str, ...]] = {
-    "ask": (*ROLES, GUEST),
-    "create": ("admin", "member"),  # a new workspace
-    "index": ("admin", "member"),
-    "embed": ("admin", "member"),
-    "clear": ("admin",),
+    "ask": (OWNER, EDITOR, VIEWER, GUEST),
+    "edit": (OWNER, EDITOR),  # documents and chats
+    "manage": (OWNER,),  # people, clearing, the workspace itself
 }
 
 
@@ -50,6 +49,21 @@ class User:
     username: str
     password_hash: str
     role: str = "member"
+
+
+def user_key(name: str) -> str:
+    """How a username is compared: "Ada " and "ada" are the same person."""
+    return (name or "").strip().casefold()
+
+
+def username_problem(name: str) -> str | None:
+    if re.fullmatch(r"[\w@.+-]{2,40}", name):
+        return None
+    return "Use 2 to 40 letters, numbers or . _ - + @ in the username, without spaces."
+
+
+def password_problem(password: str) -> str | None:
+    return None if len(password) >= MIN_PASSWORD else f"Use at least {MIN_PASSWORD} characters."
 
 
 def hash_password(password: str, iterations: int = 600_000) -> str:
@@ -94,7 +108,7 @@ def _entries_from_env() -> list[dict]:
 
 
 def load_users(path: Path = USERS_PATH) -> dict[str, User]:
-    """Every account; {} means none are set up. Malformed settings raise."""
+    """Accounts from the settings, by ``user_key``. Malformed settings raise."""
     entries = _entries_from_env()
     if path.exists():
         with path.open("rb") as handle:
@@ -113,9 +127,9 @@ def load_users(path: Path = USERS_PATH) -> dict[str, User]:
                 f"Invalid role {role!r} for user {username!r}: "
                 f"use one of {', '.join(ROLES)}."
             )
-        if username in users:
+        if user_key(username) in users:
             raise ValueError(f"Duplicate username {username!r}.")
-        users[username] = User(username, password_hash, role)
+        users[user_key(username)] = User(username, password_hash, role)
     return users
 
 
@@ -124,7 +138,7 @@ _NO_USER_HASH = f"pbkdf2_sha256$600000${'00' * 16}${'00' * 32}"
 
 
 def authenticate(users: dict[str, User], username: str, password: str) -> User | None:
-    user = users.get((username or "").strip())
+    user = users.get(user_key(username))
     matches = verify_password(password, user.password_hash if user else _NO_USER_HASH)
     return user if user and matches else None
 
@@ -143,7 +157,7 @@ class TooManyAttempts(Exception):
 
 def sign_in(users: dict[str, User], username: str, password: str) -> User | None:
     """``authenticate`` with a limit on wrong passwords, shared by all visitors."""
-    name, now = (username or "").strip()[:100], time.monotonic()
+    name, now = user_key(username)[:100], time.monotonic()
     with _attempts_lock:
         for key in [k for k, times in _attempts.items() if now - times[-1] >= ATTEMPT_WINDOW]:
             del _attempts[key]
@@ -160,10 +174,11 @@ def sign_in(users: dict[str, User], username: str, password: str) -> User | None
 
 
 def can(role: str | None, action: str) -> bool:
-    """role=None means auth is disabled (trusted local mode): allow all."""
-    if role is None:
-        return action in _PERMISSIONS
     return role in _PERMISSIONS.get(action, ())
+
+
+def may_create(user: User) -> bool:
+    return user.role in ("admin", "member")
 
 
 def ask_account() -> str:
@@ -181,9 +196,9 @@ def ask_account() -> str:
             break
         print(f"  Type one of: {', '.join(ROLES)}.")
     while True:
-        password = getpass.getpass("Password (at least 12 characters, hidden while you type): ")
-        if len(password) < 12:
-            print(f"  That was {len(password)} characters. Use at least 12.")
+        password = getpass.getpass(f"Password (at least {MIN_PASSWORD} characters, hidden while you type): ")
+        if len(password) < MIN_PASSWORD:
+            print(f"  That was {len(password)} characters. Use at least {MIN_PASSWORD}.")
         elif getpass.getpass("Same password again: ") != password:
             print("  The two passwords didn't match. Try again.")
         else:

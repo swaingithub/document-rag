@@ -14,3 +14,4 @@ rag_app.log
 .ipynb_checkpoints
 .pytest_cache/
 railway-target.json
+.streamlit/*.key

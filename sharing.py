@@ -1,0 +1,691 @@
+"""Who is here and what they may do: opening, sharing and settings screens."""
+
+from __future__ import annotations
+
+import html
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+import streamlit as st
+
+import storage
+from auth import (
+    EDITOR, GUEST, OWNER, VIEWER, TooManyAttempts, User, can, hash_password, load_users,
+    login_required, may_create, password_problem, sign_in, user_key, username_problem,
+)
+from storage import StorageError, Workspace
+from ui import confirm, dialog, format_token, notify, plain, render_brand, render_welcome
+
+
+# ---------------------------------------------------------------------------
+# The visit: worked out again from the database on every use, never remembered
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Visit:
+    user: User | None = None  # signed in
+    space: Workspace | None = None
+    role: str | None = None  # in this workspace; None means no access
+    accounts: bool = False  # whether this app uses accounts at all
+
+    @property
+    def name(self) -> str:
+        """Shown next to questions and in the history."""
+        if self.user:
+            return self.user.username
+        typed = storage.clean_name(st.session_state.get("display_name", ""), 30)
+        if not self.accounts:
+            return typed
+        return f"{typed} (guest)" if typed else "Guest"
+
+    @property
+    def key(self) -> str:
+        return user_key(self.user.username) if self.user else ""
+
+
+def all_accounts() -> dict[str, User]:
+    return {**storage.accounts(), **load_users()}  # the settings win
+
+
+def _proof(user: User) -> str:
+    """Changes with the password, which signs the other windows out."""
+    return user.password_hash[-16:]
+
+
+def current_visit() -> Visit:
+    accounts = all_accounts()
+    visit = Visit(accounts=bool(accounts) or login_required())
+    signed_in = st.session_state.get("auth_user")
+    if signed_in:
+        user = accounts.get(user_key(signed_in["username"]))
+        if user and _proof(user) == signed_in["proof"]:
+            visit.user = user
+    if not st.session_state.get("workspace_id"):
+        return visit
+    visit.space = space = storage.workspace(st.session_state["workspace_id"])
+    if space is None:
+        return visit
+    token = st.session_state.get("workspace_token")
+    has_token = bool(token) and storage.hash_token(token) == space.token_hash
+    if not visit.accounts:
+        visit.role = OWNER if has_token else None
+        return visit
+    if visit.user:
+        visit.role = storage.role_of(space.id, visit.user.username)
+    if visit.role is None and has_token and space.link_on:
+        visit.role = GUEST
+    return visit
+
+
+def allowed(action: str) -> Visit | None:
+    """The visit when it may do this right now, else None after saying so.
+
+    Call it where the change happens: rights can be taken away while a window
+    is open or a file is being read.
+    """
+    visit = current_visit()
+    if visit.space is not None and can(visit.role, action):
+        return visit
+    st.error("You no longer have the right to do this. Refresh the page.")
+    return None
+
+
+def remember_user(user: User) -> None:
+    st.session_state["auth_user"] = {"username": user.username, "proof": _proof(user)}
+
+
+def sign_out() -> None:
+    # Forget everything: someone else may sign in from this window next.
+    st.session_state.clear()
+    st.rerun()
+
+
+def enter(workspace_id: str, token: str = "") -> None:
+    st.session_state["workspace_id"] = workspace_id
+    st.session_state["workspace_token"] = token
+    st.session_state.pop("chat_id", None)
+    st.rerun()
+
+
+def leave() -> None:
+    for key in ("workspace_id", "workspace_token", "chat_id", "_new_token"):
+        st.session_state.pop(key, None)
+    st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# Who is online (kept in memory: the app runs as one process)
+# ---------------------------------------------------------------------------
+
+_online: dict[str, dict[str, tuple[str, float]]] = {}
+_online_lock = threading.Lock()
+ONLINE_SECONDS = 15.0
+
+
+def check_in(workspace_id: str, visitor: str, name: str) -> list[str]:
+    """Note that a window is open; returns the names in the other windows."""
+    moment = time.monotonic()
+    with _online_lock:
+        here = _online.setdefault(workspace_id, {})
+        here[visitor] = (name, moment)
+        for other in [v for v, (_n, seen) in here.items() if moment - seen > ONLINE_SECONDS]:
+            del here[other]
+        return sorted(name for v, (name, _seen) in here.items() if v != visitor)
+
+
+def _online_line(others: list[str], me: str) -> str:
+    counts: dict[str, int] = {}
+    for name in others:
+        if name != me or me in ("", "Guest"):
+            counts[name] = counts.get(name, 0) + 1
+    if not counts:
+        return "Only you are here now"
+    names = []
+    for name, number in counts.items():
+        if name in ("", "Guest"):
+            word = "guest" if name else "other window"
+            names.append(f"{number} {word}{'' if number == 1 else 's'}")
+        else:
+            names.append(name)
+    more = len(names) - 4
+    return "Here now: you, " + ", ".join(names[:4]) + (f" and {more} more" if more > 0 else "")
+
+
+LIST_SECONDS = 15.0
+
+
+@st.fragment(run_every=3)
+def live(workspace_id: str, chat_id: str, seen: tuple, drawn: float, name: str) -> None:
+    """Show who is here, and redraw the page when someone changed something.
+
+    ``seen`` is the signal this page was drawn with. Other people's new chats
+    can wait a little: redrawing every window for each of them would slow a
+    busy workspace down.
+    """
+    others = check_in(workspace_id, st.session_state["visitor"], name)
+    st.html(f'<div class="online"><span></span>{html.escape(_online_line(others, name))}</div>')
+    current = storage.signal(workspace_id, chat_id)
+    if not st.session_state.get("_dialog_open") and _should_redraw(current, seen, drawn):
+        st.rerun(scope="app")
+
+
+def _should_redraw(current: tuple | None, seen: tuple, drawn: float) -> bool:
+    if current is None or current[:2] != seen[:2]:
+        return True
+    return current != seen and time.monotonic() - drawn > LIST_SECONDS
+
+
+def when(moment: float, pattern: str = "%d %b, %H:%M") -> str:
+    """A time as the visitor's own clock shows it."""
+    try:
+        zone = ZoneInfo(st.context.timezone)
+    except Exception:
+        zone = None
+    return datetime.fromtimestamp(moment, zone).strftime(pattern).lstrip("0")
+
+
+def day(moment: float) -> str:
+    return when(moment, "%d %B %Y")
+
+
+# ---------------------------------------------------------------------------
+# Signing in and opening a workspace
+# ---------------------------------------------------------------------------
+
+def _check_password(username: str, password: str) -> User | None:
+    """The user, or None after showing what is wrong."""
+    try:
+        user = sign_in(all_accounts(), username, password)
+    except TooManyAttempts as exc:
+        st.error(f"Too many tries. Wait {exc.minutes} "
+                 f"minute{'' if exc.minutes == 1 else 's'}, then try again.")
+        return None
+    if user is None:
+        st.error("Wrong username or password.")
+    return user
+
+
+def _sign_in_form() -> User | None:
+    with st.form("login_form", border=False):
+        username = st.text_input("Username", autocomplete="username")
+        password = st.text_input("Password", type="password", autocomplete="current-password")
+        submitted = st.form_submit_button("Sign in", type="primary", width="stretch")
+    return _check_password(username, password) if submitted else None
+
+
+def _new_account_form(role: str, action: str) -> User | None:
+    """A checked new account, not saved yet."""
+    with st.form("account_form", border=False):
+        username = st.text_input("Choose a username", autocomplete="username").strip()
+        password = st.text_input(
+            "Choose a password", type="password", autocomplete="new-password",
+            help="At least 12 characters. A few unrelated words work well.",
+        )
+        again = st.text_input("Same password again", type="password", autocomplete="new-password")
+        submitted = st.form_submit_button(action, type="primary", width="stretch")
+    if not submitted:
+        return None
+    problem = username_problem(username) or password_problem(password)
+    if not problem and password != again:
+        problem = "The two passwords are different."
+    if not problem and user_key(username) in all_accounts():
+        problem = "This username is taken. Choose another one."
+    if problem:
+        st.error(problem)
+        return None
+    return User(username, hash_password(password), role)
+
+
+@dialog("Sign in")
+def sign_in_dialog(reason: str, then: str = "") -> None:
+    """Sign in without leaving the page. ``then`` is what to go on with."""
+    st.write(reason)
+    user = _sign_in_form()
+    if user:
+        remember_user(user)
+        st.session_state["_after_sign_in"] = then
+        st.rerun()
+
+
+def _open_with_token(visit: Visit, entered: str) -> None:
+    try:
+        token = storage.normalize_workspace_token(entered)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    space = storage.find_by_token(token)
+    if space is None:
+        st.error("No workspace has this token. Check that you copied all of it.")
+        return
+    if not space.token:
+        storage.remember_token(space.id, token)
+    if visit.user and may_create(visit.user):
+        # Imported workspaces have no owner yet.
+        storage.claim(space.id, visit.user.username, as_owner=visit.user.role == "admin")
+    member = visit.user and storage.role_of(space.id, visit.user.username)
+    if visit.accounts and not space.link_on and not member:
+        st.error("This workspace is only for invited people. Ask its owner for an invitation.")
+        return
+    enter(space.id, token)
+
+
+@dialog("New workspace")
+def _create_dialog() -> None:
+    with st.form("create_form", border=False):
+        name = st.text_input("Name", placeholder="For example: Sales team", max_chars=60)
+        st.caption(f"Chats and documents clear {storage.DEFAULT_DAYS} days after they were last "
+                   "used. You can change that in Settings.")
+        submitted = st.form_submit_button("Create workspace", type="primary", width="stretch")
+    if not submitted:
+        return
+    visit = current_visit()
+    if visit.accounts and not (visit.user and may_create(visit.user)):
+        st.error("Your account can't create workspaces.")
+        return
+    workspace_id, token = storage.create_workspace(name, visit.key)
+    if not visit.accounts:
+        st.session_state["_new_token"] = True
+    enter(workspace_id, token)
+
+
+def render_gate(visit: Visit) -> None:
+    """The first page: open or create a workspace."""
+    with st.container(key="gate"):
+        render_brand()
+        render_welcome(
+            "Open your workspace",
+            "Ask questions about your documents and get answers with page references."
+            + ("" if visit.user else " No account needed."),
+        )
+        gone = st.session_state.pop("_gate_note", None)
+        if gone:
+            st.warning(gone)
+        mine = storage.my_workspaces(visit.user.username) if visit.user else []
+        if mine:
+            st.subheader("Your workspaces", anchor=False)
+            with st.container(key="my_workspaces"):
+                for workspace_id, name, role in mine:
+                    if st.button(f"{plain(name)} · {role}", key=f"open_space_{workspace_id}",
+                                 icon=":material/folder:", width="stretch"):
+                        enter(workspace_id)
+        with st.form("token_form"):
+            entered = st.text_input(
+                "Workspace token", type="password",
+                help="The 20-character token you were given. Dashes and spaces are ignored.",
+            )
+            submitted = st.form_submit_button(
+                "Open workspace", type="secondary" if mine else "primary", width="stretch"
+            )
+        if submitted:
+            _open_with_token(visit, entered)
+        create = st.session_state.pop("_after_sign_in", "") == "create"
+        no_right = visit.user is not None and not may_create(visit.user)
+        if not no_right and st.button(
+            "Create a new workspace", icon=":material/add:", width="stretch"
+        ):
+            create = True
+        if create and no_right:
+            st.warning("Your account can't create workspaces. Ask an admin.")
+        elif create and visit.accounts and not visit.user:
+            sign_in_dialog("You need an account to create a workspace.", then="create")
+        elif create:
+            _create_dialog()
+        if visit.user:
+            _account_row(visit)
+        elif visit.accounts and st.button(
+            "Sign in to see your workspaces", icon=":material/login:", width="stretch"
+        ):
+            sign_in_dialog("Sign in to see the workspaces you were invited to.")
+        if not visit.accounts:
+            st.caption("Anyone with a workspace's token can read and change its documents, "
+                       "so treat it like a password.")
+
+
+def _account_row(visit: Visit) -> None:
+    st.caption(f"Signed in as {plain(visit.user.username)}")
+    if st.button("Change password", icon=":material/key:", width="stretch"):
+        _password_dialog()
+    if st.button("Sign out", icon=":material/logout:", width="stretch"):
+        sign_out()
+
+
+@dialog("Change password")
+def _password_dialog() -> None:
+    visit = current_visit()
+    if visit.user is None:
+        st.error("Sign in again first.")
+        return
+    if visit.key in load_users():
+        st.info("This account is kept in the server's settings. "
+                "Change its password there with `online_account.py`.")
+        return
+    with st.form("password_form", border=False):
+        old = st.text_input("Current password", type="password", autocomplete="current-password")
+        new = st.text_input("New password", type="password", autocomplete="new-password",
+                            help="At least 12 characters.")
+        again = st.text_input("New password again", type="password", autocomplete="new-password")
+        submitted = st.form_submit_button("Change password", type="primary", width="stretch")
+    if not submitted:
+        return
+    if new != again or password_problem(new):
+        st.error(password_problem(new) or "The two new passwords are different.")
+        return
+    if _check_password(visit.user.username, old):
+        user = User(visit.user.username, hash_password(new), visit.user.role)
+        storage.save_account(user, new=False)
+        remember_user(user)
+        notify("Password changed. Other windows were signed out.")
+        st.rerun()
+
+
+def render_invitation(visit: Visit, code: str) -> None:
+    """The page an invitation link opens."""
+    def join(new_account: User | None = None) -> None:
+        user = new_account or current_visit().user
+        try:
+            workspace_id = storage.accept_invite(code, user.username, new_account)
+        except StorageError as exc:
+            st.error(str(exc))
+            return
+        if new_account:
+            remember_user(all_accounts()[user_key(user.username)])
+        st.query_params.clear()
+        enter(workspace_id)
+
+    with st.container(key="gate"):
+        render_brand()
+        invite = storage.find_invite(code)
+        if invite is None:
+            render_welcome("This invitation doesn't work any more",
+                           "It was used, cancelled, or is older than "
+                           f"{storage.INVITE_DAYS} days. Ask for a new one.")
+        else:
+            may = {OWNER: "manage everything", EDITOR: "add and delete documents and ask questions",
+                   VIEWER: "read and ask questions"}[invite.role]
+            render_welcome(f"Join {invite.name}",
+                           f"{invite.by or 'Someone'} invited you as {invite.role}. You can {may}.")
+            if visit.user:
+                st.caption(f"Signed in as {plain(visit.user.username)}")
+                if st.button("Join workspace", type="primary", width="stretch"):
+                    join()
+            else:
+                new, existing = st.tabs(["I'm new here", "I have an account"])
+                with new:
+                    account = _new_account_form("viewer", "Create account and join")
+                    if account:
+                        join(account)
+                with existing:
+                    user = _sign_in_form()
+                    if user:
+                        remember_user(user)
+                        join()
+        if st.button("Go to the start page", width="stretch"):
+            st.query_params.clear()
+            st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# Sharing
+# ---------------------------------------------------------------------------
+
+def _app_address() -> str:
+    try:
+        parts = urlsplit(st.context.url or "")
+    except Exception:
+        return ""
+    return f"{parts.scheme}://{parts.netloc}{parts.path.rstrip('/')}" if parts.netloc else ""
+
+
+@dialog("Share", width="medium")
+def share_dialog() -> None:
+    visit = allowed("edit")
+    if visit is None:
+        return
+    if not visit.accounts:
+        _start_sharing(visit)
+        return
+    owner = can(visit.role, "manage")
+    _render_people(visit, owner)
+    if owner:
+        st.divider()
+        _render_invites(visit)
+    st.divider()
+    _render_link(visit, owner)
+
+
+def _start_sharing(visit: Visit) -> None:
+    st.write("To invite people as viewers or editors, first make an account for yourself. "
+             "You become the owner of this workspace.")
+    st.caption("From then on, people who only have the token can read and ask questions, "
+               "and you sign in to change anything. This applies to every workspace here.")
+    user = _new_account_form("admin", "Create my account")
+    if user and not all_accounts():  # nobody was faster
+        storage.save_account(user, new=True)
+        storage.claim(visit.space.id, user.username, as_owner=True)
+        remember_user(user)
+        notify("Your account is ready. Open Share again to invite people.")
+        st.rerun()
+
+
+def _render_people(visit: Visit, owner: bool) -> None:
+    st.subheader("People", anchor=False)
+    names = {key: user.username for key, user in all_accounts().items()}
+    remove = "Remove"
+    for account, role in storage.members(visit.space.id):
+        label = names.get(account, account) + (" (you)" if account == visit.key else "")
+        if not owner:
+            st.write(f"{plain(label)} · {role}")
+            continue
+        options = [OWNER, EDITOR, VIEWER, remove]
+        chosen = st.selectbox(
+            plain(label), options, index=options.index(role), key=f"member_{account}_{role}",
+            format_func=str.capitalize,
+        )
+        if chosen != role:
+            try:
+                storage.set_member(
+                    visit.space.id, account, None if chosen == remove else chosen, visit.name
+                )
+            except StorageError as exc:
+                st.error(str(exc))
+            else:
+                if chosen == remove and visit.space.link_on:
+                    st.session_state["_removed"] = names.get(account, account)
+                st.rerun(scope="fragment")
+    removed = st.session_state.pop("_removed", None)
+    if removed:
+        st.warning(f"{plain(removed)} was removed, but can still read this workspace if they have "
+                   "the token. Make a new token below to stop that.")
+
+
+def _render_invites(visit: Visit) -> None:
+    st.subheader("Invite", anchor=False)
+    left, right = st.columns(2)
+    role = left.selectbox("They can be", [VIEWER, EDITOR, OWNER], format_func=str.capitalize,
+                          help="Viewer: read and ask. Editor: also add and delete documents. "
+                               "Owner: also manage people and settings.")
+    uses = right.selectbox("Link works for", [1, 10, 50],
+                           format_func=lambda n: "1 person" if n == 1 else f"{n} people")
+    if st.button("Create invitation link", icon=":material/link:", type="primary",
+                 width="stretch"):
+        code = storage.create_invite(visit.space.id, role, visit.name, uses)
+        st.code(f"{_app_address()}/?invite={code}", language=None)
+        st.caption(f"Copy it now: it's shown only once. It works for {storage.INVITE_DAYS} days.")
+    for invite in storage.invites(visit.space.id):
+        left, right = st.columns([3, 1], vertical_alignment="center")
+        left.caption(f"{invite.role.capitalize()} link · {invite.uses_left} left · "
+                     f"until {day(invite.expires)}")
+        if right.button("Cancel", key=f"cancel_{invite.id}", width="stretch",
+                        help="The link stops working."):
+            storage.cancel_invite(visit.space.id, invite.id, visit.name)
+            st.rerun(scope="fragment")
+
+
+def _render_link(visit: Visit, owner: bool) -> None:
+    st.subheader("Without an account", anchor=False)
+    space = visit.space
+    if owner:
+        on = st.toggle("Anyone with the token can read and ask questions", value=space.link_on,
+                       key=f"link_{space.link_on}")
+        if on != space.link_on:
+            storage.set_link(space.id, on, visit.name)
+            st.rerun(scope="fragment")
+    if not space.link_on:
+        st.caption("Off: only the people above can open this workspace.")
+        return
+    if space.token:
+        st.code(format_token(space.token), language=None)
+        st.caption("Send this token to people who should only read and ask.")
+    if owner and st.button("Make a new token", icon=":material/autorenew:", width="stretch",
+                           help="The old token stops working for everyone."):
+        token = storage.replace_token(space.id, visit.name)
+        if st.session_state.get("workspace_token"):
+            st.session_state["workspace_token"] = token
+        st.rerun(scope="fragment")
+
+
+# ---------------------------------------------------------------------------
+# Settings and history
+# ---------------------------------------------------------------------------
+
+NEVER = 0  # in the menus; None would mean "nothing chosen"
+_DAYS = [1, 7, 30, 90, NEVER]
+
+
+def _days_label(days: int) -> str:
+    if days == NEVER:
+        return "Never"
+    return "After 1 day" if days == 1 else f"After {days} days"
+
+
+def clearing_note(space: Workspace) -> str:
+    """One line for everyone about when documents go."""
+    if space.docs_clear_at is None:
+        return ""
+    return f"Clears on {day(space.docs_clear_at)} if nobody uses this workspace before then."
+
+
+@dialog("Workspace settings")
+def settings_dialog() -> None:
+    visit = allowed("manage")
+    if visit is None:
+        return
+    space = visit.space
+    name = st.text_input("Name", value=space.name, max_chars=60)
+
+    def days(label: str, current: int | None, explanation: str) -> int | None:
+        kept = current or NEVER
+        options = _DAYS if kept in _DAYS else [kept, *_DAYS]
+        return st.selectbox(label, options, index=options.index(kept),
+                            format_func=_days_label, help=explanation) or None
+
+    chat_days = days("Clear chats", space.chat_days, "Counted from the last message in each chat.")
+    doc_days = days("Clear documents", space.doc_days,
+                    "Counted from the last time anyone used this workspace.")
+    st.caption("Cleared chats and documents are deleted for everyone. You can't get them back.")
+    now_gone = storage.chats_to_clear(space.id, chat_days) if chat_days != space.chat_days else 0
+    agreed = True
+    if now_gone:
+        agreed = st.checkbox(f"Yes, delete {now_gone} older chat{'' if now_gone == 1 else 's'} now")
+    if st.button("Save", type="primary", width="stretch", disabled=not agreed):
+        try:
+            if storage.clean_name(name) != space.name:
+                storage.rename_workspace(space.id, name, visit.name)
+        except StorageError as exc:
+            st.error(str(exc))
+            return
+        if (chat_days, doc_days) != (space.chat_days, space.doc_days):
+            storage.set_timers(space.id, chat_days, doc_days, visit.name)
+            storage.purge(every=0)
+        notify("Settings saved.")
+        st.rerun()
+
+    st.divider()
+
+    def delete() -> None:
+        if allowed("manage"):
+            storage.delete_workspace(space.id)
+            st.session_state["_gate_note"] = "The workspace was deleted."
+            leave()
+
+    if st.toggle("Delete this workspace"):
+        confirm("This deletes all its documents and chats for everyone. You can't undo it.",
+                "Delete workspace", delete)
+
+
+@dialog("History", width="medium")
+def history_dialog() -> None:
+    visit = allowed("ask")
+    if visit is None or visit.role == GUEST:
+        return
+    rows = storage.events(visit.space.id)
+    st.caption(f"The last {len(rows)} changes. Entries older than {storage.EVENT_DAYS} days "
+               "are deleted.")
+    with st.container(height=420, border=False):
+        for at, by, text in rows:
+            line = f"{by} {text}" if by else text[:1].upper() + text[1:]
+            st.html(f'<div class="event"><span>{html.escape(line)}</span>'
+                    f'<time>{html.escape(when(at))}</time></div>')
+
+
+def render_workspace_buttons(visit: Visit, chat_id: str, seen: tuple) -> None:
+    """The workspace's name, who is here, and the ways to share and manage it."""
+    st.html(f'<div class="space-name">{html.escape(visit.space.name)}</div>')
+    if visit.accounts:
+        st.caption(f"You are {'a guest' if visit.role == GUEST else visit.role} here")
+    live(visit.space.id, chat_id, seen, time.monotonic(), visit.name)
+    if can(visit.role, "edit"):
+        if st.button("Share", icon=":material/person_add:", width="stretch", type="primary"):
+            share_dialog()
+
+
+def render_workspace_section(visit: Visit) -> None:
+    st.header("Workspace", anchor=False)
+    if visit.user is None:
+        st.text_input("Your name", key="display_name", max_chars=30,
+                      placeholder="Shown next to your questions")
+    if can(visit.role, "manage") and st.button(
+        "Settings", icon=":material/settings:", width="stretch"
+    ):
+        settings_dialog()
+    if visit.role != GUEST and st.button("History", icon=":material/history:", width="stretch"):
+        history_dialog()
+    if not visit.accounts and visit.space.token:
+        with st.expander("Workspace token"):
+            st.code(format_token(visit.space.token), language=None)
+            st.caption("Enter it on another device to open the same documents. "
+                       "Share it only with people who should see them.")
+
+
+@dialog("Leave this workspace?")
+def _leave_dialog(token: str) -> None:
+    st.write("Your documents stay saved, but you need this token to get back in. Copy it first.")
+    st.code(format_token(token), language=None)
+    confirm("", "Leave workspace", leave)
+
+
+def render_leaving(visit: Visit) -> None:
+    label = "All workspaces" if visit.user else "Leave workspace"
+    if st.button(label, icon=":material/meeting_room:", width="stretch"):
+        if visit.role in (OWNER, EDITOR) and not visit.accounts and visit.space.token:
+            _leave_dialog(visit.space.token)
+        else:
+            leave()
+    if visit.user:
+        _account_row(visit)
+
+
+def render_new_token() -> None:
+    """After creating a workspace without accounts: the token is the only way back."""
+    if not st.session_state.get("_new_token"):
+        return
+    with st.container(key="new_token"):
+        st.warning("Save your workspace token now. It's the only way back to these documents.")
+        st.code(format_token(st.session_state["workspace_token"]), language=None)
+        if st.button("I've saved it", icon=":material/check:"):
+            st.session_state.pop("_new_token")
+            st.rerun()

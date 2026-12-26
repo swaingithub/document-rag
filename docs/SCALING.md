@@ -1,9 +1,9 @@
 # Scaling Plan
 
 ## Current shape
-- One Streamlit process, one user, in-memory BM25 index.
-- Chunks/chat/theme persisted to `rag_store.json`; embeddings (if enabled) would be per-session.
-- Works well for a few thousand chunks and a single user.
+- One Streamlit process, about 25 people at once, in-memory BM25 index shared between them.
+- Documents, embeddings, chats and people in one encrypted SQLite file.
+- Works well for a few thousand chunks per workspace.
 
 ## Target shape (100 users, ~10k documents)
 ```
@@ -41,7 +41,7 @@ Browser ──► Streamlit/React UI replicas (stateless)
 
 ## Storage choices
 - **Vector store**: pgvector if you already run Postgres; Qdrant for a dedicated ANN service.
-- **Metadata/chat**: Postgres (replace `rag_store.json`).
+- **Metadata/chat**: Postgres (replace SQLite).
 - **Files**: S3-compatible object storage.
 - **Queue/cache**: Redis.
 

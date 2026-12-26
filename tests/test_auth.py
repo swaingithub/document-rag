@@ -68,21 +68,22 @@ def test_load_users_rejects_bad_config(tmp_path):
 
 
 def test_role_permissions():
-    assert auth.can("viewer", "ask")
-    assert not auth.can("viewer", "index") and not auth.can("viewer", "create")
-    assert not auth.can("viewer", "embed")
-    assert not auth.can("viewer", "clear")
-    assert auth.can("member", "index") and auth.can("member", "embed")
-    assert not auth.can("member", "clear")
-    assert auth.can("admin", "clear")
-    assert auth.can(auth.GUEST, "ask")
-    for action in ("create", "index", "embed", "clear"):
-        assert not auth.can(auth.GUEST, action)
-    # No-auth local mode (role=None) allows every known action.
-    for action in ("ask", "index", "embed", "clear"):
-        assert auth.can(None, action)
-    assert not auth.can("admin", "bogus-action")
-    assert not auth.can(None, "bogus-action")
+    rights = {
+        auth.OWNER: {"ask", "edit", "manage"}, auth.EDITOR: {"ask", "edit"},
+        auth.VIEWER: {"ask"}, auth.GUEST: {"ask"}, None: set(), "admin": set(),
+    }
+    for role, may in rights.items():
+        assert {a for a in ("ask", "edit", "manage", "bogus") if auth.can(role, a)} == may
+    assert [auth.may_create(auth.User("x", "", r)) for r in auth.ROLES] == [True, True, False]
+
+
+def test_names_ignore_case():
+    stored = auth.hash_password("right", iterations=1_000)
+    users = {"ada": auth.User("Ada", stored, "admin")}
+    assert auth.authenticate(users, " ADA ", "right").username == "Ada"
+    assert auth.username_problem("ada.b@c") is None
+    for wrong in ("", "a", "a b", "a:b", "<b>", "x" * 41):
+        assert auth.username_problem(wrong)
 
 
 def test_accounts_from_the_environment(tmp_path, monkeypatch):

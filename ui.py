@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import html
 import json
+import re
 import uuid
+from functools import wraps
 
 import streamlit as st
 
@@ -392,6 +394,15 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
 [data-testid="stMultiSelect"] [data-tag], [data-testid="stMultiSelect"] [data-tag] * { color: #FFF !important; }
 
 /* File list */
+.space-name { font-size: 1.05rem; font-weight: 650; color: var(--text); overflow-wrap: anywhere; }
+.online { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: .84rem; }
+.online span { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
+.event {
+  display: flex; justify-content: space-between; gap: 16px; padding: 8px 0;
+  border-bottom: 1px solid var(--line); color: var(--text); font-size: .9rem;
+}
+.event span { overflow-wrap: anywhere; min-width: 0; }
+.event time { color: var(--faint); white-space: nowrap; font-size: .8rem; }
 .doc-item {
   display: flex; justify-content: space-between; gap: 10px;
   padding: 6px 0;
@@ -530,3 +541,56 @@ def render_copy_button(text: str) -> None:
         """,
         unsafe_allow_javascript=True,
     )
+
+
+def notify(message: str, *, error: bool = False, place: str = "sidebar") -> None:
+    """Queue feedback that survives st.rerun()."""
+    st.session_state.setdefault("_notices", []).append((message, error, place))
+
+
+def show_notices(place: str) -> None:
+    remaining = []
+    for message, error, target in st.session_state.get("_notices", []):
+        if not error:
+            st.toast(message, icon=":material/check_circle:")
+        elif target == place:
+            st.error(message)
+        else:
+            remaining.append((message, error, target))
+    st.session_state["_notices"] = remaining
+
+
+def plain(text: str) -> str:
+    """Escape Markdown, for user text in button labels and notices."""
+    return re.sub(r"([\\`*_{}\[\]()#+\-.!|<>~:$])", r"\\\1", text)
+
+
+def format_token(token: str) -> str:
+    return "-".join(token[i : i + 5] for i in range(0, len(token), 5))
+
+
+def dialog(title: str, **options):
+    """``st.dialog`` for this app: live updates wait while one is open.
+
+    A redraw of the page would close it, even in the middle of typing.
+    Closing it draws the page again, with everything that changed meanwhile.
+    """
+    def wrap(body):
+        @st.dialog(title, on_dismiss="rerun", **options)
+        @wraps(body)
+        def shown(*args, **kwargs):
+            st.session_state["_dialog_open"] = True
+            body(*args, **kwargs)
+        return shown
+    return wrap
+
+
+def confirm(message: str, action: str, on_confirm) -> None:
+    """Body of a confirmation dialog."""
+    st.write(message)
+    cancel, confirm = st.columns(2)
+    if cancel.button("Cancel", width="stretch", key="confirm_cancel"):
+        st.rerun()
+    with confirm.container(key="confirm_danger"):
+        if st.button(action, width="stretch", key="confirm_action"):
+            on_confirm()

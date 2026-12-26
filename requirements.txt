@@ -11,3 +11,5 @@ tomli>=2; python_version<"3.11"
 langchain-core>=0.3
 langchain-anthropic>=0.3
 langchain-google-genai>=1.0
+# Encrypts saved documents and chats.
+cryptography>=42

@@ -1,4 +1,4 @@
-"""Lightweight Document Q&A (RAG) app — modern dark theme, live streaming, zero model downloads.
+"""DocuAsk: lightweight document Q&A (RAG) app — modern dark theme, live streaming, zero model downloads.
 
 Stack:
 - Streamlit           UI
@@ -34,7 +34,7 @@ from docx import Document
 from openpyxl import load_workbook
 from pypdf import PdfReader
 
-from auth import TooManyAttempts, can, load_users, login_required, sign_in
+from auth import GUEST, TooManyAttempts, can, load_users, login_required, sign_in
 from drive import CREDENTIALS_ENV_VAR, DEFAULT_CREDENTIALS_PATH, build_service, fetch_file, iter_folder_files
 from sharepoint import ENV_CLIENT_ID, ENV_CLIENT_SECRET, ENV_TENANT_ID
 from sharepoint import build_client as build_sharepoint_client
@@ -1059,11 +1059,6 @@ def reset_documents(state: AppState) -> None:
 UPLOAD_TYPES = ["pdf", "docx", "txt", "csv", "tsv", "xlsx", "png", "jpg", "jpeg", "webp"]
 
 
-def _current_role() -> str | None:
-    user = st.session_state.get("auth_user")
-    return user["role"] if user else None
-
-
 def _notify(message: str, *, error: bool = False, place: str = "sidebar") -> None:
     """Queue feedback that survives st.rerun()."""
     st.session_state.setdefault("_notices", []).append((message, error, place))
@@ -1081,29 +1076,28 @@ def _show_notices(place: str) -> None:
     st.session_state["_notices"] = remaining
 
 
-def _render_login(users) -> None:
-    with st.container(key="gate"):
-        render_brand()
-        render_welcome("Sign in", "You need an account to use this app. Ask an admin if you don't have one.")
-        with st.form("login_form"):
-            username = st.text_input("Username", autocomplete="username")
-            password = st.text_input("Password", type="password", autocomplete="current-password")
-            submitted = st.form_submit_button("Sign in", type="primary", width="stretch")
-        if submitted:
-            try:
-                user = sign_in(users, username, password)
-            except TooManyAttempts as exc:
-                st.error(f"Too many tries. Wait {exc.minutes} "
-                         f"minute{'' if exc.minutes == 1 else 's'}, then try again.")
-                return
-            if user is None:
-                st.error("Wrong username or password.")
-            else:
-                st.session_state["auth_user"] = {
-                    "username": user.username,
-                    "role": user.role,
-                }
-                st.rerun()
+@st.dialog("Sign in")
+def _sign_in_dialog(reason: str, then: str = "") -> None:
+    """Sign in without leaving the page. ``then`` is what to go on with."""
+    st.write(f"{reason} Ask an admin if you don't have an account.")
+    with st.form("login_form", border=False):
+        username = st.text_input("Username", autocomplete="username")
+        password = st.text_input("Password", type="password", autocomplete="current-password")
+        submitted = st.form_submit_button("Sign in", type="primary", width="stretch")
+    if not submitted:
+        return
+    try:
+        user = sign_in(load_users(), username, password)
+    except TooManyAttempts as exc:
+        st.error(f"Too many tries. Wait {exc.minutes} "
+                 f"minute{'' if exc.minutes == 1 else 's'}, then try again.")
+        return
+    if user is None:
+        st.error("Wrong username or password.")
+        return
+    st.session_state["auth_user"] = {"username": user.username, "role": user.role}
+    st.session_state["_after_sign_in"] = then
+    st.rerun()
 
 
 def _plain(text: str) -> str:
@@ -1144,7 +1138,7 @@ def _render_token_gate(role: str | None) -> None:
         render_welcome(
             "Open your workspace",
             "Ask questions about your documents and get answers with page references."
-            + ("" if role else " No account needed."),
+            + (" No account needed." if role in (None, GUEST) else ""),
         )
         with st.form("token_form"):
             entered = st.text_input(
@@ -1160,19 +1154,31 @@ def _render_token_gate(role: str | None) -> None:
             except ValueError as exc:
                 st.error(str(exc))
             else:
-                _join_workspace(token)
-        if can(role, "create") and st.button(
+                # A wrong token would open as an empty workspace of its own.
+                if can(role, "create") or token_store_path(token).exists():
+                    _join_workspace(token)
+                st.error("No workspace has this token, or it has no documents yet.")
+        create = st.session_state.pop("_after_sign_in", "") == "create"
+        if role != "viewer" and st.button(
             "Create a new workspace", icon=":material/add:", width="stretch"
         ):
+            if can(role, "create"):
+                create = True
+            else:
+                _sign_in_dialog("You need an account to create a workspace.", then="create")
+        if create and can(role, "create"):
             st.session_state["_new_token"] = True
             _join_workspace(generate_workspace_token())
+        elif create:
+            st.warning("Your account can ask questions, but it can't create workspaces.")
         st.caption(
             "Anyone with a workspace's token can read and change its documents, "
             "so treat it like a password."
             if role is None else
-            "Don't have a token? Ask the person who shares the workspace with you."
+            "Anyone with a workspace's token can read its documents and chats, "
+            "so treat it like a password."
         )
-        if role and st.button("Sign out", icon=":material/logout:", width="stretch"):
+        if role not in (None, GUEST) and st.button("Sign out", icon=":material/logout:", width="stretch"):
             _sign_out()
 
 
@@ -1475,6 +1481,10 @@ def _render_documents_section(state: AppState, role: str | None) -> None:
             _render_upload("sidebar")
         with st.expander("Add from web, Drive or SharePoint"):
             _render_other_sources()
+    elif role == GUEST:
+        st.caption("You can ask questions without an account.")
+        if st.button("Sign in to make changes", icon=":material/login:", width="stretch"):
+            _sign_in_dialog("You need an account to add or delete documents.")
     else:
         st.caption("You can ask questions here. Ask an admin or member to add documents.")
     if state.chunks:
@@ -1694,7 +1704,7 @@ def _render_history(state: AppState, busy: bool) -> None:
 
 def main() -> None:
     st.set_page_config(
-        page_title="Document Q&A", page_icon=":material/description:", layout="centered"
+        page_title="DocuAsk", page_icon=":material/description:", layout="centered"
     )
     apply_theme(st.session_state.get("theme", "Dark"))
     try:
@@ -1708,15 +1718,14 @@ def main() -> None:
         st.error("Sign-in is not set up yet. Add an account to APP_USERS on the server.")
         return
     signed_in = st.session_state.get("auth_user")
+    role = None  # no accounts: everyone may do everything
     if users:
-        account = users.get(signed_in["username"]) if signed_in else None
-        if account is None:  # never signed in, or the account was removed
-            if signed_in:
+        role = GUEST
+        if signed_in:
+            account = users.get(signed_in["username"])
+            if account is None:  # it was removed
                 _sign_out()
-            _render_login(users)
-            return
-        signed_in["role"] = account.role
-    role = _current_role()
+            role = signed_in["role"] = account.role
     if not st.session_state.get("workspace_token"):
         _render_token_gate(role)
         return
@@ -1760,6 +1769,8 @@ def main() -> None:
             st.caption("To add web pages or a shared folder, open the sidebar.")
         else:
             st.info("There are no documents yet. Ask an admin or member to add some.")
+            if role == GUEST and st.button("Sign in to add documents", icon=":material/login:"):
+                _sign_in_dialog("You need an account to add documents.")
         return
 
     assert state.index is not None

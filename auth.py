@@ -3,8 +3,9 @@
 Accounts come from ``.streamlit/users.toml`` (see ``users.toml.example``) and
 the ``APP_USERS`` environment variable, one ``name:role:password_hash`` per
 line. With no accounts there is no sign-in, unless ``REQUIRE_LOGIN=1`` is set:
-then the app stays closed. After signing in, people open a workspace with its
-token. Roles decide what they may do there (ask / index / embed / clear).
+then the app stays closed. People open a workspace with its token and may ask
+questions as a guest; the app asks them to sign in when they want to do more.
+Roles decide what they may do then (create / index / embed / clear).
 
 Make an account with ``python auth.py``. Passwords are hashed with
 PBKDF2-HMAC-SHA256.
@@ -32,10 +33,11 @@ except ModuleNotFoundError:  # Python < 3.11
 
 USERS_PATH = Path(__file__).parent / ".streamlit" / "users.toml"
 ROLES = ("admin", "member", "viewer")
+GUEST = "guest"  # not signed in, on a server that has accounts
 
 # action -> roles allowed besides the no-auth local mode (role is None)
 _PERMISSIONS: dict[str, tuple[str, ...]] = {
-    "ask": ROLES,
+    "ask": (*ROLES, GUEST),
     "create": ("admin", "member"),  # a new workspace
     "index": ("admin", "member"),
     "embed": ("admin", "member"),

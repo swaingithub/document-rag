@@ -1,4 +1,4 @@
-# Lightweight Document Q&A (RAG)
+# DocuAsk: lightweight document Q&A (RAG)
 
 [![tests](https://github.com/swaingithub/document-rag/actions/workflows/tests.yml/badge.svg)](https://github.com/swaingithub/document-rag/actions/workflows/tests.yml)
 
@@ -26,7 +26,7 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 - **Session persistence**: indexed chunks, chats and theme are saved to the workspace file and restored after a reload
 - **Multi-file upload**: PDF, DOCX, TXT, CSV, TSV, XLSX, PNG/JPG/WEBP — indexed with deduplication. Spreadsheets are indexed row by row (`Row 2: Name=Alice | Amount=500`) with the header repeated on every page and the sheet name in the text; saved values are used, not formulas, and legacy `.xls` is not supported
 - **Optional OCR for scanned documents**: with `requirements-ocr.txt` installed, PDF pages without a text layer and uploaded images are OCR'd automatically (RapidOCR models ship in the wheel — no Tesseract binary, no downloads). Without it, a scanned-only PDF is rejected with install instructions and a mixed PDF keeps its text pages
-- **Optional sign-in & roles**: each person signs in, then opens a workspace with its token. `admin` can do everything, `member` can ask, add documents and create workspaces, `viewer` can only ask. Five wrong passwords block that name for five minutes. Without accounts, only the token is needed
+- **Sign-in only when it's needed**: anyone with a workspace's token can open it and ask questions. The app asks for an account when someone creates a workspace or wants to add or delete documents. `admin` can do everything, `member` can add documents and create workspaces, `viewer` can only ask. Five wrong passwords block that name for five minutes. Without accounts, only the token is needed
 - **Optional Google Drive sync**: with `requirements-drive.txt` installed, sync a whole Drive folder (subfolders included, Google Docs/Sheets/Slides exported to TXT/CSV/PDF) using a read-only service account — no per-user OAuth flow. Re-syncing deduplicates unchanged files
 - **Optional SharePoint sync**: sync a Microsoft 365 document-library folder via Microsoft Graph (app-only Azure AD credentials, stdlib-only client — no new dependencies). Subfolders are recursed and re-syncs deduplicate
 - **Documentation URLs**: index any public docs page (one per line); crawls up to 12 same-path pages, extracts headings and sections, and shows the source URL under each citation
@@ -107,7 +107,7 @@ On Streamlit Cloud, add the key under **Settings → Secrets**. Locally, copy `.
 
 ## Optional login & roles
 
-Run `python auth.py`: it asks for a name, a role (`admin` / `member` / `viewer`) and a password, and prints one `name:role:hash` line. Put one line per person in the `APP_USERS` environment variable, or use `.streamlit/users.toml` (see `users.toml.example`). People sign in first and then open a workspace with its token, so a leaked token is no use without an account. Removing an account or changing its role applies at once, also to people already signed in (`APP_USERS` changes need a restart). Roles are the same in every workspace. With `REQUIRE_LOGIN=1` (the default in Docker) the app stays closed until an account exists. Always serve it over HTTPS.
+Run `python auth.py`: it asks for a name, a role (`admin` / `member` / `viewer`) and a password, and prints one `name:role:hash` line. Put one line per person in the `APP_USERS` environment variable, or use `.streamlit/users.toml` (see `users.toml.example`). People open a workspace with its token and can ask questions without signing in; creating a workspace and adding or deleting documents need an account. So anyone who gets a token can read that workspace's documents and chats, but not change its documents. Removing an account or changing its role applies at once, also to people already signed in (`APP_USERS` changes need a restart). Roles are the same in every workspace. With `REQUIRE_LOGIN=1` (the default in Docker) the app stays closed until an account exists. Always serve it over HTTPS.
 
 Earlier versions kept all signed-in users in one `rag_store.json`. The app no longer opens that file.
 

@@ -189,78 +189,124 @@ def accounts(monkeypatch):
     return set_accounts
 
 
-def visit(username=None, password="test-pass"):
-    app = AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
-    return sign_in(app, username, password) if username else app
+CHANGES = {"Add documents", "Add web pages", "Build embeddings", "Delete all documents"}
 
 
-def sign_in(app, username, password="test-pass"):
-    app.text_input[0].set_value(username)
-    app.text_input[1].set_value(password)
-    return button(app, "Sign in").click().run()
+def visit():
+    return AppTest.from_file(str(ROOT / "app.py"), default_timeout=20).run()
 
 
-def open_workspace(app):
-    app.text_input[0].set_value(TOKEN)
+def open_workspace(app, token=TOKEN):
+    field(app.text_input, "Workspace token").set_value(token)
     return button(app, "Open workspace").click().run()
+
+
+def sign_in(app, username, password="test-pass", start="Sign in to make changes"):
+    if start in labels(app) and "Sign in" not in labels(app):
+        button(app, start).click().run()
+    field(app.text_input, "Username").set_value(username)
+    field(app.text_input, "Password").set_value(password)
+    return button(app, "Sign in").click().run()
 
 
 def labels(app):
     return {b.label for b in app.button}
 
 
-def test_sign_in_then_workspace_then_sign_out(workspace, accounts):
+def test_guest_asks_without_signing_in(workspace, accounts, answers):
+    workspace()
+    accounts(ada="admin")
+    app = use_local_model(open_workspace(visit()))
+    assert not app.exception and not labels(app) & CHANGES
+    assert not [b for b in app.button if b.label.startswith("Delete")]
+    button(app, "Summarize the documents").click().run()
+    assert "It converts" in workspace.saved()["messages"][-1]["content"]
+    assert not [b for b in app.button if b.label.startswith("Delete")]  # nor the chat
+
+
+def test_sign_in_when_it_is_needed_keeps_the_place(workspace, accounts, answers):
     workspace()
     accounts(vi="viewer", mo="member", ada="admin")
-    assert "Wrong username or password" in visit("vi", "nope").error[0].value
+    for name, allowed in (("vi", set()), ("mo", CHANGES - {"Delete all documents"}), ("ada", CHANGES)):
+        app = use_local_model(open_workspace(visit()))
+        button(app, "Summarize the documents").click().run()
+        sign_in(app, name, "nope")
+        assert "Wrong username or password" in app.error[0].value and not labels(app) & CHANGES
+        sign_in(app, name)
+        assert not app.exception and labels(app) & CHANGES == allowed
+        assert "Sign in to make changes" not in labels(app)
+        assert app.session_state["rag_state"].messages[0]["content"] == "Summarize the documents"
+        assert field(app.selectbox, "Provider").value == "Ollama (local)"
 
-    app = visit("vi")
-    assert "Open workspace" in labels(app) and "Create a new workspace" not in labels(app)
-    open_workspace(app)
-    assert not app.exception
-    changes = {"Add documents", "Add web pages", "Build embeddings"}
-    assert {"Sign out", "Leave workspace"} <= labels(app)
-    assert not labels(app) & (changes | {"Delete all documents"})
 
-    # The next person at this window gets nothing of the last one's.
+def test_sign_out_leaves_nothing_for_the_next_person(workspace, accounts):
+    workspace()
+    accounts(ada="admin")
+    app = sign_in(open_workspace(visit()), "ada")
     field(app.selectbox, "Provider").select("OpenAI").run()
-    field(app.text_input, "API key").set_value("vi-key").run()
+    field(app.text_input, "API key").set_value("ada-key").run()
     button(app, "Sign out").click().run()
-    assert labels(app) == {"Sign in"}
+    assert labels(app) == {"Open workspace", "Create a new workspace"}
     assert "workspace_token" not in app.session_state and "rag_state" not in app.session_state
-    sign_in(app, "mo")
-    assert "Create a new workspace" in labels(app)
     open_workspace(app)
-    assert changes <= labels(app) and "Delete all documents" not in labels(app)
+    assert not labels(app) & CHANGES
+    field(app.selectbox, "Provider").select("OpenAI").run()
     assert field(app.text_input, "API key").value == ""
 
-    assert "Delete all documents" in labels(open_workspace(visit("ada")))
+
+def test_creating_a_workspace_asks_to_sign_in(workspace, accounts):
+    accounts(vi="viewer", mo="member")
+    app = visit()
+    button(app, "Create a new workspace").click().run()
+    assert "Sign in" in labels(app)
+    assert "workspace_token" not in app.session_state
+    sign_in(app, "mo")
+    assert "workspace_token" in app.session_state and app.session_state["_new_token"]
+
+    app = visit()
+    button(app, "Create a new workspace").click().run()
+    sign_in(app, "vi")
+    assert "can't create workspaces" in app.warning[0].value
+    assert "workspace_token" not in app.session_state
+    assert "Create a new workspace" not in labels(app)
+
+
+def test_guest_cannot_open_a_workspace_that_does_not_exist(workspace, accounts):
+    workspace()
+    accounts(ada="admin")
+    app = open_workspace(visit(), "1" * len(TOKEN))
+    assert "No workspace has this token" in app.error[0].value
+    assert "workspace_token" not in app.session_state
+
+
+def test_empty_workspace_offers_a_guest_to_sign_in(workspace, accounts):
+    workspace(chunks=False)
+    accounts(ada="admin")
+    app = open_workspace(visit())
+    assert "Add documents" not in labels(app)
+    button(app, "Sign in to add documents").click().run()
+    assert "Add documents" in labels(sign_in(app, "ada"))
 
 
 def test_changed_accounts_apply_to_people_already_signed_in(workspace, accounts):
     workspace()
     accounts(mo="member")
-    app = open_workspace(visit("mo"))
+    app = sign_in(open_workspace(visit()), "mo")
     assert "Add documents" in labels(app)
     accounts(mo="viewer")
-    assert "Add documents" not in labels(app.run())
+    assert not labels(app.run()) & CHANGES
     accounts(someone="member")
-    assert labels(app.run()) == {"Sign in"}
-
-
-def test_workspace_in_the_session_does_not_skip_sign_in(workspace, accounts):
-    app = workspace()
-    accounts(ada="admin")
-    assert labels(app.run()) == {"Sign in"}
+    assert labels(app.run()) == {"Open workspace", "Create a new workspace"}
 
 
 def test_too_many_wrong_passwords(workspace, accounts):
+    workspace()
     accounts(ada="admin")
-    app = visit()
+    app = open_workspace(visit())
     for _ in range(auth.MAX_ATTEMPTS):
         sign_in(app, "ada", "nope")
     sign_in(app, "ada")
-    assert "Too many tries" in app.error[0].value and labels(app) == {"Sign in"}
+    assert "Too many tries" in app.error[0].value and not labels(app) & CHANGES
 
 
 def test_server_stays_closed_without_accounts(workspace, monkeypatch):

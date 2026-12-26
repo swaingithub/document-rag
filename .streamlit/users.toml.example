@@ -1,5 +1,6 @@
 # Optional accounts. Copy to .streamlit/users.toml (gitignored) to turn on
-# sign-in. People sign in, then open a workspace with its token.
+# sign-in. Anyone with a workspace's token can ask questions; creating a
+# workspace and adding or deleting documents need an account.
 # `python auth.py` prints name:role:hash; the last part is the password_hash.
 # Roles: admin (all actions) | member (ask, add documents, new workspaces) | viewer (ask only)
 

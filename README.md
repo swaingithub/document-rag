@@ -27,6 +27,7 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 - **Multi-file upload**: PDF, DOCX, TXT, CSV, TSV, XLSX, PNG/JPG/WEBP — indexed with deduplication. Spreadsheets are indexed row by row (`Row 2: Name=Alice | Amount=500`) with the header repeated on every page and the sheet name in the text; saved values are used, not formulas, and legacy `.xls` is not supported
 - **Optional OCR for scanned documents**: with `requirements-ocr.txt` installed, PDF pages without a text layer and uploaded images are OCR'd automatically (RapidOCR models ship in the wheel — no Tesseract binary, no downloads). Without it, a scanned-only PDF is rejected with install instructions and a mixed PDF keeps its text pages
 - **Any language**: search works in Hindi, Odia and other Indian scripts, Arabic, Cyrillic, Chinese, Thai and more. A question in another language than the documents is translated for the search, and the answer comes in the language of the question
+- **Private mode**: questions go only to AI providers that promise not to train on them, personal details are hidden on the way, and the team can share one key with a daily limit
 - **Shared workspaces**: invite people by link as `owner`, `editor` or `viewer`; see who is here, who asked what, and a history of changes. Anyone with a workspace's token can read and ask without an account, if the owner allows it
 - **Clears itself**: chats and documents are deleted after 1, 7, 30 or 90 days, or never. New workspaces start with 30 days
 - **Google Drive links**: paste links to files or folders. The documents stay in Drive; the app keeps their text and the link, so even a 200 MB PDF takes little space. Sources have an **Open original** link, and changed files can be read again
@@ -150,13 +151,24 @@ Only the text of documents is stored: 4 to 5 KB for a full page of about 350 wor
 - **Documents added before this version** should be uploaded again if they are PDFs in one of these scripts. Their stored text has the old reading mistakes.
 - **Translation** of a question needs a working AI key. Without one, ask in the language of the documents.
 
+## Private mode
+
+No program can stop a provider once it has the text. What helps is its contract, sending little, and allowing only providers you trust.
+
+- **On from the start** where accounts are used, with Groq as the only approved provider. Admins change it under **Privacy**. Without accounts there is no admin, so everyone chooses for themselves.
+- **Approved providers** are used only at their own address and with known models. Providers without a clear promise, such as Gemini's free plan, can't be approved. The promises were read in December 2026; check them again now and then.
+- **Turn on Zero Data Retention** in Groq's settings (Data Controls). It belongs to a Groq account, so it covers everyone only with a team key.
+- **Team key**: an admin saves one key per provider. It is kept encrypted, never shown again, and limited to 50 questions a day for each person; the guests of a workspace share one limit.
+- **Personal details** (phone numbers, email addresses, UPI, Aadhaar, PAN, bank accounts and cards) are replaced by placeholders before anything is sent and put back in the answer. This works by pattern, so it can miss unusual spellings. Names, addresses and everything else are sent as they are.
+- **What is sent**: the question, recent chat when needed, file names, and up to 4 passages (12 for a summary). Never whole files. Search by meaning is off in private mode, because it would send all text.
+
 ## Staying signed in
 
 "Stay signed in for 14 days" keeps a random token in a cookie that scripts on the page can't read; the database holds only its hash. Signing out or changing the password ends it. It needs `streamlit run server.py`; with `streamlit run app.py` everything else works and the box isn't shown.
 
 ## Where the data is
 
-`rag_stores/docuask.db`, encrypted with AES-256-GCM. The key is `DATA_KEY`, or on your own computer the file `.streamlit/data.key`, made on the first start. **Keep a copy of the key somewhere else: without it nobody can read the documents again.** Usernames, times and sizes are not encrypted. API keys are never saved. The original files are not kept, only their text.
+`rag_stores/docuask.db`, encrypted with AES-256-GCM. The key is `DATA_KEY`, or on your own computer the file `.streamlit/data.key`, made on the first start. **Keep a copy of the key somewhere else: without it nobody can read the documents again.** Usernames, times and sizes are not encrypted. Keys that people type in are never saved; a team key is saved encrypted. The original files are not kept, only their text.
 
 Workspaces from earlier versions (`rag_store_*.json`) are imported on the first start and never clear until their owner says so. The first admin who opens one with its token becomes its owner. The old files, which are not encrypted, are kept in `rag_stores/old`. An admin can delete them under **Backup** after checking the import.
 
@@ -258,6 +270,7 @@ auth.py              Accounts from settings, passwords, role permissions (stdlib
 sharing.py           Opening, inviting, settings, history, backup, who is online
 language.py          Words, spellings and scripts for searching in any language
 pdf.py               PDF text, with a second reader for non-English scripts
+privacy.py           Private mode: approved providers, hiding details, team key
 server.py            Starts the app and sets the sign-in cookie
 staying.py           Staying signed in after a refresh
 drive.py             Google Drive links: public files, and private ones shared with the app

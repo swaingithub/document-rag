@@ -203,7 +203,11 @@ def redact_secrets(text: str) -> str:
     return redacted
 
 
-def privacy_extra_body(base_url: str, *, deny_training: bool = True) -> dict:
+# As ``deny_training``: not only no training, but hosts that keep nothing.
+STRICT = "strict"
+
+
+def privacy_extra_body(base_url: str, *, deny_training: bool | str = True) -> dict:
     """OpenRouter provider routing that refuses providers which train on prompts.
 
     Returns {} for non-OpenRouter endpoints (their APIs have different
@@ -212,10 +216,11 @@ def privacy_extra_body(base_url: str, *, deny_training: bool = True) -> dict:
     """
     if not deny_training:
         return {}
+    strict = deny_training == STRICT
     host = (urlparse(base_url or "").hostname or "").lower()
     if host != "openrouter.ai" and not host.endswith(".openrouter.ai"):
         return {}
-    return {"provider": {"data_collection": "deny"}}
+    return {"provider": {"data_collection": "deny", **({"zdr": True} if strict else {})}}
 
 
 def get_api_key(sidebar_value: str | None, env_name: str = "OPENROUTER_API_KEY") -> str | None:
@@ -766,6 +771,7 @@ def rewrite_question(
     provider: str = "",
     timeout: float = REWRITE_TIMEOUT,
     scripts: tuple[str, ...] = (),
+    mask=None,
 ) -> dict:
     """Use the LLM to rewrite the question into a standalone query, detect intent,
     and generate keyword variants. Falls back to a plain search on failure,
@@ -795,6 +801,8 @@ def rewrite_question(
             f"NEW QUESTION: {redact_secrets(question)}{languages}"
         )},
     ]
+    if mask is not None:
+        messages = mask.hide_messages(messages)
 
     def ask() -> str:
         kind = langchain_kind(provider)
@@ -818,7 +826,10 @@ def rewrite_question(
         return resp.choices[0].message.content or ""
 
     try:
-        return _parse_rewrite(run_with_deadline(ask, timeout), question)
+        reply = run_with_deadline(ask, timeout)
+        if mask is not None:  # the search needs the real values
+            reply = mask.show(reply)
+        return _parse_rewrite(reply, question)
     except Exception:
         return _plain_query(question, history)
 

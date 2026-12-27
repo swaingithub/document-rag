@@ -5,6 +5,7 @@ from pathlib import Path
 from streamlit.testing.v1 import AppTest
 
 import auth
+import privacy
 import storage
 from retrieval import Chunk
 
@@ -14,6 +15,8 @@ HASH = auth.hash_password(PASSWORD, iterations=1000)
 
 
 def account(name, role="member"):
+    if storage.read_setting("privacy") is None:  # its own tests are in test_privacy.py
+        privacy.save_policy(privacy.Policy(private=False))
     storage.save_account(auth.User(name, HASH, role), new=True)
 
 

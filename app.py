@@ -41,6 +41,8 @@ from sharepoint import resolve_folder as resolve_sharepoint_folder
 from language import script_name, split_long_words
 from llm import (
     MISSING_KEY_ERROR,
+    STRICT,
+    LLMError,
     PROVIDERS,
     QUERY_EMBED_TIMEOUT,
     build_messages,
@@ -67,6 +69,7 @@ from retrieval import (
     rrf_fusion,
     select_summary_chunks,
 )
+import privacy
 import sharing
 import staying
 import storage
@@ -876,14 +879,15 @@ def get_secret(name: str) -> str | None:
 
 def update_embeddings(
     workspace_id: str, api_key: str, base_url: str, model: str, *,
-    deny_training: bool = True, provider: str = "",
+    deny_training: bool = True, provider: str = "", hide: bool = True,
 ) -> int:
     """Embed the passages that have no vector yet (enables search by meaning)."""
     pending = storage.passages_to_embed(workspace_id, model)
     if not pending:
         return 0
     made = embed_texts(
-        api_key, model, [text for _id, text in pending], base_url=base_url,
+        api_key, model,
+        [privacy.Mask().hide(text) if hide else text for _id, text in pending], base_url=base_url,
         deny_training=deny_training, provider=provider,
     )
     if sharing.allowed("edit") is None:
@@ -1296,10 +1300,59 @@ def _render_documents_section(state: AppState, visit: sharing.Visit) -> None:
         _render_file_list(state, visit)
 
 
+def _team_member(visit: sharing.Visit) -> str:
+    """Whose daily questions these are. Guests of a workspace share theirs."""
+    return visit.key or f"guests of {visit.space.id}"
+
+
+def _render_private_model_section(visit: sharing.Visit, policy: privacy.Policy) -> dict:
+    """Private mode: only approved providers, at their own address."""
+    st.header("AI model", anchor=False)
+    settings = {
+        "provider": "", "model": "", "base_url": "", "effective_key": None, "team": False,
+        "privacy_deny": STRICT, "allow_fallback": True, "embedding_model": "",
+        "policy": policy, "hide": policy.hide,
+    }
+    if not policy.approved:
+        st.caption("No AI provider is approved yet. Ask the app's admin.")
+        return settings
+    provider = policy.approved[0]
+    if len(policy.approved) > 1:
+        provider = st.selectbox("Provider", policy.approved)
+    preset = PROVIDERS[provider]
+    warm_up(provider)
+    model = privacy.models(provider)[0]
+    if len(privacy.models(provider)) > 1:
+        model = st.selectbox("Model", privacy.models(provider), key=f"private_model_{provider}")
+    team = privacy.team_key(provider)
+    typed = ""
+    if team:
+        left = max(0, policy.daily - storage.questions_today(_team_member(visit)))
+        st.caption(f"{provider}, with the team's key. {left} of {policy.daily} questions left "
+                   f"today{'' if visit.user else ' for all guests of this workspace'}.")
+    elif not preset["local"]:
+        typed = st.text_input(
+            f"{provider} API key", type="password", key=f"api_key_{provider}",
+            help="Kept for this session only. An admin can save one key for everyone instead.",
+        )
+        note = privacy.PROMISES[provider]
+        st.caption(f"{note.note} [Open its settings]({note.link})")
+    key = team or resolve_api_key(typed, provider, preset["base_url"], get_secret)
+    settings.update(
+        provider=provider, model=model, base_url=preset["base_url"], effective_key=key,
+        team=bool(team), hide=policy.hide and not preset["local"],
+    )
+    return settings
+
+
 def _render_model_section(state: AppState, visit: sharing.Visit) -> dict:
     """Draw the model settings and return the ones the question needs."""
+    policy = privacy.load_policy(visit.accounts)
+    if policy.private:
+        return _render_private_model_section(visit, policy)
     st.header("AI model", anchor=False)
-    provider = st.selectbox("Provider", list(PROVIDERS.keys()))
+    names = list(PROVIDERS)
+    provider = st.selectbox("Provider", names, index=names.index("Groq"))
     preset = PROVIDERS[provider]
     warm_up(provider)
     custom_url = st.container()
@@ -1342,6 +1395,11 @@ def _render_model_section(state: AppState, visit: sharing.Visit) -> dict:
                 help="Only use hosts that don't train on prompts. Some models may "
                 "become unavailable.",
             )
+        hide = st.checkbox(
+            "Hide personal details", value=policy.hide,
+            help="Phone numbers, email addresses, Aadhaar, PAN, bank accounts and cards are "
+            "replaced before anything is sent, and put back in the answer. Names aren't hidden.",
+        ) if not preset["local"] else False
         embedding_model = st.text_input(
             "Embedding model (optional)",
             value=state.embedding_model,
@@ -1362,7 +1420,7 @@ def _render_model_section(state: AppState, visit: sharing.Visit) -> dict:
                 with st.spinner("Building embeddings ..."):
                     made = update_embeddings(
                         visit.space.id, effective_key, base_url, embedding_model,
-                        deny_training=privacy_deny, provider=provider,
+                        deny_training=privacy_deny, provider=provider, hide=hide,
                     )
                 st.success(f"Embedded {made} passages." if made else "Embeddings are up to date.")
             except Exception as exc:
@@ -1411,6 +1469,9 @@ def _render_model_section(state: AppState, visit: sharing.Visit) -> dict:
         "privacy_deny": privacy_deny,
         "allow_fallback": allow_fallback,
         "embedding_model": embedding_model,
+        "policy": policy,
+        "hide": hide,
+        "team": False,
     }
 
 
@@ -1608,6 +1669,12 @@ def _render_workspace(visit: sharing.Visit) -> None:
     else:
         prompt = "Ask about your documents"
     question = st.chat_input(prompt, key="question")
+    if provider:
+        st.bottom.caption(
+            f":material/lock: {privacy.label(provider, settings['policy'], settings['hide'])}"
+            if settings["policy"].private or provider in privacy.PROMISES
+            else f":material/info: {privacy.label(provider, settings['policy'], settings['hide'])}"
+        )
     if not question:
         question = st.session_state.pop("pending_question", None)
 
@@ -1649,6 +1716,9 @@ def _render_workspace(visit: sharing.Visit) -> None:
 
     has_key = effective_key is not None
     embed_model = (embedding_model or "").strip() or state.embedding_model
+    if settings["policy"].private:
+        embed_model = ""  # only the question and the best passages are sent
+    mask = privacy.Mask() if settings["hide"] else None
 
     # ---- Assistant turn ----
     with st.chat_message("assistant"):
@@ -1688,6 +1758,15 @@ def _render_workspace(visit: sharing.Visit) -> None:
         try:
             # ---- Step 1: query rewrite (skipped when already self-contained) ----
             planned = plan_query(question, earlier, docs.index)
+            if has_key and (planned is None or planned["intent"] != "metadata"):
+                policy = privacy.load_policy(visit.accounts)
+                privacy.check(policy, provider, base_url, model)
+                if settings["team"] and not storage.count_question(
+                    _team_member(visit), policy.daily
+                ):
+                    raise LLMError("limit", (
+                        f"Today's {policy.daily} questions with the team's key are used up. "
+                        "They start again tomorrow, or ask the app's admin for more."))
             if planned is not None:
                 rewrite = planned
                 set_activity("Query ready", f"intent: {rewrite['intent']} · no rewrite needed")
@@ -1697,6 +1776,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
                 rewrite = rewrite_question(
                     question, earlier, effective_key, model, base_url,
                     deny_training=privacy_deny, provider=provider, scripts=docs.index.scripts,
+                    mask=mask,
                 )
                 rewrite_ms = (time.time() - rewrite_t0) * 1000
             standalone_query = rewrite["standalone_query"]
@@ -1764,7 +1844,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
                                 lambda: embed_texts(
                                     effective_key,
                                     embed_model,
-                                    [standalone_query],
+                                    [mask.hide(standalone_query) if mask else standalone_query],
                                     base_url=base_url,
                                     deny_training=privacy_deny,
                                     provider=provider,
@@ -1814,6 +1894,10 @@ def _render_workspace(visit: sharing.Visit) -> None:
                     standalone=standalone_query if rewrite.get("rewritten") else "",
                 )
 
+                if mask is not None:
+                    llm_messages = mask.hide_messages(llm_messages)
+                shown = mask.show if mask is not None else str
+
                 def on_wait(seconds: float) -> None:
                     set_activity("Waiting for the model", f"{used_model} · {seconds:.0f}s")
 
@@ -1847,12 +1931,12 @@ def _render_workspace(visit: sharing.Visit) -> None:
                     if now - last_render >= 0.1:
                         last_render = now
                         answer_placeholder.markdown(
-                            format_citations(full_answer)
+                            format_citations(shown(full_answer))
                             + '<span class="stream-caret"></span>',
                             unsafe_allow_html=True,
                         )
                 generation_ms = (time.time() - gen_t0) * 1000
-                answer = normalize_answer(full_answer)
+                answer = normalize_answer(shown(full_answer))
                 # Final render without the streaming caret.
                 answer_placeholder.markdown(
                     format_citations(answer),

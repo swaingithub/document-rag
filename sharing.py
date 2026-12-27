@@ -12,12 +12,14 @@ from zoneinfo import ZoneInfo
 
 import streamlit as st
 
+import privacy
 import staying
 import storage
 from auth import (
     EDITOR, GUEST, OWNER, VIEWER, TooManyAttempts, User, can, hash_password, load_users,
     login_required, may_create, password_problem, sign_in, user_key, username_problem,
 )
+from llm import PROVIDERS, STRICT, check_connection
 from storage import StorageError, Workspace
 from ui import (
     confirm, dialog, format_token, notify, plain, render_brand, render_welcome, show_copyable,
@@ -397,6 +399,8 @@ def _account_row(visit: Visit) -> None:
     st.caption(f"Signed in as {plain(visit.user.username)}")
     if st.button("Change password", icon=":material/key:", width="stretch"):
         _password_dialog()
+    if visit.admin and st.button("Privacy", icon=":material/lock:", width="stretch"):
+        _privacy_dialog()
     if visit.admin and st.button("Storage", icon=":material/data_usage:", width="stretch"):
         _storage_dialog()
     if visit.admin and st.button("Backup", icon=":material/database:", width="stretch"):
@@ -443,6 +447,66 @@ def warn_admin(visit: Visit) -> None:
 
 def _megabytes(size: float) -> str:
     return f"{size / 1e9:,.1f} GB" if size >= 1e9 else f"{size / 1e6:,.0f} MB"
+
+
+@dialog("Privacy")
+def _privacy_dialog() -> None:
+    if not current_visit().admin:
+        st.error("Only an admin can do this.")
+        return
+    policy = privacy.load_policy(True)
+    private = st.toggle("Private mode", value=policy.private)
+    st.caption("Questions and passages go only to providers that promise not to train on them. "
+               "Everyone uses the providers you approve here.")
+    approved = st.multiselect(
+        "Approved providers", list(privacy.PROMISES), default=policy.approved, disabled=not private,
+        help="Providers without a clear promise, such as Gemini's free plan, can't be approved.",
+    )
+    new_keys: dict[str, str] = {}
+    for name in approved if private else []:
+        promise = privacy.PROMISES[name]
+        st.markdown(f"**{name}**")
+        st.caption(f"{promise.note} [More]({promise.link})")
+        if PROVIDERS[name]["local"]:
+            continue
+        saved = privacy.team_key(name)
+        typed = st.text_input(
+            f"Team key for {name}", type="password", key=f"team_key_{name}",
+            placeholder=f"Saved, ends in {saved[-4:]}" if saved else "Optional",
+            help="Everyone then uses this key and nobody needs their own. It is kept encrypted "
+            "and never shown again.",
+        ).strip()
+        if typed:
+            new_keys[name] = typed
+        elif saved and st.checkbox(f"Remove the saved key for {name}"):
+            new_keys[name] = ""
+    daily = st.number_input(
+        "Questions a day for each person", 1, 10_000, policy.daily,
+        help="With a team key. All guests of a workspace together count as one person.",
+    )
+    hide = st.toggle("Hide personal details", value=policy.hide)
+    st.caption("Phone numbers, email addresses, Aadhaar, PAN, bank accounts and cards are "
+               "replaced before anything is sent, and put back in the answer. Names, addresses "
+               "and other details are not hidden.")
+    if not st.button("Save", type="primary", width="stretch"):
+        return
+    if private and not approved:
+        st.error("Approve at least one provider, or nobody gets answers.")
+        return
+    for name, key in new_keys.items():
+        if key:
+            preset = PROVIDERS[name]
+            with st.spinner(f"Checking the key for {name} ..."):
+                report = check_connection(
+                    name, key, preset["base_url"], preset["model"], deny_training=STRICT)
+            if not report["ok"]:
+                st.error(f"The key for {name} was not saved: {report['message']}")
+                return
+    for name, key in new_keys.items():
+        privacy.save_team_key(name, key)
+    privacy.save_policy(privacy.Policy(private, approved, hide, int(daily)))
+    notify("Privacy settings saved.")
+    st.rerun()
 
 
 @dialog("Storage")

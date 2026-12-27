@@ -102,6 +102,8 @@ Choose a provider in the sidebar (or set its environment variable). Any OpenAI-c
 
 Each provider's default model is set in `PROVIDERS` in `llm.py` (last checked 2026-12-26). Providers retire models often: if you see "has no model called ...", click **Test connection** in the sidebar to list the models your key can use.
 
+**Choosing a Groq model**: the sidebar lists `gpt-oss-120b` (the default), `gpt-oss-20b` and `qwen3.8-27b` with their free daily limit. Each had 200,000 tokens and 100 requests a day in December 2026, shared by everyone on the same Groq account. Groq's other chat models are left out: Prompt Guard and Safeguard check text instead of answering, and `allam-2-7b` can only read about 4,000 tokens at once. The limits are written in `PROVIDERS` in `llm.py`; update them there if your plan changes.
+
 **Speed and failures**: the app asks for low reasoning effort and stops waiting for a silent model after 20 seconds. If a model is retired, rate-limited, slow or returns nothing, it tries another model from the *same provider* where one is configured and says so under the answer. Turn this off with **Switch model if slow or unavailable**. A bad key or a stopped local server is reported straight away.
 
 **Key safety**: a key stored on the server is only sent to that provider's own address. With a changed or custom Base URL, visitors must enter their own key (or set `OPENAI_BASE_URL` on the server to trust one custom endpoint). Base URLs must use `https://`, except on this machine or a private network.

@@ -315,7 +315,7 @@ def test_start_sharing_from_an_app_without_accounts():
         field(app.text_input, label).set_value(value)
     press(app, "Create my account")
     assert not app.exception and storage.role_of(ws, "ada") == "owner"
-    assert rights(app) == EDITS | MANAGES
+    assert rights(app) == (EDITS | MANAGES) - {"Build embeddings"}  # private mode is on
     assert rights(with_token(ws, token)) == set()  # others now need an account to change things
 
 

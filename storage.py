@@ -140,6 +140,8 @@ CREATE TABLE IF NOT EXISTS limits (
 CREATE TABLE IF NOT EXISTS sources (
     file INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE, data BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS drive_files (id_hash TEXT PRIMARY KEY, account TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS questions (
+    day TEXT NOT NULL, who TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (day, who));
 CREATE INDEX IF NOT EXISTS files_of ON files(workspace);
 CREATE INDEX IF NOT EXISTS passages_of ON passages(file);
 CREATE INDEX IF NOT EXISTS messages_of ON messages(workspace, chat);
@@ -1246,6 +1248,41 @@ def usage() -> Usage:
     with _reading() as db:
         used = _used_bytes(db)
     return Usage(used, capacity(), memory())
+
+
+def read_setting(name: str):
+    """A setting of the whole app, or None. Kept encrypted: it may be a key."""
+    with _reading() as db:
+        row = db.execute("SELECT value FROM meta WHERE name = ?", (f"setting {name}",)).fetchone()
+    return _store().open(row["value"], f"setting:{name}") if row else None
+
+
+def save_setting(name: str, value) -> None:
+    with _writing() as db:
+        db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)",
+                   (f"setting {name}", _store().lock(value, f"setting:{name}")))
+
+
+def _today() -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(now()))
+
+
+def questions_today(who: str) -> int:
+    with _reading() as db:
+        row = db.execute("SELECT count FROM questions WHERE day = ? AND who = ?",
+                         (_today(), who)).fetchone()
+    return row["count"] if row else 0
+
+
+def count_question(who: str, limit: int) -> bool:
+    """Count one more question for today; False when the limit was reached."""
+    with _writing() as db:
+        db.execute("DELETE FROM questions WHERE day < ?", (_today(),))
+        db.execute("INSERT OR IGNORE INTO questions VALUES (?, ?, 0)", (_today(), who))
+        return db.execute(
+            "UPDATE questions SET count = count + 1 WHERE day = ? AND who = ? AND count < ?",
+            (_today(), who, limit),
+        ).rowcount == 1
 
 
 def default_page_limit() -> int:

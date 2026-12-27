@@ -210,8 +210,8 @@ def test_daily_limit_for_each_person(team, wire, clock):
     privacy.save_policy(Policy(daily=2))
     app = as_user("Ed", ws)
     assert not [t for t in app.text_input if "API key" in t.label]
-    for _ in range(2):
-        ask(app, QUESTION)
+    for name in ("Asha", "Bala"):  # the same question again would not count
+        ask(app, f"{QUESTION} And of {name}?")
         assert last(app, ws)["content"] == "ok"
     sent = len(wire.requests)
     ask(app, QUESTION)
@@ -221,8 +221,9 @@ def test_daily_limit_for_each_person(team, wire, clock):
     ask(as_user("Ada", ws), QUESTION)  # others have their own
     assert len(wire.requests) > sent
 
-    for expected in ("ok", "ok", "used up"):  # new windows don't give guests more
-        guest = ask(with_token(ws, token), QUESTION)
+    # New windows don't give guests more.
+    for name, expected in (("Dev", "ok"), ("Esha", "ok"), ("Farid", "used up")):
+        guest = ask(with_token(ws, token), f"{QUESTION} And of {name}?")
         assert expected in last(guest, ws)["content"]
     clock.days = 1
     assert "ok" == last(ask(as_user("Ed", ws), QUESTION), ws)["content"]
@@ -430,7 +431,7 @@ def test_secret_words_never_leave_and_come_back(team, wire):
     assert any("personal details and secret words are hidden" in c.value for c in app.caption)
     privacy.save_policy(Policy(hide=False))  # the words don't depend on the admin's setting
     wire.requests.clear()
-    ask(as_user("Ed", ws), QUESTION)
+    ask(as_user("Ed", ws), f"{QUESTION} And the mail?")
     assert "ravi" not in wire.text().casefold() and "98765 43210" in wire.text()
 
 

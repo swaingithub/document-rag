@@ -6,41 +6,56 @@ import html
 import json
 import re
 import uuid
-from functools import wraps
+from functools import lru_cache, wraps
 
 import streamlit as st
 
+from language import words
 from retrieval import Chunk
 
 
+# The look: a printed page and a highlighter. Everything is ink on paper, and
+# yellow is only ever used to mark where an answer comes from.
 # Every colour in the app comes from these tokens; a theme is only a token set.
 _TOKENS = {
-    "Dark": """
-  color-scheme: dark;
-  --bg: #0F1115; --surface: #171A21; --raised: #1F232C;
-  --line: #2A2F3A; --line-strong: #434B5A;
-  --text: #E8EAF0; --muted: #A3ABBA; --faint: #8790A1;
-  --accent: #8AB0FF; --accent-soft: #1A2640; --accent-line: #2F4677;
-  --primary: #2F66E0; --primary-hover: #3F75EC;
-  --danger: #FF9C94; --danger-soft: #331C1E; --danger-line: #6B3438;
-  --warn: #F2C46D; --warn-soft: #2C2415; --warn-line: #5C4A22;
-  --ok: #6FCF97; --code: #12151B;
-""",
     "Light": """
   color-scheme: light;
-  --bg: #F6F7F9; --surface: #FFFFFF; --raised: #EEF1F5;
-  --line: #DFE3EA; --line-strong: #B9C1CE;
-  --text: #171B23; --muted: #525C6D; --faint: #657084;
-  --accent: #1D57CF; --accent-soft: #E9F0FE; --accent-line: #BFD2FA;
-  --primary: #1D57CF; --primary-hover: #1747AB;
-  --danger: #B3261E; --danger-soft: #FDECEA; --danger-line: #F2B8B5;
-  --warn: #7A5200; --warn-soft: #FFF6E0; --warn-line: #EFD592;
-  --ok: #1B7F4B; --code: #F3F5F8;
+  --bg: #FFFFFF; --surface: #F4F5F4; --raised: #E8EAE8;
+  --line: #DFE1DF; --line-strong: #A9AEA9;
+  --text: #151715; --muted: #505650; --faint: #636963;
+  --accent: #151715; --accent-soft: #E3E6E3; --accent-line: #A9AEA9;
+  --primary: #151715; --primary-hover: #3A3F3A; --on-primary: #FFFFFF;
+  --mark: #FFE85A; --on-mark: #151715;
+  --danger: #A8201A; --danger-soft: #FCECEA; --danger-line: #E9B5B1;
+  --warn: #6E4A00; --warn-soft: #FFF5DA; --warn-line: #E5CB86;
+  --ok: #1B7F4B; --code: #F4F5F4; --check: #151715;
+""",
+    "Dark": """
+  color-scheme: dark;
+  --bg: #171917; --surface: #1F221F; --raised: #2D312D;
+  --line: #333833; --line-strong: #5C635C;
+  --text: #ECEEEC; --muted: #B0B6B0; --faint: #969D96;
+  --accent: #ECEEEC; --accent-soft: #333833; --accent-line: #5C635C;
+  --primary: #ECEEEC; --primary-hover: #FFFFFF; --on-primary: #171917;
+  --mark: #F0D743; --on-mark: #171917;
+  --danger: #FF9C94; --danger-soft: #331C1E; --danger-line: #6B3438;
+  --warn: #F2C46D; --warn-soft: #2C2415; --warn-line: #5C4A22;
+  --ok: #6FCF97; --code: #1F221F; --check: #6E776E;
 """,
 }
 
 _CSS = """
 /* ---------- Page ---------- */
+/* Both typefaces come with Streamlit, so no browser has to ask another site. */
+:root {
+  --sans: "Source Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --serif: "Source Serif", "Iowan Old Style", Georgia, serif;
+}
+.stApp, .stApp :is(p, li, label, input, textarea, button, td, th, summary),
+[role="dialog"], [data-testid="stPopoverBody"] { font-family: var(--sans); }
+html, body { background: var(--bg) !important; }  /* seen when scrolling past the edge */
+/* Streamlit fades from its own light colours to these, which flickers in dark mode. */
+summary, [role="tab"], [role="option"], .stApp button, [role="dialog"] button { transition: none !important; }
 .stApp, [data-testid="stBottom"], [data-testid="stBottom"] > div {
   background: var(--bg) !important;
   color: var(--text);
@@ -48,82 +63,98 @@ _CSS = """
 [data-testid="stHeader"] { background: transparent !important; }
 [data-testid="stAppDeployButton"], [data-testid="stMainMenu"], footer { display: none !important; }
 [data-testid="stMainBlockContainer"] {
-  max-width: 820px;
-  padding: 2.5rem 1.5rem 2rem;
+  max-width: 800px;
+  padding: 0.4rem 1.5rem 2rem;
 }
 [data-testid="stBottomBlockContainer"] {
-  max-width: 820px;
-  padding: 0.75rem 1.5rem 1.5rem;
+  max-width: 800px;
+  padding: 0.75rem 1.5rem 1.1rem;
 }
 .stApp :is(h1, h2, h3, h4, p, li, label, summary, td, th) { color: var(--text); }
 [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {
   color: var(--muted) !important;
   opacity: 1 !important;
-  font-size: 0.8rem;
-  line-height: 1.5;
+  font-size: 0.875rem;
+  line-height: 1.45;
 }
-.stApp a { color: var(--accent); }
+.stApp a, [role="dialog"] a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 :focus-visible {
   outline: 2px solid var(--accent) !important;
   outline-offset: 2px !important;
 }
 
 /* ---------- Top bar ---------- */
-.topbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 16px;
-  margin-bottom: 1.5rem;
-  padding-bottom: 14px;
+[data-testid="stHeader"] { pointer-events: none; }
+[data-testid="stHeader"] button { pointer-events: auto; }
+[data-testid="stLayoutWrapper"]:has(> .st-key-topbar) { position: sticky; top: 0; z-index: 99; }
+.st-key-topbar {
+  margin-bottom: 0.75rem;
+  padding: 0.6rem 0;
+  background: var(--bg);
   border-bottom: 1px solid var(--line);
 }
-.brand { display: flex; align-items: center; gap: 10px; }
+.status { color: var(--muted); font-size: 0.9rem; line-height: 1.4; }
+.status b { color: var(--warn); font-weight: 600; }
+.brand { display: flex; align-items: center; gap: 9px; }
+/* A page with one highlighted line. */
 .brand-mark {
-  width: 28px; height: 28px; flex: none;
-  border-radius: 8px;
-  background: var(--primary);
-  display: grid; place-items: center;
-}
-.brand-mark::before {
-  content: "";
-  width: 12px; height: 14px;
+  width: 19px; height: 24px; flex: none;
+  border: 1.6px solid var(--text);
   border-radius: 2px;
-  background: linear-gradient(#fff 0 0) 0 3px/8px 1.6px no-repeat,
-              linear-gradient(#fff 0 0) 0 7px/12px 1.6px no-repeat,
-              linear-gradient(#fff 0 0) 0 11px/10px 1.6px no-repeat;
+  background:
+    linear-gradient(var(--text) 0 0) 3px 4px/10px 1.5px no-repeat,
+    linear-gradient(var(--mark) 0 0) 1.5px 8px/13px 6px no-repeat,
+    linear-gradient(var(--text) 0 0) 3px 16.5px/7px 1.5px no-repeat,
+    var(--bg);
 }
-.brand-name { font-size: 1.05rem; font-weight: 650; letter-spacing: -0.01em; color: var(--text); }
-.chips { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
-.chip {
-  display: inline-flex; align-items: center; gap: 6px;
-  max-width: 100%;
-  padding: 3px 10px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--surface);
-  color: var(--muted);
-  font-size: 0.76rem;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.chip.warn { color: var(--warn); background: var(--warn-soft); border-color: var(--warn-line); }
+.brand-name { font-family: var(--serif); font-size: 1.2rem; font-weight: 600; letter-spacing: -0.01em; color: var(--text); }
 
 /* ---------- Welcome and sign-in ---------- */
-.welcome { margin: 7vh 0 1.1rem; }
+.welcome { margin: 9vh 0 1.4rem; }
 .welcome h2 {
-  margin: 0 0 6px; padding: 0;
-  font-size: 1.6rem; font-weight: 650; letter-spacing: -0.02em; line-height: 1.25;
+  margin: 0 0 8px; padding: 0;
+  font-family: var(--serif);
+  font-size: clamp(1.85rem, 4vw, 2.5rem); font-weight: 600; letter-spacing: -0.02em; line-height: 1.12;
   text-wrap: balance;
 }
-.welcome p { margin: 0; color: var(--muted); font-size: 0.95rem; line-height: 1.55; max-width: 60ch; }
-.st-key-gate { max-width: 440px; margin: 6vh auto 0; }
-.st-key-gate .welcome { margin-top: 1.5rem; }
+.welcome p { margin: 0; color: var(--muted); font-size: 1.06rem; line-height: 1.5; max-width: 56ch; }
+.stApp :is(h1, h2, h3), [role="dialog"] :is(h1, h2, h3) { font-family: var(--serif); font-weight: 600; letter-spacing: -0.01em; }
+
+/* The first page: the form beside a page with its answer marked. */
+[data-testid="stMainBlockContainer"]:has(.st-key-gate) { max-width: none; padding: 0; }
+.st-key-gate { min-height: 100vh; }
+.st-key-gate > div > [data-testid="stHorizontalBlock"], .st-key-gate > [data-testid="stHorizontalBlock"] { gap: 0; min-height: 100vh; align-items: stretch; }
+.st-key-gate_form { max-width: 440px; margin: 0 auto; padding: 5vh 24px 40px; }
+.st-key-gate_form .welcome { margin: 9vh 0 1.2rem; }
+.proof {
+  position: sticky; top: 0; height: 100vh; overflow: hidden;
+  background: var(--mark);
+  display: grid; place-items: center;
+}
+.proof-page {
+  width: min(400px, 78%); padding: 44px 40px 34px;
+  background: #FFF; color: #151715;
+  box-shadow: 0 1px 0 #0002, 0 22px 44px -18px #5a4a0070;
+  font-family: var(--serif); font-size: 1.02rem; line-height: 1.72;
+}
+.proof-page h3, .proof-answer p { margin: 0; color: #151715 !important; }
+.proof-page h3 { font-size: 1.3rem; padding: 0 0 10px; }
+.proof-page p { margin: 0 0 14px; color: #505650 !important; font-family: var(--serif) !important; }
+.proof-page mark { background: #FFE85A; color: #151715; padding: 2px 1px; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
+.proof-page small { display: block; text-align: center; color: #636963; font-size: 0.85rem; }
+.proof-answer {
+  width: min(330px, 70%); margin: -20px 0 0 24%; padding: 16px 20px 17px;
+  background: #151715; box-shadow: 0 18px 34px -16px #5a4a0090;
+  z-index: 1;
+}
+.proof-answer p { color: #FFF !important; font-size: 1.02rem; line-height: 1.45; }
+.proof-answer p:first-child { color: #B0B6B0 !important; font-size: 0.92rem; margin-bottom: 4px; }
+.proof-answer span { background: #FFE85A; color: #151715; padding: 0 5px; white-space: nowrap; }
 [data-testid="stForm"] {
-  background: var(--surface);
-  border: 1px solid var(--line) !important;
-  border-radius: 14px;
-  padding: 1.1rem;
+  background: transparent;
+  border: 0 !important;
+  border-radius: 0;
+  padding: 0;
 }
 
 /* ---------- Sidebar ---------- */
@@ -132,20 +163,28 @@ _CSS = """
   border-right: 1px solid var(--line);
 }
 [data-testid="stSidebar"] h2 {
-  padding: 0 0 0.35rem;
-  font-size: 0.92rem; font-weight: 650; letter-spacing: -0.005em;
+  padding: 0;
+  font-family: var(--sans); font-size: 0.95rem; font-weight: 600; letter-spacing: 0;
 }
-[data-testid="stSidebar"] hr { margin: 0.5rem 0; }
+[data-testid="stSidebarHeader"] { height: 2.75rem; min-height: 0; padding-bottom: 0; margin-bottom: -2.1rem; }
+[data-testid="stSidebarUserContent"] { padding-top: 0.2rem; }
+[data-testid="stSidebarUserContent"] [data-testid="stVerticalBlock"] { gap: 0.6rem; }
+/* Streamlit pulls the next element up under a text; with this gap they would touch. */
+[data-testid="stSidebar"] :is([data-testid="stMarkdownContainer"], [data-testid="stCaptionContainer"], [data-testid="stHeading"]) { margin-bottom: 0; }
+/* ... and without the space that made up for it, or a text sits above the icon beside it. */
+[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] > :last-child { margin-bottom: 0; }
+[data-testid="stSidebar"] hr { margin: 0.35rem 0; }
+[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] > .brand:last-child { min-height: 2rem; margin-bottom: 0.9rem; }
 .stApp hr { border-color: var(--line); }
 
 /* ---------- Buttons ---------- */
 .stApp button[data-testid^="stBaseButton-secondary"],
 [role="dialog"] button[data-testid^="stBaseButton-secondary"] {
-  background: var(--surface);
+  background: var(--bg);
   border: 1px solid var(--line-strong);
   color: var(--text);
 }
-button[data-testid^="stBaseButton-"] { border-radius: 10px; font-weight: 550; }
+button[data-testid^="stBaseButton-"], [data-testid="stPopoverButton"] { border-radius: 6px; font-weight: 500; }
 button[data-testid^="stBaseButton-secondary"]:hover:not(:disabled) {
   background: var(--raised) !important;
   border-color: var(--accent) !important;
@@ -155,12 +194,21 @@ button[data-testid^="stBaseButton-primary"] {
   background: var(--primary) !important;
   border: 1px solid var(--primary) !important;
 }
-button[data-testid^="stBaseButton-primary"], button[data-testid^="stBaseButton-primary"] * { color: #FFF !important; }
+button[data-testid^="stBaseButton-primary"], button[data-testid^="stBaseButton-primary"] *,
+[role="dialog"] button[data-testid^="stBaseButton-primary"] :is(p, span) { color: var(--on-primary) !important; }
 button[data-testid^="stBaseButton-primary"]:hover:not(:disabled) {
   background: var(--primary-hover) !important;
   border-color: var(--primary-hover) !important;
 }
-button[data-testid^="stBaseButton-"]:disabled { opacity: 0.5; cursor: not-allowed; }
+button[data-testid^="stBaseButton-tertiary"], button[data-testid^="stBaseButton-tertiary"] * { color: var(--text); }
+[class*="st-key-answer_actions"] button[data-testid^="stBaseButton-tertiary"] * { color: inherit !important; }
+button[data-testid^="stBaseButton-tertiary"]:hover:not(:disabled) { background: var(--raised) !important; }
+/* Quiet, but still readable: half-transparent buttons turn into grey blocks. */
+button:is([data-testid^="stBaseButton-primary"], [data-testid^="stBaseButton-secondary"]):disabled {
+  background: var(--raised) !important; border-color: transparent !important; cursor: not-allowed;
+}
+button:is([data-testid^="stBaseButton-primary"], [data-testid^="stBaseButton-secondary"]):disabled *,
+[role="dialog"] button:disabled :is(p, span) { color: var(--faint) !important; }
 button[data-testid^="stBaseButton-header"], button[data-testid="stBaseButton-elementToolbar"],
 [data-testid="stExpandSidebarButton"] { color: var(--muted) !important; background: transparent !important; }
 button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-elementToolbar"] *,
@@ -172,19 +220,66 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
 }
 .st-key-confirm_danger button, [role="dialog"] .st-key-confirm_danger button :is(p, span) { color: var(--danger) !important; }
 
-/* Suggested questions */
+/* Menus */
+[data-testid="stPopoverButton"] {
+  background: var(--bg) !important; color: var(--text) !important;
+  border: 1px solid var(--line-strong) !important;
+}
+[data-testid="stPopoverButton"] * { color: var(--text) !important; }
+[data-testid="stPopoverButton"]:is(:hover, [aria-expanded="true"]) { background: var(--raised) !important; }
+/* A menu stays open behind the window it opened. */
+body:has([data-testid="stDialog"]) [data-testid="stPopoverBody"] { opacity: 0; pointer-events: none; }
+[data-testid="stPopoverBody"] {
+  background: var(--bg) !important;
+  border: 1px solid var(--line) !important;
+  border-radius: 8px !important;
+  color: var(--text);
+}
+[data-testid="stPopoverBody"] :is(p, label, summary, h2) { color: var(--text); }
+[data-testid="stPopoverBody"] h2 { font-family: var(--sans); font-size: 0.95rem; padding: 0; }
+.st-key-topbar [data-testid="stPopover"] button, .st-key-topbar button { min-height: 36px; padding: 4px 12px; }
+:is(.st-key-menu_workspace, .st-key-menu_account) [data-testid="stVerticalBlock"] { gap: 2px; }
+:is(.st-key-menu_workspace, .st-key-menu_account) .stButton button {
+  justify-content: flex-start;
+  background: transparent !important; border-color: transparent !important;
+}
+:is(.st-key-menu_workspace, .st-key-menu_account) .stButton button > * { justify-content: flex-start; }
+:is(.st-key-menu_workspace, .st-key-menu_account) .stButton button:hover { background: var(--raised) !important; }
+
+/* The box around a window: white corners would show in dark mode. */
+[data-testid="stDialog"] div:has(> [role="dialog"]) { background: transparent !important; }
+
+/* Suggested questions: a list, not three equal boxes */
+.st-key-suggestions { gap: 0; border-top: 1px solid var(--line); }
 .st-key-suggestions [data-testid="stButton"], .st-key-suggestions .stButton { width: 100%; }
 .st-key-suggestions button {
-  min-height: 48px;
-  padding: 10px 14px;
+  min-height: 52px; padding: 10px 2px;
+  justify-content: space-between;
+  background: transparent !important;
+  border: 0 !important; border-bottom: 1px solid var(--line) !important;
+  border-radius: 0 !important;
 }
+.st-key-suggestions button > * { justify-content: flex-start; }
+.st-key-suggestions button p { font-size: 1.06rem; }
+.st-key-suggestions button::after { content: "\\2192"; color: var(--faint); font-size: 1.1rem; }
+.st-key-suggestions button:hover p { text-decoration: underline; text-underline-offset: 4px; }
+.st-key-suggestions button:hover::after { color: var(--text); }
 
 /* ---------- Inputs ---------- */
+[data-testid="stCheckbox"] label > span + div { background-color: transparent !important; border: 1px solid var(--line-strong) !important; }
+[data-testid="stCheckbox"]:has([role="switch"]) label > span + div { background-color: var(--line-strong) !important; border: 0 !important; }
+[data-testid="stCheckbox"] label[data-selected="true"] > span + div { background-color: var(--check) !important; border-color: var(--check) !important; }
+[data-testid="stRadioOption"] > div > div:first-child { background-color: transparent !important; border: 1.5px solid var(--line-strong) !important; }
+[data-testid="stRadioOption"] > div > div:first-child > div { background-color: transparent !important; }
+[data-testid="stRadioOption"][data-selected] > div > div:first-child { background-color: var(--check) !important; border-color: var(--check) !important; }
+[data-testid="stRadioOption"][data-selected] > div > div:first-child > div { background-color: #FFF !important; }
+[data-testid="stProgress"] [role="progressbar"] > div { background-color: var(--raised) !important; }
+[data-testid="stProgress"] [role="progressbar"] > div > div { background-color: var(--text) !important; }
 [data-testid="stTextInputRootElement"], [data-testid="stTextAreaRootElement"],
 [data-testid="stSelectbox"] [role="group"] {
   background: var(--bg) !important;
   border: 1px solid var(--line-strong) !important;
-  border-radius: 10px !important;
+  border-radius: 6px !important;
 }
 [data-testid="stTextInputRootElement"]:focus-within, [data-testid="stTextAreaRootElement"]:focus-within,
 [data-testid="stSelectbox"] [role="group"]:focus-within {
@@ -197,8 +292,11 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
   color: var(--text) !important;
   outline: none !important;
 }
-.stApp :is(input, textarea)::placeholder { color: var(--faint) !important; opacity: 1; }
-[role="listbox"] { background: var(--surface) !important; border-color: var(--line) !important; }
+:is(.stApp, [role="dialog"], [data-testid="stPopoverBody"]) :is(input, textarea)::placeholder { color: var(--faint) !important; opacity: 1; -webkit-text-fill-color: currentColor; }
+:is(.stApp, [role="dialog"], [data-testid="stPopoverBody"]) :is(input, textarea):disabled { -webkit-text-fill-color: var(--faint); cursor: not-allowed; }
+[role="listbox"], [data-testid$="VirtualDropdown"], [data-testid$="VirtualDropdown"] > div, div:has(> [role="listbox"]) {
+  background: var(--surface) !important; border-color: var(--line-strong) !important;
+}
 [role="option"] { color: var(--text) !important; background: transparent !important; }
 [role="option"] * { color: inherit !important; }
 [role="option"]:is(:hover, [data-focused], [aria-selected="true"]) { background: var(--raised) !important; }
@@ -212,7 +310,7 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
 [data-testid="stFileUploaderDropzone"] {
   background: var(--bg) !important;
   border: 1px dashed var(--line-strong) !important;
-  border-radius: 12px !important;
+  border-radius: 6px !important;
 }
 [data-testid="stFileUploaderDropzone"]:hover { border-color: var(--accent) !important; }
 [data-testid="stFileUploaderDropzone"] * { color: var(--muted); }
@@ -221,19 +319,34 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
 [data-testid="stFileChip"] * { color: var(--text) !important; background: transparent !important; }
 
 /* ---------- Tabs, expanders, notices ---------- */
+/* The turning circle while something is loading. */
+[data-testid="stSpinnerIcon"] { border-color: var(--line-strong) !important; border-top-color: var(--text) !important; }
+[data-testid="stSpinner"] :is(p, div) { color: var(--text); }
+[data-testid="stSkeleton"], [data-testid="stAppSkeleton"] div { background-color: var(--raised) !important; }
+blockquote { border-left-color: var(--line-strong) !important; color: var(--muted); }
+/* Windows and menus are drawn outside .stApp, so they need their own rules. */
+[role="dialog"] :is(td, th, li, label, summary) { color: var(--text) !important; }
+[data-testid="stMarkdownContainer"] :is(td, th) { border-color: var(--line) !important; }
+[role="dialog"] :is([data-testid="stMarkdownContainer"], [data-testid="stCaptionContainer"]) :not(pre) > code {
+  background: var(--raised) !important; color: var(--text) !important;
+}
+[role="dialog"] hr { border-color: var(--line); }
 [data-testid="stTabs"] [role="tab"], [data-testid="stTabs"] [role="tab"] p { color: var(--muted); }
 [data-testid="stTabs"] [role="tab"][aria-selected="true"] p { color: var(--accent); font-weight: 600; }
+[data-testid="stTabs"] [role="tab"] { background: transparent !important; border-bottom: 2px solid transparent; }
+[data-testid="stTabs"] [role="tab"][aria-selected="true"] { border-bottom-color: var(--text); }
+[data-testid="stTabs"] [role="tab"]:hover p { color: var(--text); }
 [data-testid="stExpander"] details {
   background: transparent;
   border: 1px solid var(--line) !important;
-  border-radius: 10px;
+  border-radius: 6px;
 }
-[data-testid="stExpander"] summary { background: transparent !important; color: var(--text); }
+[data-testid="stExpander"] summary, [data-testid="stExpander"] summary:is(:hover, :focus, :active), [data-testid="stExpander"] details[open] > summary { background: transparent !important; color: var(--text); }
 [data-testid="stExpander"] summary:hover, [data-testid="stExpander"] summary:hover * { color: var(--accent) !important; }
 [data-testid="stAlertContainer"] {
   background: var(--accent-soft) !important;
   border: 1px solid var(--accent-line);
-  border-radius: 12px;
+  border-radius: 6px;
 }
 [data-testid="stAlertContainer"]:has([data-testid="stAlertContentWarning"]) {
   background: var(--warn-soft) !important; border-color: var(--warn-line);
@@ -243,34 +356,30 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
 }
 [data-testid="stAlertContainer"] * { color: var(--text) !important; }
 [data-testid="stToast"], [role="dialog"] {
-  background: var(--surface) !important;
+  background: var(--bg) !important;
   border: 1px solid var(--line) !important;
   color: var(--text) !important;
 }
 [data-testid="stToast"] *, [role="dialog"] :is(h1, h2, h3, p) { color: var(--text) !important; }
-[data-testid="stCode"] pre { background: var(--code) !important; border: 1px solid var(--line); border-radius: 10px; }
+[data-testid="stCode"] pre { background: var(--code) !important; border: 1px solid var(--line); border-radius: 6px; }
 [data-testid="stCode"] pre, [data-testid="stCode"] code, [data-testid="stCode"] code * { color: var(--text) !important; }
 
 /* ---------- Conversation ---------- */
 [data-testid="stChatMessage"] { background: transparent !important; padding: 0.4rem 0 !important; }
 [data-testid^="stChatMessageAvatar"] { display: none !important; }
 [data-testid="stChatMessageContent"] { min-width: 0; }
-.user-bubble {
-  width: fit-content;
-  max-width: min(85%, 60ch);
-  margin-left: auto;
-  padding: 10px 15px;
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-line);
-  border-radius: 16px 16px 4px 16px;
+.asked {
+  margin-top: 0.9rem;
+  font-family: var(--serif);
+  font-size: 1.42rem; font-weight: 600; letter-spacing: -0.01em; line-height: 1.28;
   color: var(--text);
-  line-height: 1.5;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
-.ts-caption { font-size: 0.7rem; color: var(--faint); font-variant-numeric: tabular-nums; }
-.ts-caption.user-ts { text-align: right; }
-[data-testid="stChatMessage"] .stMarkdown :is(p, li) { line-height: 1.65; overflow-wrap: anywhere; }
+[data-testid="stChatMessage"]:has(.asked) { border-top: 1px solid var(--line); border-radius: 0; }
+.ts-caption { font-size: 0.875rem; color: var(--faint); font-variant-numeric: tabular-nums; }
+[data-testid="stChatMessage"] .stMarkdown :is(p, li) { font-size: 1.09rem; line-height: 1.6; overflow-wrap: anywhere; }
+.stApp [data-testid="stChatMessage"] [data-testid="stCaptionContainer"] p { font-size: 0.9rem; line-height: 1.45; }
 [data-testid="stChatMessage"] .stMarkdown h1 { font-size: 1.25rem; }
 [data-testid="stChatMessage"] .stMarkdown h2 { font-size: 1.12rem; }
 [data-testid="stChatMessage"] .stMarkdown h3 { font-size: 1rem; }
@@ -278,20 +387,16 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
 [data-testid="stChatMessage"] .stMarkdown table { display: block; max-width: 100%; overflow-x: auto; font-size: 0.88rem; }
 [data-testid="stChatMessage"] .stMarkdown :is(th, td) { padding: 6px 10px; border: 1px solid var(--line); }
 .stApp .stMarkdown code { background: var(--raised); color: var(--text); border-radius: 5px; padding: 1px 5px; }
-.stApp .stMarkdown pre { background: var(--code) !important; border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; }
+.stApp .stMarkdown pre { background: var(--code) !important; border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; }
 .stApp .stMarkdown pre code { background: transparent; padding: 0; }
 .katex-display { overflow-x: auto; overflow-y: hidden; padding: 4px 0; }
-.cite-pill {
-  display: inline;
-  padding: 1px 6px;
-  border-radius: 6px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 0.78em;
-  box-decoration-break: clone;
-  -webkit-box-decoration-break: clone;
+.cite-pill, .source-text mark {
+  background: var(--mark); color: var(--on-mark);
+  box-decoration-break: clone; -webkit-box-decoration-break: clone;
   overflow-wrap: anywhere;
 }
+.cite-pill { display: inline; padding: 1px 5px; font-size: 0.86em; }
+.source-text mark { padding: 1px 0; }
 .activity { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 0.88rem; color: var(--muted); }
 .activity-dot {
   width: 8px; height: 8px; border-radius: 50%;
@@ -308,30 +413,31 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
 
 /* Sources */
 [data-testid="stChatMessage"] [data-testid="stExpanderDetails"] { max-height: 420px; overflow-y: auto; }
-.source-card { padding: 10px 0; border-bottom: 1px solid var(--line); }
+.source-card { display: grid; grid-template-columns: 4.2rem minmax(0, 1fr); padding: 14px 0; border-bottom: 1px solid var(--line); }
 .source-card.last { border-bottom: 0; }
-.source-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 0.85rem; color: var(--text); }
-.source-name { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
-.page-badge { color: var(--accent); font-size: 0.76rem; white-space: nowrap; }
-.source-score { margin-left: auto; color: var(--faint); font-size: 0.72rem; font-variant-numeric: tabular-nums; }
-.source-url { margin-top: 2px; font-size: 0.74rem; color: var(--faint); overflow-wrap: anywhere; }
-.source-text { margin-top: 4px; font-size: 0.82rem; line-height: 1.55; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.source-page { font-family: var(--serif); font-size: 1.05rem; font-weight: 600; color: var(--text); }
+.source-name { font-size: 0.95rem; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.source-url { margin-top: 2px; font-size: 0.875rem; color: var(--faint); overflow-wrap: anywhere; }
+.source-text { margin-top: 4px; font-family: var(--serif); font-size: 0.98rem; line-height: 1.6; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* Copy button: icons are drawn in CSS because st.html strips inline SVG. */
 .copy-btn {
   display: inline-flex; align-items: center; gap: 6px;
-  min-height: 34px; padding: 4px 12px;
+  min-height: 34px; padding: 4px 8px;
   background: transparent;
-  border: 1px solid var(--line-strong); border-radius: 10px;
-  color: var(--muted); font: inherit; font-size: 0.82rem;
+  border: 1px solid transparent; border-radius: 6px;
+  color: var(--muted); font: inherit; font-size: 0.9rem;
   cursor: pointer;
 }
-.copy-btn.wide { width: 100%; justify-content: center; min-height: 44px; font-size: .95rem; color: var(--text); }
+.copy-btn.wide { border-color: var(--line-strong); width: 100%; justify-content: center; min-height: 44px; font-size: .95rem; color: var(--text); }
 [data-testid="stCode"] code { overflow-wrap: anywhere; }
 /* Streamlit's own copy icon is a trap: it is hidden until hovered, and does
    nothing when the browser blocks the clipboard. The app has its own buttons. */
 [data-testid="stCode"] > div:has([data-testid="stElementToolbarButton"]) { display: none !important; }
-.copy-btn:hover { color: var(--text); border-color: var(--accent); background: var(--raised); }
+.copy-btn:hover { color: var(--text); background: var(--raised); }
+[class*="st-key-answer_actions"] button { color: var(--muted) !important; padding: 4px 8px; min-height: 34px; }
+[class*="st-key-answer_actions"] button p { font-size: 0.9rem !important; color: inherit !important; }
+[class*="st-key-answer_actions"] button:hover { color: var(--text) !important; background: var(--raised) !important; }
 .copy-btn::before {
   content: ""; width: 14px; height: 14px; background: currentColor;
   -webkit-mask: var(--icon) center/contain no-repeat; mask: var(--icon) center/contain no-repeat;
@@ -344,15 +450,15 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
 
 /* Question box */
 [data-testid="stChatInput"] {
-  background: var(--surface) !important;
+  background: var(--bg) !important;
   border: 1px solid var(--line-strong) !important;
-  border-radius: 16px !important;
+  border-radius: 8px !important;
 }
 [data-testid="stChatInput"]:focus-within { border-color: var(--accent) !important; box-shadow: 0 0 0 1px var(--accent); }
 [data-testid="stChatInput"] div { background: transparent !important; border-color: transparent !important; }
 [data-testid="stChatInput"] textarea { color: var(--text) !important; outline: none !important; }
-[data-testid="stChatInputSubmitButton"] { background: var(--primary) !important; color: #FFF !important; border-radius: 10px !important; }
-[data-testid="stChatInputSubmitButton"]:disabled { opacity: 0.45; }
+[data-testid="stChatInputSubmitButton"] { background: var(--primary) !important; color: var(--on-primary) !important; border-radius: 6px !important; }
+[data-testid="stChatInputSubmitButton"]:disabled { background: var(--raised) !important; color: var(--faint) !important; }
 
 /* Chat and file rows: a name, then an icon-only delete button */
 :is(.st-key-chat_rows, .st-key-file_rows) [data-testid="stHorizontalBlock"] { flex-wrap: nowrap; }
@@ -369,13 +475,18 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
 [class*="st-key-open_chat_"] button > * { min-width: 0; justify-content: flex-start; }
 [class*="st-key-open_chat_"] button p {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  font-size: 0.86rem; font-weight: 450;
+  font-size: 0.95rem; font-weight: 400;
 }
 [class*="st-key-row_open_"] [class*="st-key-open_chat_"] button { background: var(--accent-soft) !important; }
 [class*="st-key-row_open_"] [class*="st-key-open_chat_"] button p { color: var(--accent); font-weight: 600; }
 :is([class*="st-key-delete_chat_"], [class*="st-key-delete_file_"], [class*="st-key-update_file_"]) button { width: 36px; padding: 0; }
 :is([class*="st-key-delete_chat_"], [class*="st-key-delete_file_"]) button:hover * { color: var(--danger) !important; }
 [class*="st-key-update_file_"] button:hover * { color: var(--accent) !important; }
+/* With a mouse, a row's own buttons wait until the row is pointed at. */
+@media (hover: hover) and (pointer: fine) {
+  :is(.st-key-chat_rows, .st-key-file_rows) :is([class*="st-key-delete_"], [class*="st-key-update_"]) button { opacity: 0; }
+  :is(.st-key-chat_rows, .st-key-file_rows) [data-testid="stHorizontalBlock"]:is(:hover, :focus-within) button { opacity: 1; }
+}
 /* The label stays available to screen readers. */
 :is([class*="st-key-delete_chat_"], [class*="st-key-delete_file_"], [class*="st-key-update_file_"]) button [data-testid="stMarkdownContainer"] {
   position: absolute; width: 1px; height: 1px;
@@ -384,9 +495,9 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
 
 /* File filter */
 [data-testid="stMultiSelect"] [role="group"]:not([aria-label="Selected values"]) {
-  background: var(--surface) !important;
+  background: var(--bg) !important;
   border: 1px solid var(--line-strong) !important;
-  border-radius: 10px !important;
+  border-radius: 6px !important;
 }
 [data-testid="stMultiSelect"] [role="group"]:not([aria-label="Selected values"]):focus-within {
   border-color: var(--accent) !important;
@@ -397,7 +508,7 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
 }
 [data-testid="stMultiSelect"] svg { color: var(--muted) !important; }
 [data-testid="stMultiSelect"] [data-tag] { background: var(--primary) !important; }
-[data-testid="stMultiSelect"] [data-tag], [data-testid="stMultiSelect"] [data-tag] * { color: #FFF !important; }
+[data-testid="stMultiSelect"] [data-tag], [data-testid="stMultiSelect"] [data-tag] * { color: var(--on-primary) !important; }
 
 /* File list */
 [data-testid="stNumberInputContainer"], [data-testid="stNumberInputContainer"] :is(div, input, button) {
@@ -406,38 +517,47 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
 [data-testid="stNumberInputContainer"] button:hover { background: var(--raised) !important; }
 .doc-item a, .source-url a { color: var(--accent); text-decoration: none; }
 .doc-item a:hover, .source-url a:hover { text-decoration: underline; }
-.space-name { font-size: 1.05rem; font-weight: 650; color: var(--text); overflow-wrap: anywhere; }
-.online { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: .84rem; }
+.space-name { font-family: var(--serif); font-size: 1.35rem; line-height: 1.2; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.online { margin-top: -4px; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: .9rem; }
 .online span { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
 .event {
   display: flex; justify-content: space-between; gap: 16px; padding: 8px 0;
   border-bottom: 1px solid var(--line); color: var(--text); font-size: .9rem;
 }
 .event span { overflow-wrap: anywhere; min-width: 0; }
-.event time { color: var(--faint); white-space: nowrap; font-size: .8rem; }
+.event time { color: var(--faint); white-space: nowrap; font-size: .875rem; }
 .doc-item {
   display: flex; justify-content: space-between; gap: 10px;
   padding: 6px 0;
-  font-size: 0.82rem; color: var(--text);
+  font-size: 0.95rem; color: var(--text);
 }
 .doc-item span:first-child { overflow-wrap: anywhere; min-width: 0; }
 .doc-count { flex: none; color: var(--faint); font-variant-numeric: tabular-nums; }
 
 /* ---------- Phones and touch ---------- */
+@media (max-width: 860px) {
+  .st-key-gate [data-testid="stColumn"]:has(.proof) { display: none; }
+  .st-key-gate [data-testid="stColumn"] { min-width: 100%; }
+}
 @media (max-width: 640px) {
-  [data-testid="stMainBlockContainer"] { padding: 3.5rem 1rem 1rem; }
+  [data-testid="stMainBlockContainer"] { padding: 0.25rem 1rem 1rem; }
   [data-testid="stBottomBlockContainer"] { padding: 0.5rem 1rem 1rem; }
   .welcome { margin-top: 1.75rem; }
-  .welcome h2 { font-size: 1.35rem; }
-  .user-bubble { max-width: 92%; }
-  .st-key-gate { margin-top: 0; }
+  .asked { font-size: 1.25rem; }
+  /* One row: the arrow that opens the sidebar, then the two buttons. */
+  .status { display: none; }
+  .st-key-topbar { flex-wrap: nowrap !important; justify-content: flex-end !important; padding-left: 52px; }
+  .st-key-topbar > :first-child { display: none; }
+  .st-key-gate_form { padding-top: 24px; }
+  .st-key-gate_form .welcome { margin-top: 2.5rem; }
+  .source-card { grid-template-columns: 3.2rem minmax(0, 1fr); }
   /* 16px stops iPhones zooming the page when a field is tapped. */
   .stApp :is(input, textarea) { font-size: 16px !important; }
 }
 @media (pointer: coarse), (max-width: 640px) {
   .stApp button[data-testid^="stBaseButton-secondary"], button[data-testid^="stBaseButton-primary"],
   [role="dialog"] button[data-testid^="stBaseButton-secondary"], .copy-btn,
-  [data-testid="stExpander"] summary { min-height: 44px; }
+  [data-testid="stPopoverButton"], .st-key-topbar button, [data-testid="stExpander"] summary { min-height: 44px !important; }
   :is(.st-key-chat_rows, .st-key-file_rows) button { min-height: 44px; }
   :is([class*="st-key-delete_chat_"], [class*="st-key-delete_file_"], [class*="st-key-update_file_"]) button { width: 44px; }
   [data-testid="stChatInputSubmitButton"] { min-width: 44px; min-height: 44px; }
@@ -448,8 +568,8 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
 """
 
 
-def apply_theme(theme: str = "Dark") -> None:
-    tokens = _TOKENS.get(theme, _TOKENS["Dark"])
+def apply_theme(theme: str = "Light") -> None:
+    tokens = _TOKENS.get(theme, _TOKENS["Light"])
     st.html(f"<style>:root {{{tokens}}}\n{_CSS}</style>")
 
 
@@ -464,18 +584,30 @@ def render_brand() -> None:
     st.markdown(_brand_html(), unsafe_allow_html=True)
 
 
-def render_top_bar(state, provider: str, model: str, ready: bool, ai_off: bool = False) -> None:
+def render_status(place, state, model: str, ready: bool, ai_off: bool = False) -> None:
+    """What can be asked, and who answers, in one quiet line of the top bar."""
     files = len({c.filename for c in state.chunks})
-    chips = f'<span class="chip">{files} file{"" if files == 1 else "s"}</span>' if files else ""
+    parts = [f"{files} file{'' if files == 1 else 's'}"] if files else []
     if ai_off:
-        chips += '<span class="chip">AI off</span>'
+        parts.append("AI off")
     elif ready:
-        chips += f'<span class="chip">{html.escape(provider)} · {html.escape(model)}</span>'
+        parts.append(html.escape(model.split("/")[-1]))
     else:
-        chips += '<span class="chip warn">API key needed</span>'
-    st.markdown(
-        f'<div class="topbar">{_brand_html()}<div class="chips">{chips}</div></div>',
-        unsafe_allow_html=True,
+        parts.append("<b>API key needed</b>")
+    place.html(f'<div class="status">{" · ".join(parts)}</div>')
+
+
+def render_proof() -> None:
+    """The first page's picture: what the app does, shown instead of told."""
+    st.html(
+        '<div class="proof" aria-hidden="true"><div style="width:100%;display:grid;'
+        'justify-items:center"><div class="proof-page"><h3>Notice period</h3>'
+        "<p>During probation, either side may end employment with 15 days of notice. "
+        "<mark>After confirmation, the notice period is 60 days.</mark> "
+        "Both sides may agree on a shorter period in writing.</p>"
+        "<p>Unused leave is paid out with the final salary.</p><small>14</small></div>"
+        '<div class="proof-answer"><p>How long is my notice period?</p>'
+        "<p>60 days, once you are confirmed. <span>Handbook, p. 14</span></p></div></div></div>"
     )
 
 
@@ -489,12 +621,27 @@ def render_welcome(title: str, text: str) -> None:
 DRIVE = ("https://drive.google.com/", "https://docs.google.com/")
 
 
-def _source_card(chunk: Chunk, score: float, is_last: bool) -> str:
-    score_html = (
-        f'<span class="source-score" title="Relevance score">{score:.3f}</span>'
-        if abs(score - 1.0) > 1e-9
-        else ""
-    )
+_TOKEN = re.compile(r"[^\s.,;:!?()\[\]{}\"'<>/|\u0964]+")
+
+
+@lru_cache(maxsize=50_000)
+def _word_of(token: str) -> tuple[str, ...]:
+    return tuple(words(token))
+
+
+@lru_cache(maxsize=2_000)
+def _marked(text: str, wanted: frozenset[str]) -> str:
+    """The text as HTML, with the words of the question highlighted."""
+    parts, last = [], 0
+    for match in _TOKEN.finditer(text) if wanted else ():
+        if wanted.intersection(_word_of(match.group())):
+            parts += [html.escape(text[last:match.start()]),
+                      f"<mark>{html.escape(match.group())}</mark>"]
+            last = match.end()
+    return "".join(parts) + html.escape(text[last:])
+
+
+def _source_card(chunk: Chunk, wanted: frozenset[str], is_last: bool) -> str:
     url_html = ""
     if chunk.url:
         section = f"{html.escape(chunk.section)} · " if chunk.section else ""
@@ -506,20 +653,22 @@ def _source_card(chunk: Chunk, score: float, is_last: bool) -> str:
         url_html = f'<div class="source-url">{section}{link}{shown}</div>'
     return (
         f'<div class="source-card{" last" if is_last else ""}">'
-        f'<div class="source-head">'
-        f'<span class="source-name">{html.escape(chunk.filename)}</span>'
-        f'<span class="page-badge">Page {chunk.page}</span>{score_html}</div>'
-        f'{url_html}<div class="source-text">{html.escape(chunk.text)}</div></div>'
+        f'<div class="source-page" title="Page {chunk.page}">p. {chunk.page}</div>'
+        f'<div><div class="source-name">{html.escape(chunk.filename)}</div>'
+        f'{url_html}<div class="source-text">{_marked(chunk.text, wanted)}</div></div></div>'
     )
 
 
-def render_sources_panel(retrieved: list[tuple[Chunk, float]], expanded: bool = False) -> None:
+def render_sources_panel(
+    retrieved: list[tuple[Chunk, float]], expanded: bool = False, question: str = ""
+) -> None:
     """Sources list. The browser opens and closes it, so it always responds."""
+    wanted = frozenset(words(question))
     with st.expander(f"Sources ({len(retrieved)})", expanded=expanded):
         # st.html, not Markdown: document text must never be read as Markdown.
         st.html("".join(
-            _source_card(chunk, score, i == len(retrieved) - 1)
-            for i, (chunk, score) in enumerate(retrieved)
+            _source_card(chunk, wanted, i == len(retrieved) - 1)
+            for i, (chunk, _score) in enumerate(retrieved)
         ))
 
 
@@ -563,6 +712,7 @@ def render_copy_button(text: str, label: str = "Copy", wide: bool = False) -> No
         }})();
         </script>
         """,
+        width="stretch" if wide else "content",
         unsafe_allow_javascript=True,
     )
 

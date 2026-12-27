@@ -4,7 +4,7 @@
 
 Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, ask questions in plain English, and get grounded answers with inline `[Filename, Page X]` citations — all running locally with no GPU, no PyTorch, and no local model downloads.
 
-**Live app:** https://document-rag-app.streamlit.app/
+**Live app:** https://docuask.up.railway.app
 
 ## Stack
 

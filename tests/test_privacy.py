@@ -504,3 +504,41 @@ def test_other_workspaces_are_not_affected(team):
     other, _ = space("ada", name="Other")
     protect(ws, secret=True, words=["Acme"])
     assert privacy.load_protection(other) == Protection()
+
+
+# --- choosing a model -----------------------------------------------------------
+
+def test_groq_models_are_offered_with_their_limits(team, wire):
+    ws, _token = team
+    privacy.save_team_key("Groq", "team key")
+    app = as_user("Ed", ws)
+    menu = field(app.selectbox, "Model")
+    assert menu.options == [
+        "gpt-oss-120b · 200K/day", "gpt-oss-20b · 200K/day", "qwen3.8-27b · 200K/day"]
+    assert any("Best answers. Groq's free plan: 200,000 tokens" in c.value for c in app.caption)
+    assert menu.value == "openai/gpt-oss-120b" and "100 requests a day" in menu.help
+    menu.select("qwen/qwen3.8-27b").run()
+    ask(app, QUESTION)
+    assert {r["model"] for r in wire.requests} == {"qwen/qwen3.8-27b"}
+    assert wire.requests[-1]["reasoning_effort"] == "none"
+
+
+def test_any_groq_model_can_be_typed_without_private_mode():
+    ws, token = space()
+    app = with_token(ws, token)
+    assert field(app.selectbox, "Model").value == "openai/gpt-oss-120b"
+    assert "Model" not in {t.label for t in app.text_input}
+    field(app.selectbox, "Provider").select("OpenAI").run()
+    assert "Model" in {t.label for t in app.text_input}
+
+
+@pytest.mark.parametrize("chosen", privacy.models("Groq"))
+def test_every_other_model_is_tried_when_one_is_used_up(chosen):
+    chain = llm.model_chain("Groq", chosen)
+    assert chain[0] == chosen and sorted(chain) == sorted(privacy.models("Groq"))
+
+
+def test_models_are_described_completely():
+    for name, preset in llm.PROVIDERS.items():
+        if "about" in preset:
+            assert set(preset["about"]) == set(privacy.models(name))

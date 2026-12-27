@@ -160,6 +160,10 @@ No program can stop a provider once it has the text. What helps is its contract,
 - **Turn on Zero Data Retention** in Groq's settings (Data Controls). It belongs to a Groq account, so it covers everyone only with a team key.
 - **Team key**: an admin saves one key per provider. It is kept encrypted, never shown again, and limited to 50 questions a day for each person; the guests of a workspace share one limit.
 - **Personal details** (phone numbers, email addresses, UPI, Aadhaar, PAN, bank accounts and cards) are replaced by placeholders before anything is sent and put back in the answer. This works by pattern, so it can miss unusual spellings. Names, addresses and everything else are sent as they are.
+- **Each workspace has a level**, which its owner sets under **Protection**:
+  - *Protected*: as described here. The owner can also list **secret words**, such as names of clients or projects. The provider sees `{{SECRET_1}}`, the answer shows the real word. Only words on the list are hidden, in the spellings that are on it.
+  - *Secret*: AI is off. People get the matching passages and pages, and nothing is sent to an AI provider.
+- **See what was sent**: under each answer, the exact text that went to the provider. It is kept encrypted with the chat and deleted with it.
 - **What is sent**: the question, recent chat when needed, file names, and up to 4 passages (12 for a summary). Never whole files. Search by meaning is off in private mode, because it would send all text.
 
 ## Staying signed in

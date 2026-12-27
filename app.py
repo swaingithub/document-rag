@@ -52,6 +52,7 @@ from llm import (
     explain_error,
     generate_answer,
     other_language,
+    plain_query,
     plan_query,
     resolve_api_key,
     rewrite_question,
@@ -882,12 +883,16 @@ def update_embeddings(
     deny_training: bool = True, provider: str = "", hide: bool = True,
 ) -> int:
     """Embed the passages that have no vector yet (enables search by meaning)."""
+    protection = privacy.load_protection(workspace_id)
+    if protection.secret:
+        raise LLMError("private", "AI is off in this workspace. Nothing was sent.")
     pending = storage.passages_to_embed(workspace_id, model)
     if not pending:
         return 0
+    mask = privacy.Mask(protection.words, personal=hide)
     made = embed_texts(
         api_key, model,
-        [privacy.Mask().hide(text) if hide else text for _id, text in pending], base_url=base_url,
+        [mask.hide(text) for _id, text in pending], base_url=base_url,
         deny_training=deny_training, provider=provider,
     )
     if sharing.allowed("edit") is None:
@@ -1348,6 +1353,15 @@ def _render_private_model_section(visit: sharing.Visit, policy: privacy.Policy) 
 def _render_model_section(state: AppState, visit: sharing.Visit) -> dict:
     """Draw the model settings and return the ones the question needs."""
     policy = privacy.load_policy(visit.accounts)
+    if privacy.load_protection(visit.space.id).secret:
+        st.header("AI model", anchor=False)
+        st.caption("AI is off in this workspace. You get the matching passages, and nothing is "
+                   "sent to an AI provider.")
+        return {
+            "provider": "", "model": "", "base_url": "", "effective_key": None, "team": False,
+            "privacy_deny": STRICT, "allow_fallback": False, "embedding_model": "",
+            "policy": policy, "hide": False,
+        }
     if policy.private:
         return _render_private_model_section(visit, policy)
     st.header("AI model", anchor=False)
@@ -1524,6 +1538,20 @@ def _bubble(question: str, by: str, at: str) -> str:
             f'<div class="ts-caption user-ts">{caption}</div>')
 
 
+@dialog("What was sent", width="large")
+def _sent_dialog(sent: dict) -> None:
+    st.write(f"This is everything that went to **{plain(sent['provider'])}** for this answer. "
+             "Words in {{double brackets}} were hidden there; the app put the real ones back.")
+    for part in sent["parts"]:
+        st.subheader(part["purpose"], anchor=False)
+        st.caption(f"Model: {plain(part['model'])}")
+        st.code(part["text"], language=None, wrap_lines=True, height=280)
+        if part["instructions"] and st.toggle(
+            "Show the app's instructions to the model", key=f"instructions_{part['purpose']}"
+        ):
+            st.code(part["instructions"], language=None, wrap_lines=True, height=280)
+
+
 def _render_history(state: AppState, visit: sharing.Visit, busy: bool) -> None:
     last = len(state.messages) - 1
     for idx, message in enumerate(state.messages):
@@ -1555,6 +1583,12 @@ def _render_history(state: AppState, visit: sharing.Visit, busy: bool) -> None:
                     st.caption("The answer is being written ...")
                 elif content.strip():
                     render_copy_button(content)
+            if author == "assistant" and "sent" in message:
+                if not message["sent"]["parts"]:
+                    st.caption(":material/lock: Nothing was sent to an AI provider")
+                elif st.button("See what was sent", key=f"sent_{message['id']}",
+                               icon=":material/visibility:", type="tertiary"):
+                    _sent_dialog(message["sent"])
             if author == "assistant" and ts:
                 st.markdown(f'<div class="ts-caption">{ts}</div>', unsafe_allow_html=True)
 
@@ -1638,7 +1672,9 @@ def _render_workspace(visit: sharing.Visit) -> None:
     privacy_deny, allow_fallback = settings["privacy_deny"], settings["allow_fallback"]
     embedding_model = settings["embedding_model"]
 
-    render_top_bar(state, provider, model, ready=effective_key is not None)
+    protection = privacy.load_protection(space.id)
+    render_top_bar(state, provider, model, ready=effective_key is not None,
+                   ai_off=protection.secret)
     sharing.render_new_token()
     show_notices("main")
 
@@ -1669,12 +1705,14 @@ def _render_workspace(visit: sharing.Visit) -> None:
     else:
         prompt = "Ask about your documents"
     question = st.chat_input(prompt, key="question")
-    if provider:
-        st.bottom.caption(
-            f":material/lock: {privacy.label(provider, settings['policy'], settings['hide'])}"
-            if settings["policy"].private or provider in privacy.PROMISES
-            else f":material/info: {privacy.label(provider, settings['policy'], settings['hide'])}"
-        )
+    local = provider in PROVIDERS and PROVIDERS[provider]["local"]
+    secret_words = [] if local else protection.words
+    if protection.secret:
+        st.bottom.caption(":material/lock: AI is off here: nothing is sent to an AI provider")
+    elif provider:
+        safe = settings["policy"].private or provider in privacy.PROMISES
+        st.bottom.caption(f":material/{'lock' if safe else 'info'}: " + privacy.label(
+            provider, settings["policy"], settings["hide"], bool(secret_words)))
     if not question:
         question = st.session_state.pop("pending_question", None)
 
@@ -1696,7 +1734,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
                     # question has just taken the place of these buttons.
                     st.button(suggestion, key=f"suggest_{suggestion}", width="stretch",
                               on_click=_ask_next, args=(suggestion,))
-            if effective_key is None:
+            if effective_key is None and not protection.secret:
                 st.caption("To get written answers, choose a provider and enter an API key "
                            "in the sidebar, under AI model.")
         return
@@ -1714,11 +1752,23 @@ def _render_workspace(visit: sharing.Visit) -> None:
             _bubble(question, visit.name, sharing.when(storage.now())), unsafe_allow_html=True
         )
 
-    has_key = effective_key is not None
+    has_key = effective_key is not None and not protection.secret
     embed_model = (embedding_model or "").strip() or state.embedding_model
     if settings["policy"].private:
         embed_model = ""  # only the question and the best passages are sent
-    mask = privacy.Mask() if settings["hide"] else None
+    mask = None
+    if settings["hide"] or secret_words:
+        mask = privacy.Mask(secret_words, personal=settings["hide"])
+    sent: dict = {"provider": "", "parts": []}  # shown by "See what was sent"
+
+    def record(purpose: str, messages: list[dict]) -> None:
+        sent["provider"] = provider
+        sent["parts"].append({
+            "purpose": purpose, "model": model,
+            "instructions": "\n\n".join(m["content"] for m in messages if m["role"] == "system"),
+            "text": "\n\n".join(m["content"] for m in messages if m["role"] != "system"),
+        })
+
 
     # ---- Assistant turn ----
     with st.chat_message("assistant"):
@@ -1761,12 +1811,17 @@ def _render_workspace(visit: sharing.Visit) -> None:
             if has_key and (planned is None or planned["intent"] != "metadata"):
                 policy = privacy.load_policy(visit.accounts)
                 privacy.check(policy, provider, base_url, model)
+                if privacy.load_protection(space.id) != protection:
+                    raise LLMError("private", "The protection of this workspace has just changed. "
+                                              "Nothing was sent. Ask again.")
                 if settings["team"] and not storage.count_question(
                     _team_member(visit), policy.daily
                 ):
                     raise LLMError("limit", (
                         f"Today's {policy.daily} questions with the team's key are used up. "
                         "They start again tomorrow, or ask the app's admin for more."))
+            if planned is None and not has_key:
+                planned = plain_query(question, earlier)  # without a key, or with AI off
             if planned is not None:
                 rewrite = planned
                 set_activity("Query ready", f"intent: {rewrite['intent']} · no rewrite needed")
@@ -1777,6 +1832,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
                     question, earlier, effective_key, model, base_url,
                     deny_training=privacy_deny, provider=provider, scripts=docs.index.scripts,
                     mask=mask,
+                    on_send=lambda messages: record("To understand the question", messages),
                 )
                 rewrite_ms = (time.time() - rewrite_t0) * 1000
             standalone_query = rewrite["standalone_query"]
@@ -1838,13 +1894,15 @@ def _render_workspace(visit: sharing.Visit) -> None:
                     and has_key
                 ):
                     try:
+                        searched = mask.hide(standalone_query) if mask else standalone_query
+                        record("To search by meaning", [{"role": "user", "content": searched}])
                         query_vector = np.asarray(
                             # Optional extra: never let it hold up the answer.
                             run_with_deadline(
                                 lambda: embed_texts(
                                     effective_key,
                                     embed_model,
-                                    [mask.hide(standalone_query) if mask else standalone_query],
+                                    [searched],
                                     base_url=base_url,
                                     deny_training=privacy_deny,
                                     provider=provider,
@@ -1885,6 +1943,9 @@ def _render_workspace(visit: sharing.Visit) -> None:
             elif not retrieved:
                 st.markdown(FALLBACK_ANSWER)
                 answer = FALLBACK_ANSWER
+            elif protection.secret:
+                answer = "AI is off in this workspace. These passages match your question best."
+                answer_placeholder.markdown(answer)
             elif not has_key:
                 error = MISSING_KEY_ERROR
             else:
@@ -1896,6 +1957,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
 
                 if mask is not None:
                     llm_messages = mask.hide_messages(llm_messages)
+                record("To write the answer", llm_messages)
                 shown = mask.show if mask is not None else str
 
                 def on_wait(seconds: float) -> None:
@@ -1905,6 +1967,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
                     nonlocal used_model, switch_note
                     used_model = following
                     switch_note = f"Answered by {following}, because {reason}"
+                    sent["parts"][-1]["model"] += f", then {following}"
                     set_activity("Trying another model", following)
                     get_logger().info(
                         "model_switch provider=%s from=%s to=%s reason=%s",
@@ -1972,7 +2035,9 @@ def _render_workspace(visit: sharing.Visit) -> None:
             "content": error or answer,
             "sources": results_ui,
             # Open the sources when there is no written answer to read.
-            "sources_expanded": bool(error) or answer.strip() == FALLBACK_ANSWER,
+            "sources_expanded": (
+                bool(error) or protection.secret or answer.strip() == FALLBACK_ANSWER),
+            "sent": sent,
         }
         notes = [switch_note] if switch_note else []
         if chosen_files:

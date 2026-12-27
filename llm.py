@@ -745,7 +745,7 @@ def _parse_rewrite(text: str, question: str) -> dict:
     }
 
 
-def _plain_query(question: str, history: list[dict]) -> dict:
+def plain_query(question: str, history: list[dict]) -> dict:
     """Search plan used when the rewrite is unavailable or too slow."""
     previous = next(
         (m.get("content") or "" for m in reversed(history) if m.get("role") == "user"), ""
@@ -772,12 +772,13 @@ def rewrite_question(
     timeout: float = REWRITE_TIMEOUT,
     scripts: tuple[str, ...] = (),
     mask=None,
+    on_send=lambda _messages: None,
 ) -> dict:
     """Use the LLM to rewrite the question into a standalone query, detect intent,
     and generate keyword variants. Falls back to a plain search on failure,
     missing key, or after ``timeout`` seconds."""
     if not api_key or not api_key.strip():
-        return _plain_query(question, history)
+        return plain_query(question, history)
 
     context_lines = []
     for m in [m for m in history if not m.get("is_error")][-4:]:
@@ -803,6 +804,7 @@ def rewrite_question(
     ]
     if mask is not None:
         messages = mask.hide_messages(messages)
+    on_send(messages)
 
     def ask() -> str:
         kind = langchain_kind(provider)
@@ -831,7 +833,7 @@ def rewrite_question(
             reply = mask.show(reply)
         return _parse_rewrite(reply, question)
     except Exception:
-        return _plain_query(question, history)
+        return plain_query(question, history)
 
 def build_meta_header(chunks: list[Chunk]) -> str:
     """One-line file inventory so the LLM can answer document-level questions."""

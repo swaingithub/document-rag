@@ -19,7 +19,9 @@ from auth import (
     login_required, may_create, password_problem, sign_in, user_key, username_problem,
 )
 from storage import StorageError, Workspace
-from ui import confirm, dialog, format_token, notify, plain, render_brand, render_welcome
+from ui import (
+    confirm, dialog, format_token, notify, plain, render_brand, render_welcome, show_copyable,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -668,7 +670,7 @@ def _render_invites(visit: Visit) -> None:
     if st.button("Create invitation link", icon=":material/link:", type="primary",
                  width="stretch"):
         code = storage.create_invite(visit.space.id, role, visit.name, uses)
-        st.code(f"{_app_address()}/?invite={code}", language=None)
+        show_copyable(f"{_app_address()}/?invite={code}", "link")
         st.caption(f"Copy it now: it's shown only once. It works for {storage.INVITE_DAYS} days.")
     for invite in storage.invites(visit.space.id):
         left, right = st.columns([3, 1], vertical_alignment="center")
@@ -693,7 +695,7 @@ def _render_link(visit: Visit, owner: bool) -> None:
         st.caption("Off: only the people above can open this workspace.")
         return
     if space.token:
-        st.code(format_token(space.token), language=None)
+        show_copyable(format_token(space.token), "token")
         st.caption("Send this token to people who should only read and ask.")
     if owner and st.button("Make a new token", icon=":material/autorenew:", width="stretch",
                            help="The old token stops working for everyone."):
@@ -811,7 +813,7 @@ def render_workspace_section(visit: Visit) -> None:
         history_dialog()
     if not visit.accounts and visit.space.token:
         with st.expander("Workspace token"):
-            st.code(format_token(visit.space.token), language=None)
+            show_copyable(format_token(visit.space.token), "token")
             st.caption("Enter it on another device to open the same documents. "
                        "Share it only with people who should see them.")
 
@@ -819,7 +821,7 @@ def render_workspace_section(visit: Visit) -> None:
 @dialog("Leave this workspace?")
 def _leave_dialog(token: str) -> None:
     st.write("Your documents stay saved, but you need this token to get back in. Copy it first.")
-    st.code(format_token(token), language=None)
+    show_copyable(format_token(token), "token")
     confirm("", "Leave workspace", leave)
 
 
@@ -840,7 +842,7 @@ def render_new_token() -> None:
         return
     with st.container(key="new_token"):
         st.warning("Save your workspace token now. It's the only way back to these documents.")
-        st.code(format_token(st.session_state["workspace_token"]), language=None)
+        show_copyable(format_token(st.session_state["workspace_token"]), "token")
         if st.button("I've saved it", icon=":material/check:"):
             st.session_state.pop("_new_token")
             st.rerun()

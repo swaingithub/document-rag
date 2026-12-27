@@ -1310,6 +1310,23 @@ def _team_member(visit: sharing.Visit) -> str:
     return visit.key or f"guests of {visit.space.id}"
 
 
+def _pick_model(provider: str, key: str, *, others: bool) -> str:
+    """Choose one of the provider's known models. ``others``: or type a name."""
+    preset = PROVIDERS[provider]
+    about = preset.get("about", {})
+
+    def described(name: str) -> str:
+        return f"{name.split('/')[-1]} · {about[name][0]}" if name in about else name
+
+    chosen = st.selectbox(
+        "Model", privacy.models(provider), key=key, format_func=described,
+        accept_new_options=others, help=preset.get("limits"),
+    )
+    if chosen in about:
+        st.caption(f"{about[chosen][1]} {preset['limit']}")
+    return (chosen or preset["model"]).strip()
+
+
 def _render_private_model_section(visit: sharing.Visit, policy: privacy.Policy) -> dict:
     """Private mode: only approved providers, at their own address."""
     st.header("AI model", anchor=False)
@@ -1328,7 +1345,7 @@ def _render_private_model_section(visit: sharing.Visit, policy: privacy.Policy) 
     warm_up(provider)
     model = privacy.models(provider)[0]
     if len(privacy.models(provider)) > 1:
-        model = st.selectbox("Model", privacy.models(provider), key=f"private_model_{provider}")
+        model = _pick_model(provider, f"private_model_{provider}", others=False)
     team = privacy.team_key(provider)
     typed = ""
     if team:
@@ -1370,7 +1387,10 @@ def _render_model_section(state: AppState, visit: sharing.Visit) -> dict:
     preset = PROVIDERS[provider]
     warm_up(provider)
     custom_url = st.container()
-    model = st.text_input("Model", value=preset["model"], key=f"model_{provider}").strip()
+    if preset.get("about"):
+        model = _pick_model(provider, f"model_{provider}", others=True)
+    else:
+        model = st.text_input("Model", value=preset["model"], key=f"model_{provider}").strip()
     api_key_input = ""
     if not preset["local"]:
         api_key_input = st.text_input(

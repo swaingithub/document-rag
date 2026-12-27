@@ -598,3 +598,13 @@ def test_only_admins_see_storage_and_its_warning(team, monkeypatch):
     assert "Storage" in labels(ada) and "80% full" in ada.warning[0].value
     for app in (as_user("Ed", ws), with_token(ws, token)):
         assert "Storage" not in labels(app) and not app.warning
+
+
+def test_links_and_tokens_have_a_visible_copy_button(team):
+    ws, _token = team
+    app = as_user("Ada", ws)
+    press(app, "Share")
+    press(app, "Create invitation link")
+    shown = " ".join(str(h.proto) for h in app.get("html"))
+    assert not app.exception and "Copy link" in shown and "Copy token" in shown
+    assert re.search(r"invite=(.+)", invite_link(app)).group(1) in shown

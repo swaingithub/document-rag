@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -42,6 +43,7 @@ DAY = 86400.0
 EVENT_DAYS = 90
 INVITE_DAYS = 7
 REPLACED_DAYS = 7  # what a restore replaced is kept this long
+REUSE_DAYS = 30  # an older answer is written again
 
 now = time.time  # replaced in tests
 
@@ -144,6 +146,13 @@ CREATE TABLE IF NOT EXISTS questions (
     day TEXT NOT NULL, who TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (day, who));
 CREATE TABLE IF NOT EXISTS protection (
     workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE, data BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS answered (
+    message INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    workspace TEXT NOT NULL, mark TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS spent (
+    day TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+    requests INTEGER NOT NULL, tokens INTEGER NOT NULL, PRIMARY KEY (day, provider, model));
+CREATE INDEX IF NOT EXISTS answered_of ON answered(workspace, mark);
 CREATE INDEX IF NOT EXISTS files_of ON files(workspace);
 CREATE INDEX IF NOT EXISTS passages_of ON passages(file);
 CREATE INDEX IF NOT EXISTS messages_of ON messages(workspace, chat);
@@ -187,8 +196,15 @@ class _Store:
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self._aes = AESGCM(_data_key())
+        key = _data_key()
+        self._aes = AESGCM(key)
+        self._mark_key = hmac.digest(key, b"docuask marks", "sha256")
         self.last_purge = 0.0
+
+    def mark(self, value) -> str:
+        """The same for equal values, but tells nothing about them without the key."""
+        raw = json.dumps(value, ensure_ascii=False).encode()
+        return hmac.new(self._mark_key, raw, "sha256").hexdigest()
 
     def lock(self, value, place: str) -> bytes:
         """Encrypt a value. It can only be read back as belonging to ``place``."""
@@ -388,7 +404,7 @@ def create_workspace(name: str = "", owner: str = "") -> tuple[str, str]:
     with _writing() as db:
         db.execute(
             "INSERT INTO workspaces (id, token_hash, token, name, created, last_used, "
-            "chat_days, doc_days) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "chat_days, doc_days, theme) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Light')",
             (workspace, hash_token(token), store.lock(token, f"token:{workspace}"),
              store.lock(clean_name(name) or "My workspace", f"name:{workspace}"),
              now(), now(), DEFAULT_DAYS, DEFAULT_DAYS),
@@ -1029,9 +1045,9 @@ def messages(workspace_id: str, chat_id: str) -> list[dict]:
 
 def add_message(
     workspace_id: str, chat_id: str, message: dict, *,
-    question: int | None = None, creator: str = "", visitor: str = "",
+    question: int | None = None, creator: str = "", visitor: str = "", mark: str = "",
 ) -> int | None:
-    """Save a message; returns its id.
+    """Save a message; returns its id. With a ``mark``, ``saved_answer`` finds it.
 
     An answer names the ``question`` it belongs to. It is dropped (None) when
     that was deleted while the answer was being written.
@@ -1057,12 +1073,38 @@ def add_message(
             (workspace_id, chat_id,
              store.lock(_chat_title(message["content"]), f"chat:{workspace_id}"), now(), creator),
         )
-        return db.execute(
+        saved = db.execute(
             "INSERT INTO messages (workspace, chat, question, at, visitor, data) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             (workspace_id, chat_id, question, now(), visitor,
              store.lock(_message_to_dict(message), f"message:{workspace_id}")),
         ).lastrowid
+        if mark:
+            db.execute("INSERT INTO answered VALUES (?, ?, ?)", (saved, workspace_id, mark))
+        return saved
+
+
+def answer_mark(space: Workspace, question: str, files: list[str], model: str) -> str:
+    """What must be the same for an answer to be used again.
+
+    Any change to the documents gives the workspace a new ``docs_version``.
+    """
+    asked = " ".join(question.casefold().split()).rstrip(" ?.!\u0964")
+    return _store().mark([space.id, space.docs_version, sorted(files), model, asked])
+
+
+def saved_answer(workspace_id: str, mark: str) -> dict | None:
+    """The latest answer with this mark. It is gone when its chat is."""
+    with _reading() as db:
+        row = db.execute(
+            "SELECT m.data, m.at FROM answered a JOIN messages m ON m.id = a.message "
+            "WHERE a.workspace = ? AND a.mark = ? AND m.at > ? ORDER BY m.id DESC LIMIT 1",
+            (workspace_id, mark, now() - REUSE_DAYS * DAY),
+        ).fetchone()
+    if row is None:
+        return None
+    return {**_message_from_dict(_store().open(row["data"], f"message:{workspace_id}")),
+            "at": row["at"]}
 
 
 def drop_failed_turn(workspace_id: str, chat_id: str, message_id: int) -> str:
@@ -1306,6 +1348,40 @@ def count_question(who: str, limit: int) -> bool:
         ).rowcount == 1
 
 
+def questions_by_person() -> list[tuple[str, int]]:
+    """Today's questions with a team key, the most first."""
+    with _reading() as db:
+        return [(r["who"], r["count"]) for r in db.execute(
+            "SELECT who, count FROM questions WHERE day = ? AND count > 0 "
+            "ORDER BY count DESC, who", (_today(),))]
+
+
+REUSED = "saved answers"  # counted like a model, without a provider
+
+
+def count_spent(provider: str, model: str, tokens: int) -> None:
+    """Count one more request to a model with a team key."""
+    with _writing() as db:
+        db.execute("DELETE FROM spent WHERE day < ?", (_today(),))
+        db.execute(
+            "INSERT INTO spent VALUES (?, ?, ?, 1, ?) ON CONFLICT DO UPDATE SET "
+            "requests = requests + 1, tokens = tokens + excluded.tokens",
+            (_today(), provider, model, tokens),
+        )
+
+
+def spent_today() -> dict[tuple[str, str], tuple[int, int]]:
+    """{(provider, model): (requests, tokens)}"""
+    with _reading() as db:
+        return {(r["provider"], r["model"]): (r["requests"], r["tokens"]) for r in db.execute(
+            "SELECT * FROM spent WHERE day = ?", (_today(),))}
+
+
+def day_started() -> float:
+    """When today's counting began: midnight in UTC."""
+    return now() // DAY * DAY
+
+
 def default_page_limit() -> int:
     with _reading() as db:
         row = db.execute("SELECT value FROM meta WHERE name = 'page limit'").fetchone()
@@ -1502,7 +1578,7 @@ def _chunk_from_dict(data: dict) -> Chunk:
     )
 
 
-_FLAGS = ("sources_expanded", "is_error", "note", "by", "sent")  # kept only when set
+_FLAGS = ("sources_expanded", "is_error", "note", "by", "sent", "reused")  # kept only when set
 
 
 def _message_to_dict(message: dict) -> dict:

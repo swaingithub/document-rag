@@ -49,6 +49,7 @@ PROVIDERS: dict[str, dict] = {
             "openai/gpt-oss-20b": ("200K/day", "Smaller and faster."),
             "qwen/qwen3.8-27b": ("200K/day", "Medium size."),
         },
+        "free_day": (100, 200_000),  # requests and tokens of each model
         "limit": "Groq's free plan: 200,000 tokens and 100 requests a day.",
         "limits": "Groq's free plan allows each model 200,000 tokens and 100 requests a day, and "
                   "8,000 tokens a minute, for everyone who uses the same Groq account. When one "
@@ -177,7 +178,7 @@ REWRITE_SYSTEM_PROMPT = """You are a query intelligence assistant. Given a conve
 
 Respond ONLY with valid JSON, no markdown fences, no extra text."""
 
-MISSING_KEY_ERROR = "Missing API key. Add it in the sidebar or set the provider's API key environment variable."
+MISSING_KEY_ERROR = "Missing API key. Add it under AI model or set the provider's API key environment variable."
 
 # --- Privacy safeguards for text sent to third-party models -----------------
 # Stored documents are never altered; redaction applies only to the copy
@@ -332,7 +333,7 @@ def explain_error(exc: Exception, provider: str = "", model: str = "") -> LLMErr
         return LLMError("privacy", (
             f"No OpenRouter host offers {model or 'this model'} without training on "
             "prompts ('Block training' is on). Choose another model, or untick "
-            "'Block training (OpenRouter)' in the sidebar if your documents are not private."
+            "'Block training (OpenRouter)' under AI model if your documents are not private."
         ))
     if status == 401 or "api key not valid" in low or "invalid api key" in low or "incorrect api key" in low or "api_key_invalid" in low:
         return LLMError("auth", f"{name} rejected the API key. Check that it is complete and belongs to {name}.")
@@ -341,7 +342,7 @@ def explain_error(exc: Exception, provider: str = "", model: str = "") -> LLMErr
     if status == 404 or "model_not_found" in low or "does not exist" in low or "decommissioned" in low:
         return LLMError("model", (
             f"{name} has no model called '{model}', or your key cannot use it. "
-            "Use 'Test connection' in the sidebar to see the models you can use."
+            "Use 'Test connection' under AI model to see the models you can use."
         ))
     if status == 403:
         return LLMError("auth", f"{name} refused access. This key may not be allowed to use {model or 'this model'}.")
@@ -786,6 +787,7 @@ def rewrite_question(
     scripts: tuple[str, ...] = (),
     mask=None,
     on_send=lambda _messages: None,
+    on_spent=lambda _model, _tokens: None,
 ) -> dict:
     """Use the LLM to rewrite the question into a standalone query, detect intent,
     and generate keyword variants. Falls back to a plain search on failure,
@@ -833,12 +835,17 @@ def rewrite_question(
                     kind, api_key, model, use_low_thinking=False, max_tokens=REWRITE_MAX_TOKENS
                 )
                 resp = chat.invoke(lc_messages)
-            return _lc_content_text(getattr(resp, "content", ""))
+            text = _lc_content_text(getattr(resp, "content", ""))
+            on_spent(model, about_tokens(*(m["content"] for m in messages), text))
+            return text
         options = request_options(
             base_url, model, deny_training=deny_training, max_tokens=REWRITE_MAX_TOKENS
         )
         resp = _create_completion(_openai_client(api_key, base_url), model, messages, options)
-        return resp.choices[0].message.content or ""
+        text = resp.choices[0].message.content or ""
+        on_spent(model, _reported_tokens(resp) or about_tokens(
+            *(m["content"] for m in messages), text))
+        return text
 
     try:
         reply = run_with_deadline(ask, timeout)
@@ -903,12 +910,30 @@ def _langchain_text(kind: str, api_key: str, model: str, messages: list[dict], m
                 raise
 
 
-def _openai_text(api_key, model, messages, base_url, options, handles: list):
+def about_tokens(*texts: str) -> int:
+    """A rough count, for providers that don't say. Bytes, because a letter of
+    Hindi or Odia takes about three times as many tokens as an English one."""
+    return sum(len(text.encode()) for text in texts) // 4
+
+
+def _reported_tokens(part) -> int:
+    """The tokens a provider says it used. Groq puts them in a field of its own."""
+    usage = getattr(part, "usage", None)
+    if usage is None:
+        own = getattr(part, "x_groq", None)
+        usage = own.get("usage") if isinstance(own, dict) else getattr(own, "usage", None)
+    total = usage.get("total_tokens") if isinstance(usage, dict) else getattr(
+        usage, "total_tokens", None)
+    return total if isinstance(total, int) else 0
+
+
+def _openai_text(api_key, model, messages, base_url, options, handles: list, reported: list):
     stream = _create_completion(
         _openai_client(api_key, base_url), model, messages, options, stream=True
     )
     handles.append(stream)
     for part in stream:
+        reported.append(_reported_tokens(part))
         if part.choices and part.choices[0].delta.content:
             yield part.choices[0].delta.content
 
@@ -924,8 +949,12 @@ def stream_answer(
     first_token_timeout: float = LAST_MODEL_TIMEOUT,
     max_tokens: int = MAX_ANSWER_TOKENS,
     on_wait=None,
+    on_spent=None,
 ):
-    """Stream one model's answer. Every failure is raised as an LLMError."""
+    """Stream one model's answer. Every failure is raised as an LLMError.
+
+    ``on_spent(model, tokens)`` is called once when the model wrote something.
+    """
     problem = check_base_url(provider, base_url)
     if problem:
         raise LLMError("setup", problem)
@@ -946,15 +975,23 @@ def stream_answer(
         options = request_options(
             base_url, model, deny_training=deny_training, max_tokens=max_tokens
         )
-        return _openai_text(api_key, model, safe_messages, base_url, options, handles)
+        return _openai_text(api_key, model, safe_messages, base_url, options, handles, reported)
 
+    reported: list[int] = []
+    written: list[str] = []
     has_text = False
     try:
         for text in _drop_think_block(_timed_stream(open_stream, first_token_timeout, on_wait)):
             has_text = has_text or bool(text.strip())
+            written.append(text)
             yield text
     except Exception as exc:
         raise explain_error(exc, provider, model) from exc
+    finally:  # also when the reader closed the page halfway
+        if written and on_spent:
+            on_spent(model, max(reported, default=0) or about_tokens(
+                *(m["content"] for m in safe_messages if isinstance(m.get("content"), str)),
+                *written))
     if not has_text:
         raise LLMError("empty", f"{model} returned an empty answer.")
 
@@ -983,6 +1020,7 @@ def generate_answer(
     allow_fallback: bool = True,
     on_wait=None,
     on_switch=None,
+    on_spent=None,
 ):
     """Stream an answer, moving to the next model if one fails before any text."""
     chain = model_chain(provider, model) if allow_fallback else [model]
@@ -997,7 +1035,7 @@ def generate_answer(
         try:
             for text in stream_answer(
                 api_key, name, messages, base_url, deny_training=deny_training,
-                provider=provider, first_token_timeout=limit, on_wait=on_wait,
+                provider=provider, first_token_timeout=limit, on_wait=on_wait, on_spent=on_spent,
             ):
                 started = started or bool(text.strip())
                 yield text

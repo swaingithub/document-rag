@@ -90,7 +90,7 @@ from ui import (
     plain,
     render_copy_button,
     render_sources_panel,
-    render_top_bar,
+    render_status,
     render_welcome,
     show_notices,
 )
@@ -1215,7 +1215,7 @@ def _render_file_list(state: AppState, visit: sharing.Visit) -> None:
     counts: dict[str, int] = {}
     for chunk in state.chunks:
         counts[chunk.filename] = counts.get(chunk.filename, 0) + 1
-    with st.expander(f"Files ({len(counts)})"):
+    with st.expander(f"Files ({len(counts)})", expanded=len(counts) <= 7):
         names = sorted(counts, key=str.lower)
         if len(names) > 10:
             wanted = st.text_input("Find a file", placeholder="Type part of a name").strip().lower()
@@ -1252,7 +1252,7 @@ def _render_file_list(state: AppState, visit: sharing.Visit) -> None:
         if len(names) > MAX_FILE_ROWS:
             st.caption(f"Showing {MAX_FILE_ROWS} of {len(names)}. Search to find the others.")
         if can(visit.role, "manage") and st.button(
-            "Delete all documents", icon=":material/delete:", width="stretch"
+            "Delete all documents", icon=":material/delete:", type="tertiary"
         ):
             _clear_dialog(len(counts))
     limit = page_limit(visit)
@@ -1291,7 +1291,8 @@ def _render_documents_section(state: AppState, visit: sharing.Visit) -> None:
         _run_drive([update])
     if can(visit.role, "edit"):
         if state.chunks:  # with no documents yet, the main page shows the upload box
-            _render_upload(state, "sidebar")
+            with st.expander("Add files"):
+                _render_upload(state, "sidebar")
         with st.expander("Add from web, Drive or SharePoint"):
             _render_other_sources()
     elif visit.user is None:
@@ -1329,7 +1330,6 @@ def _pick_model(provider: str, key: str, *, others: bool) -> str:
 
 def _render_private_model_section(visit: sharing.Visit, policy: privacy.Policy) -> dict:
     """Private mode: only approved providers, at their own address."""
-    st.header("AI model", anchor=False)
     settings = {
         "provider": "", "model": "", "base_url": "", "effective_key": None, "team": False,
         "privacy_deny": STRICT, "allow_fallback": True, "embedding_model": "",
@@ -1371,7 +1371,6 @@ def _render_model_section(state: AppState, visit: sharing.Visit) -> dict:
     """Draw the model settings and return the ones the question needs."""
     policy = privacy.load_policy(visit.accounts)
     if privacy.load_protection(visit.space.id).secret:
-        st.header("AI model", anchor=False)
         st.caption("AI is off in this workspace. You get the matching passages, and nothing is "
                    "sent to an AI provider.")
         return {
@@ -1381,7 +1380,6 @@ def _render_model_section(state: AppState, visit: sharing.Visit) -> dict:
         }
     if policy.private:
         return _render_private_model_section(visit, policy)
-    st.header("AI model", anchor=False)
     names = list(PROVIDERS)
     provider = st.selectbox("Provider", names, index=names.index("Groq"))
     preset = PROVIDERS[provider]
@@ -1548,14 +1546,15 @@ def _retry(visit: sharing.Visit, chat_id: str, message: dict) -> None:
     st.rerun()
 
 
-def _ask_next(question: str) -> None:
+def _ask_next(question: str, fresh: bool = False) -> None:
     st.session_state["pending_question"] = question
+    st.session_state["_fresh"] = fresh  # don't show a saved answer
 
 
 def _bubble(question: str, by: str, at: str) -> str:
     caption = f"{html.escape(by)} · {at}" if by else at
-    return (f'<div class="user-bubble">{html.escape(question)}</div>'
-            f'<div class="ts-caption user-ts">{caption}</div>')
+    return (f'<div class="asked">{html.escape(question)}</div>'
+            f'<div class="ts-caption">{caption}</div>')
 
 
 @dialog("What was sent", width="large")
@@ -1570,6 +1569,11 @@ def _sent_dialog(sent: dict) -> None:
             "Show the app's instructions to the model", key=f"instructions_{part['purpose']}"
         ):
             st.code(part["instructions"], language=None, wrap_lines=True, height=280)
+
+
+def _retry_button(visit: sharing.Visit, chat_id: str, message: dict) -> None:
+    if st.button("Try again", icon=":material/refresh:", key="retry"):
+        _retry(visit, chat_id, message)
 
 
 def _render_history(state: AppState, visit: sharing.Visit, busy: bool) -> None:
@@ -1587,37 +1591,50 @@ def _render_history(state: AppState, visit: sharing.Visit, busy: bool) -> None:
                 st.warning(content.strip("_").removesuffix(" Retrieved sources are shown below."))
             else:
                 st.markdown(format_citations(content), unsafe_allow_html=True)
+                if message.get("reused"):
+                    st.caption(f"Saved answer from {sharing.when(message['reused'])}. "
+                               "The documents haven't changed since.")
                 for note in message.get("note", "").splitlines():
                     st.caption(plain(note))
 
             if message.get("sources"):
                 render_sources_panel(
-                    message["sources"], expanded=message.get("sources_expanded", False)
+                    message["sources"], expanded=message.get("sources_expanded", False),
+                    question=state.messages[idx - 1]["content"] if idx else "",
                 )
-            if idx == last and not busy:
-                if _may_retry(message):
-                    # Failed, or stopped before an answer was saved.
-                    if st.button("Try again", icon=":material/refresh:", key="retry"):
-                        _retry(visit, state.chat_id, message)
-                elif author == "user":
-                    st.caption("The answer is being written ...")
-                elif content.strip():
-                    render_copy_button(content)
-            if author == "assistant" and "sent" in message:
-                if not message["sent"]["parts"]:
-                    st.caption(":material/lock: Nothing was sent to an AI provider")
-                elif st.button("See what was sent", key=f"sent_{message['id']}",
-                               icon=":material/visibility:", type="tertiary"):
-                    _sent_dialog(message["sent"])
-            if author == "assistant" and ts:
-                st.markdown(f'<div class="ts-caption">{ts}</div>', unsafe_allow_html=True)
+            if author == "user":
+                if idx == last and not busy:
+                    if _may_retry(message):  # stopped before an answer was saved
+                        _retry_button(visit, state.chat_id, message)
+                    else:
+                        st.caption("The answer is being written ...")
+                continue
+            with st.container(
+                key="answer_actions" if idx == last else f"answer_actions_{message['id']}",
+                horizontal=True, vertical_alignment="center", gap="small",
+            ):
+                if idx == last and not busy:
+                    if _may_retry(message):
+                        _retry_button(visit, state.chat_id, message)
+                    elif content.strip():
+                        render_copy_button(content)
+                        if message.get("reused") and idx:
+                            st.button("Get a new answer", icon=":material/refresh:", key="fresh",
+                                      type="tertiary", on_click=_ask_next,
+                                      args=(state.messages[idx - 1]["content"], True))
+                if "sent" in message:
+                    if not message["sent"]["parts"]:
+                        st.caption(":material/lock: Nothing was sent to an AI provider")
+                    elif st.button("See what was sent", key=f"sent_{message['id']}",
+                                   icon=":material/visibility:", type="tertiary"):
+                        _sent_dialog(message["sent"])
 
 
 def main() -> None:
     st.set_page_config(
         page_title="DocuAsk", page_icon=":material/description:", layout="centered"
     )
-    apply_theme(st.session_state.get("theme", "Dark"))
+    apply_theme(st.session_state.get("theme", "Light"))
     st.session_state["_dialog_open"] = False  # a full redraw closes any dialog
     st.session_state.setdefault("visitor", secrets.token_hex(8))
     st.session_state.setdefault("metrics", Metrics())
@@ -1675,17 +1692,28 @@ def _render_workspace(visit: sharing.Visit) -> None:
         apply_theme(space.theme)
 
     with st.sidebar:
-        sharing.render_workspace_buttons(visit, chat_id, seen)
+        sharing.render_workspace_name(visit, chat_id, seen)
         st.divider()
         if state.chunks or state.messages or state.chats:
             _render_chats_section(state, visit)
             st.divider()
         _render_documents_section(state, visit)
         st.divider()
-        settings = _render_model_section(state, visit)
-        st.divider()
-        sharing.render_workspace_section(visit)
-        _render_view_section(visit)
+        with st.popover("Workspace", icon=":material/tune:", width="stretch"):
+            with st.container(key="menu_workspace"):
+                sharing.render_workspace_section(visit)
+        with st.popover(plain(visit.user.username) if visit.user else "More",
+                        icon=":material/account_circle:", width="stretch"):
+            with st.container(key="menu_account"):
+                _render_view_section(visit)
+
+    with st.container(key="topbar", horizontal=True, vertical_alignment="center",
+                      horizontal_alignment="distribute"):
+        status = st.empty()
+        with st.container(horizontal=True, width="content", gap="small"):
+            with st.popover("AI model", icon=":material/neurology:"):
+                settings = _render_model_section(state, visit)
+            sharing.render_share_button(visit)
 
     provider, model = settings["provider"], settings["model"]
     base_url, effective_key = settings["base_url"], settings["effective_key"]
@@ -1693,8 +1721,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
     embedding_model = settings["embedding_model"]
 
     protection = privacy.load_protection(space.id)
-    render_top_bar(state, provider, model, ready=effective_key is not None,
-                   ai_off=protection.secret)
+    render_status(status, state, model, ready=effective_key is not None, ai_off=protection.secret)
     sharing.render_new_token()
     show_notices("main")
 
@@ -1735,6 +1762,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
             provider, settings["policy"], settings["hide"], bool(secret_words)))
     if not question:
         question = st.session_state.pop("pending_question", None)
+    fresh = st.session_state.pop("_fresh", False)
 
     _render_history(state, visit, busy=bool(question))
 
@@ -1756,7 +1784,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
                               on_click=_ask_next, args=(suggestion,))
             if effective_key is None and not protection.secret:
                 st.caption("To get written answers, choose a provider and enter an API key "
-                           "in the sidebar, under AI model.")
+                           "under AI model, at the top.")
         return
 
     # Append user message and render it once
@@ -1789,6 +1817,28 @@ def _render_workspace(visit: sharing.Visit) -> None:
             "text": "\n\n".join(m["content"] for m in messages if m["role"] != "system"),
         })
 
+    def spent(name: str, tokens: int) -> None:
+        if settings["team"]:
+            storage.count_spent(provider, name, tokens)
+
+    # ---- The same question again: nothing is sent and nothing is counted ----
+    planned = plan_query(question, earlier, docs.index)
+    mark = ""
+    # A follow-up means something else in each chat, and file facts are instant.
+    if has_key and (planned["intent"] != "metadata" if planned else not earlier):
+        mark = storage.answer_mark(space, question, chosen_files, f"{provider} {model}")
+        saved = None if fresh else storage.saved_answer(space.id, mark)
+        if saved:
+            storage.add_message(space.id, chat_id, {
+                "role": "assistant", "content": saved["content"],
+                "sources": saved.get("sources", []), "note": saved.get("note", ""),
+                "sent": sent, "reused": saved["at"],
+            }, question=question_id)
+            if settings["team"]:
+                storage.count_spent("", storage.REUSED, 0)
+            st.session_state["metrics"].record(0.0, len(saved.get("sources", [])), error=False)
+            get_logger().info("query reused provider=%s model=%s", provider, model)
+            st.rerun()
 
     # ---- Assistant turn ----
     with st.chat_message("assistant"):
@@ -1827,7 +1877,6 @@ def _render_workspace(visit: sharing.Visit) -> None:
 
         try:
             # ---- Step 1: query rewrite (skipped when already self-contained) ----
-            planned = plan_query(question, earlier, docs.index)
             if has_key and (planned is None or planned["intent"] != "metadata"):
                 policy = privacy.load_policy(visit.accounts)
                 privacy.check(policy, provider, base_url, model)
@@ -1853,6 +1902,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
                     deny_training=privacy_deny, provider=provider, scripts=docs.index.scripts,
                     mask=mask,
                     on_send=lambda messages: record("To understand the question", messages),
+                    on_spent=spent,
                 )
                 rewrite_ms = (time.time() - rewrite_t0) * 1000
             standalone_query = rewrite["standalone_query"]
@@ -2001,6 +2051,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
                     effective_key, model, llm_messages, base_url,
                     deny_training=privacy_deny, provider=provider,
                     allow_fallback=allow_fallback, on_wait=on_wait, on_switch=on_switch,
+                    on_spent=spent,
                 ):
                     if first_token:
                         # The streaming text is the indicator now.
@@ -2068,8 +2119,11 @@ def _render_workspace(visit: sharing.Visit) -> None:
             message["is_error"] = True
         elif notes:
             message["note"] = "\n".join(notes)
+        # Only a full answer from the chosen model is worth showing again.
+        good = not error and not switch_note and answer.strip() != FALLBACK_ANSWER
         # Dropped when the question was deleted while the answer was being written.
-        storage.add_message(space.id, chat_id, message, question=question_id)
+        storage.add_message(space.id, chat_id, message, question=question_id,
+                            mark=mark if good else "")
     st.rerun()
 
 

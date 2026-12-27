@@ -1,5 +1,6 @@
 """Press every button in the app and check that it does its job (no accounts)."""
 
+import html
 import re
 
 import pytest
@@ -10,6 +11,7 @@ from helpers import (
     add_file, button, chats, field, files, labels, press, space, upload, use_local_model,
     visit, with_token,
 )
+from language import words
 
 SUMMARY, TOPICS, PAGES = (
     "Summarize the documents", "What are the key topics?", "How many pages are indexed?")
@@ -143,10 +145,11 @@ def test_add_web_pages_reports_problems(team):
 
 def test_theme(team):
     ws, app = team
-    press(app, "Light mode")
-    assert storage.workspace(ws).theme == "Light"
+    assert storage.workspace(ws).theme == "Light"  # new workspaces
     press(app, "Dark mode")
     assert storage.workspace(ws).theme == "Dark"
+    press(app, "Light mode")
+    assert storage.workspace(ws).theme == "Light"
 
 
 def test_delete_one_file(team):
@@ -259,9 +262,43 @@ def test_themes_define_the_same_readable_colours():
     assert themes["Dark"].keys() == themes["Light"].keys()
     for name, t in themes.items():
         for text in ("text", "muted", "faint", "accent"):
-            for surface in ("bg", "surface"):
+            for surface in ("bg", "surface", "raised"):
                 assert contrast(t[text], t[surface]) >= 4.5, (name, text, surface)
         assert contrast(t["accent"], t["accent-soft"]) >= 4.5, name
         assert contrast(t["danger"], t["danger-soft"]) >= 4.5, name
         assert contrast(t["warn"], t["warn-soft"]) >= 4.5, name
-        assert contrast("#FFFFFF", t["primary"]) >= 4.5, name
+        for shade in ("primary", "primary-hover"):
+            assert contrast(t["on-primary"], t[shade]) >= 4.5, (name, shade)
+        assert contrast(t["on-mark"], t["mark"]) >= 7, name
+        assert contrast("#FFFFFF", t["check"]) >= 4.5, name
+
+
+def test_sources_highlight_the_question_and_stay_harmless():
+    from ui import _marked
+
+    wanted = frozenset(words("When are invoices payable, <script>?"))
+    shown = _marked("Invoices (payable) <script>x</script> & 'paid' <img src=x>", wanted)
+    assert "<mark>Invoices</mark> (<mark>payable</mark>)" in shown
+    assert "<script" not in shown and "<img" not in shown and "&amp;" in shown
+    plain = re.sub(r"</?mark>", "", shown)
+    assert plain == html.escape("Invoices (payable) <script>x</script> & 'paid' <img src=x>")
+    assert _marked("<b>", frozenset()) == "&lt;b&gt;"
+    assert "<mark>भुगतान</mark>" in _marked("चालान का भुगतान। अंत", frozenset(words("भुगतान कब?")))
+
+
+def test_the_sidebar_stays_short(team):
+    """Settings live in the menus, not in one long list of buttons."""
+    _ws, app = team
+    assert {"New chat"} <= {b.label for b in app.sidebar.button}
+    assert "Share" in {b.label for b in app.main.button}
+    assert "Provider" in {s.label for s in app.main.selectbox}
+
+
+def test_loading_and_inactive_parts_follow_the_theme():
+    """Streamlit draws these for a light page; in dark mode they were black on black."""
+    from ui import _CSS
+
+    for part in ('stSpinnerIcon"]', "::placeholder", "input, textarea):disabled", 'stRadioOption"]',
+                 'stProgress"]', 'stPopoverButton"]', 'stBaseButton-tertiary"]', "html, body"):
+        rules = [rule for rule in _CSS.split("}") if part in rule]
+        assert any("var(--" in rule for rule in rules), part

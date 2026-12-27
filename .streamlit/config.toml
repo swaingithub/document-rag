@@ -1,7 +1,8 @@
 [theme]
-base = "dark"
-primaryColor = "#2F66E0"
-font = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
+base = "light"
+primaryColor = "#151715"
+font = "sans-serif"
+headingFont = "serif"
 
 [client]
 toolbarMode = "minimal"

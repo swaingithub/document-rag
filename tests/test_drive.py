@@ -328,7 +328,7 @@ def test_scanned_or_broken_pdf(tmp_path):
 
 
 def test_open_original_is_a_safe_link():
-    card = _source_card(Chunk("t", "a.pdf", 1, url=f"https://drive.google.com/file/d/{A}/view"), 1, True)
+    card = _source_card(Chunk("t", "a.pdf", 1, url=f"https://drive.google.com/file/d/{A}/view"), frozenset(), True)
     assert ">Open original</a>" in card and 'rel="noopener noreferrer"' in card
-    assert "<a " not in _source_card(Chunk("t", "a", 1, url="javascript:alert(1)"), 1, True)
-    assert '"><script' not in _source_card(Chunk("t", "a", 1, url='https://x"><script>'), 1, True)
+    assert "<a " not in _source_card(Chunk("t", "a", 1, url="javascript:alert(1)"), frozenset(), True)
+    assert '"><script' not in _source_card(Chunk("t", "a", 1, url='https://x"><script>'), frozenset(), True)

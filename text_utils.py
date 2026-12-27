@@ -120,13 +120,15 @@ def normalize_math(text: str) -> str:
 def format_citations(text: str) -> str:
     """Style [Filename, Page X] citations and normalize LaTeX for KaTeX."""
     citations: list[str] = []
+    cited = ""  # the same file again is only a page number
     text = neutralize_markup(text)
 
     def _keep(match: re.Match) -> str:
-        citations.append(
-            f'<span class="cite-pill">'
-            f'[{match.group(1).strip()}, Page {match.group(2)}]</span>'
-        )
+        nonlocal cited
+        file = match.group(1).strip()
+        name = "" if file == cited else re.sub(r"\.[A-Za-z0-9]{2,5}$", "", file) + ", "
+        cited = file
+        citations.append(f'<span class="cite-pill">{name}p. {match.group(2)}</span>')
         return f"\x00C{len(citations) - 1}\x00"
 
     # Protect citations so math normalization cannot mistake them for math.

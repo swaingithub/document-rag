@@ -34,9 +34,9 @@ def test_existing_math_untouched():
 def test_citations_are_not_treated_as_math():
     out = format_citations("See [my_notes.pdf, Page 3] .")
     assert "cite-pill" in out
-    assert "my_notes.pdf" in out
+    assert "my_notes, p. 3" in out
     assert "$" not in out
-    assert "] ." not in out
+    assert "</span>." in out
 
 
 def test_answer_normalization():

@@ -22,7 +22,8 @@ from auth import (
 from llm import PROVIDERS, STRICT, check_connection
 from storage import StorageError, Workspace
 from ui import (
-    confirm, dialog, format_token, notify, plain, render_brand, render_welcome, show_copyable,
+    confirm, dialog, format_token, notify, plain, render_brand, render_proof, render_welcome,
+    show_copyable,
 )
 
 
@@ -345,6 +346,11 @@ def _create_dialog() -> None:
 def render_gate(visit: Visit) -> None:
     """The first page: open or create a workspace."""
     with st.container(key="gate"):
+        form, picture = st.columns(2)
+        with picture:
+            render_proof()
+        left = form.container(key="gate_form")
+    with left:
         render_brand()
         render_welcome(
             "Open your workspace",
@@ -401,6 +407,8 @@ def _account_row(visit: Visit) -> None:
         _password_dialog()
     if visit.admin and st.button("Privacy", icon=":material/lock:", width="stretch"):
         _privacy_dialog()
+    if visit.admin and st.button("Use today", icon=":material/monitoring:", width="stretch"):
+        _use_dialog()
     if visit.admin and st.button("Storage", icon=":material/data_usage:", width="stretch"):
         _storage_dialog()
     if visit.admin and st.button("Backup", icon=":material/database:", width="stretch"):
@@ -507,6 +515,54 @@ def _privacy_dialog() -> None:
     privacy.save_policy(privacy.Policy(private, approved, hide, int(daily)))
     notify("Privacy settings saved.")
     st.rerun()
+
+
+@dialog("Use today")
+def _use_dialog() -> None:
+    if not current_visit().admin:
+        st.error("Only an admin can do this.")
+        return
+    spent, policy = storage.spent_today(), privacy.load_policy(True)
+    reused = spent.pop(("", storage.REUSED), (0, 0))[0]
+    providers = [name for name in privacy.PROMISES
+                 if privacy.team_key(name) or any(used == name for used, _model in spent)]
+    if not providers:
+        st.caption("Nobody has used a team key. Save one under Privacy to give everyone answers.")
+        return
+    for name in providers:
+        st.subheader(name, anchor=False)
+        free = PROVIDERS[name].get("free_day")
+        models = dict.fromkeys([*(privacy.models(name) if free else []),
+                                *(model for used, model in spent if used == name)])
+        if not models:
+            st.caption("Not used today.")
+        for model in models:
+            requests, tokens = spent.get((name, model), (0, 0))
+            title = f"**{plain(model.split('/')[-1])}**"
+            if not free:
+                st.markdown(f"{title}: {requests:,} requests, about {tokens:,} tokens")
+                continue
+            share = max(requests / free[0], tokens / free[1])
+            st.progress(min(1.0, share), f"{title}: {requests:,} of {free[0]:,} requests, about "
+                                         f"{tokens:,} of {free[1]:,} tokens")
+        if free:
+            st.caption(f"These are {name}'s limits for the free plan. When one model is used up, "
+                       "the app goes on with the next.")
+    if reused:
+        st.caption(f"{reused:,} answer{'' if reused == 1 else 's'} came from saved ones "
+                   "and used nothing.")
+
+    people = storage.questions_by_person()
+    if people:
+        st.subheader("Questions", anchor=False)
+        names = {key: user.username for key, user in all_accounts().items()}
+        for who, count in people[:20]:
+            shown = names.get(who) or ("Guests of a workspace" if who.startswith("guests of ")
+                                       else "A removed account")
+            st.html(f'<div class="event"><span>{html.escape(shown)}</span>'
+                    f'<time>{count:,} of {policy.daily:,}</time></div>')
+    st.caption(f"Counted since {when(storage.day_started(), '%H:%M')} by this app. The provider's own count can differ, "
+               "for example when the same key is used elsewhere.")
 
 
 @dialog("Storage")
@@ -618,6 +674,11 @@ def render_invitation(visit: Visit, code: str) -> None:
         enter(workspace_id)
 
     with st.container(key="gate"):
+        form, picture = st.columns(2)
+        with picture:
+            render_proof()
+        left = form.container(key="gate_form")
+    with left:
         render_brand()
         invite = storage.find_invite(code)
         if invite is None:
@@ -897,19 +958,21 @@ def history_dialog() -> None:
                     f'<time>{html.escape(when(at))}</time></div>')
 
 
-def render_workspace_buttons(visit: Visit, chat_id: str, seen: tuple) -> None:
-    """The workspace's name, who is here, and the ways to share and manage it."""
+def render_workspace_name(visit: Visit, chat_id: str, seen: tuple) -> None:
+    """The workspace's name and who is here."""
+    render_brand()
     st.html(f'<div class="space-name">{html.escape(visit.space.name)}</div>')
     if visit.accounts:
         st.caption(f"You are {'a guest' if visit.role == GUEST else visit.role} here")
     live(visit.space.id, chat_id, seen, time.monotonic(), visit.name)
-    if can(visit.role, "edit"):
-        if st.button("Share", icon=":material/person_add:", width="stretch", type="primary"):
-            share_dialog()
+
+
+def render_share_button(visit: Visit) -> None:
+    if can(visit.role, "edit") and st.button("Share", icon=":material/person_add:"):
+        share_dialog()
 
 
 def render_workspace_section(visit: Visit) -> None:
-    st.header("Workspace", anchor=False)
     if visit.user is None:
         st.text_input("Your name", key="display_name", max_chars=30,
                       placeholder="Shown next to your questions")

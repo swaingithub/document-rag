@@ -1,6 +1,7 @@
 """Provider scenarios against a real local HTTP server, through the real SDK."""
 
 import json
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -239,7 +240,14 @@ def test_answer_markup_is_inert():
     )
     assert "<img" not in shown and "![" not in shown and "<b>" not in shown
     assert "`List<int>`" in shown and "$a< b$" in shown
-    assert '<span class="cite-pill">[doc.pdf, Page 2]</span>' in shown
+    assert '<span class="cite-pill">doc, p. 2</span>' in shown
+
+
+def test_a_file_cited_again_is_only_a_page():
+    from text_utils import format_citations
+
+    shown = format_citations("A [a.pdf, Page 1] b [a.pdf, Page 5]. C [v1.2 b.docx, Page 3] [a.pdf, Page 1]")
+    assert re.findall(r'cite-pill">([^<]*)<', shown) == ["a, p. 1", "p. 5", "v1.2 b, p. 3", "a, p. 1"]
 
 
 def test_follow_up_reaches_the_answer_model():

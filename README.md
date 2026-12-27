@@ -22,7 +22,7 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 ## Features
 
 - **Any model provider**: pick OpenRouter, OpenAI, Groq, Together, DeepSeek, Mistral, xAI, Fireworks, Cerebras, local Ollama/LM Studio, or enter a custom base URL. Anthropic (Claude) and Google Gemini — not OpenAI-compatible — connect through **LangChain** (included in `requirements.txt`; chat, query rewriting, and Gemini embeddings all go through it)
-- **Privacy safeguards (client-side)**: prompts sent to OpenRouter carry `data_collection=deny` by default so providers that train on prompts are excluded (toggle in the sidebar; some models may become unavailable); obvious secrets (API keys, tokens, `password=...`, private keys) are redacted from document text *before* it is sent to any model or embedding provider — stored documents are unchanged; selecting a `:free` model shows a warning that its host may log/train on chunks. For fully private documents use a local Ollama/LM Studio model — nothing leaves the machine
+- **Privacy safeguards (client-side)**: prompts sent to OpenRouter carry `data_collection=deny` by default so providers that train on prompts are excluded (toggle under AI model; some models may become unavailable); obvious secrets (API keys, tokens, `password=...`, private keys) are redacted from document text *before* it is sent to any model or embedding provider — stored documents are unchanged; selecting a `:free` model shows a warning that its host may log/train on chunks. For fully private documents use a local Ollama/LM Studio model — nothing leaves the machine
 - **Encrypted storage**: documents, chats and names are kept in one SQLite database, encrypted with a key that is not stored in it
 - **Multi-file upload**: PDF, DOCX, TXT, CSV, TSV, XLSX, PNG/JPG/WEBP — indexed with deduplication. Spreadsheets are indexed row by row (`Row 2: Name=Alice | Amount=500`) with the header repeated on every page and the sheet name in the text; saved values are used, not formulas, and legacy `.xls` is not supported
 - **Optional OCR for scanned documents**: with `requirements-ocr.txt` installed, PDF pages without a text layer and uploaded images are OCR'd automatically (RapidOCR models ship in the wheel — no Tesseract binary, no downloads). Without it, a scanned-only PDF is rejected with install instructions and a mixed PDF keeps its text pages
@@ -81,7 +81,7 @@ streamlit run server.py
 
 ## Model Providers
 
-Choose a provider in the sidebar (or set its environment variable). Any OpenAI-compatible endpoint works.
+Choose a provider under **AI model** (or set its environment variable). Any OpenAI-compatible endpoint works.
 
 | Provider | Base URL | Env var | Local |
 |---|---|---|---|
@@ -100,9 +100,13 @@ Choose a provider in the sidebar (or set its environment variable). Any OpenAI-c
 | LM Studio | `http://localhost:1234/v1` | none needed | yes |
 | Custom | your endpoint | `OPENAI_API_KEY` | depends |
 
-Each provider's default model is set in `PROVIDERS` in `llm.py` (last checked 2026-12-26). Providers retire models often: if you see "has no model called ...", click **Test connection** in the sidebar to list the models your key can use.
+Each provider's default model is set in `PROVIDERS` in `llm.py` (last checked 2026-12-26). Providers retire models often: if you see "has no model called ...", click **Test connection** under **AI model** to list the models your key can use.
 
-**Choosing a Groq model**: the sidebar lists `gpt-oss-120b` (the default), `gpt-oss-20b` and `qwen3.8-27b` with their free daily limit. Each had 200,000 tokens and 100 requests a day in December 2026, shared by everyone on the same Groq account. Groq's other chat models are left out: Prompt Guard and Safeguard check text instead of answering, and `allam-2-7b` can only read about 4,000 tokens at once. The limits are written in `PROVIDERS` in `llm.py`; update them there if your plan changes.
+**Choosing a Groq model**: **AI model**, at the top, lists `gpt-oss-120b` (the default), `gpt-oss-20b` and `qwen3.8-27b` with their free daily limit. Each had 200,000 tokens and 100 requests a day in December 2026, shared by everyone on the same Groq account. Groq's other chat models are left out: Prompt Guard and Safeguard check text instead of answering, and `allam-2-7b` can only read about 4,000 tokens at once. The limits are written in `PROVIDERS` in `llm.py`; update them there if your plan changes.
+
+**Saved answers**: when someone asks a clear question again in the same workspace, with the same model and files, the app shows the earlier answer. Nothing is sent and it doesn't count as a question. Any change to the documents ends this, and so does deleting the chat the answer came from. **Get a new answer** asks the model again. Follow-up questions, failed answers and "not found" are never reused, and saved answers are used for 30 days at most.
+
+**Use today**: with a team key, admins see the requests and tokens of each model and the questions of each person, in the menu with their name. The numbers come from the provider's reply where it gives them and are estimated otherwise.
 
 **Speed and failures**: the app asks for low reasoning effort and stops waiting for a silent model after 20 seconds. If a model is retired, rate-limited, slow or returns nothing, it tries another model from the *same provider* where one is configured and says so under the answer. Turn this off with **Switch model if slow or unavailable**. A bad key or a stopped local server is reported straight away.
 
@@ -293,7 +297,7 @@ eval_docs/           sample corpus for evaluation
 .github/workflows/   CI
 ```
 
-Observability: each query is logged to `rag_app.log` (intent, retrieved count, latency, error), and the sidebar shows per-session query/latency/error metrics.
+Observability: each query is logged to `rag_app.log` (intent, retrieved count, latency, error), and the account menu shows per-session query/latency/error metrics.
 
 More docs:
 - [Scaling plan](docs/SCALING.md)

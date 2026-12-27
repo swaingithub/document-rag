@@ -14,7 +14,7 @@ import storage
 from helpers import (
     account, add_file, as_user, field, labels, press, space, with_token,
 )
-from privacy import Mask, Policy
+from privacy import Mask, Policy, Protection
 
 PERSONAL = {
     "EMAIL": ["ravi.k+1@example.co.in"],
@@ -309,3 +309,198 @@ def test_embeddings_hide_personal_details(monkeypatch):
     press(app, "Build embeddings")
     assert not app.exception and "{{PHONE_1}}" in sent[0]
     assert "98765" not in str(sent)
+
+
+# --- protection levels --------------------------------------------------------
+
+def protect(ws, secret=False, words=()):
+    privacy.save_protection(ws, Protection(secret, list(words)), "Ada")
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    """Any way out to a provider fails the test."""
+    calls = []
+    for name in ("generate_answer", "rewrite_question", "embed_texts", "check_connection"):
+        monkeypatch.setattr(llm, name, lambda *_a, _n=name, **_k: calls.append(_n))
+    monkeypatch.setattr(openai, "OpenAI", lambda *_a, **_k: calls.append("client"))
+    return calls
+
+
+@pytest.mark.parametrize("question", [
+    QUESTION, "phone?", "Summarize the documents", "How many pages are indexed?",
+    "फोन नंबर क्या है?", "and what about his mail address then?",
+])
+def test_nothing_leaves_a_secret_workspace(team, no_network, question):
+    ws, _token = team
+    privacy.save_team_key("Groq", "team key")
+    protect(ws, secret=True)
+    app = as_user("Ed", ws)
+    ask(app, "What does Ravi do in accounts at the company?")
+    ask(app, question)
+    assert no_network == []
+    message = last(app, ws)
+    assert not message.get("is_error") and message["sent"] == {"provider": "", "parts": []}
+    if question == QUESTION:
+        assert "AI is off" in message["content"] and message["sources_expanded"]
+        assert "98765 43210" in message["sources"][0][0].text
+    assert any("Nothing was sent" in c.value for c in app.caption)
+    assert any("AI is off here" in c.value for c in app.caption)
+    assert "Provider" not in {s.label for s in app.selectbox}
+    assert "Test connection" not in labels(app) and "See what was sent" not in labels(app)
+
+
+def test_secret_without_accounts(no_network):
+    ws, token = space(docs=False)
+    add_file(ws, "people.txt", "Ravi in accounts has the phone 98765 43210")
+    storage.save_vectors(ws, "m", {i: [1.0] for i, _t in storage.passages_to_embed(ws, "m")})
+    protect(ws, secret=True)
+    ask(with_token(ws, token), QUESTION)
+    assert no_network == []
+
+
+def test_no_embeddings_from_a_secret_workspace(team, no_network):
+    import app as app_module
+
+    ws, _token = team
+    protect(ws, secret=True)
+    with pytest.raises(llm.LLMError, match="Nothing was sent"):
+        app_module.update_embeddings(ws, "key", "https://x.test", "m")
+    assert no_network == []
+
+
+def test_made_secret_while_a_question_is_asked(team, wire, monkeypatch):
+    ws, _token = team
+    privacy.save_team_key("Groq", "team key")
+    app = as_user("Ed", ws)
+    real = storage.add_message
+
+    def add(*args, **kwargs):  # after the page was drawn, before anything is sent
+        if args[2]["role"] == "user":
+            protect(ws, secret=True)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "add_message", add)
+    ask(app, QUESTION)
+    assert wire.requests == [] and "Nothing was sent" in last(app, ws)["content"]
+
+
+# --- secret words -------------------------------------------------------------
+
+@pytest.mark.parametrize("word, text", [
+    ("Project Falcon", "the PROJECT FALCON plan"), ("Project Falcon", "project-falcon."),
+    ("project falcon", "Project\n  Falcon’s"), ("Acme", "(Acme)"), ("R&D-7", "in R&D-7, now"),
+    ("C++", "uses C++ here"), ("राजस्थान परियोजना", "राजस्था न परि योजना की लागत"),
+    ("ଫାଲକନ", "ଫାଲକନର ମୂଲ୍ୟ"), ("猎鹰计划", "关于猎鹰计划的预算"), ("Проект Сокол", "проект сокол"),
+])
+def test_secret_words_are_found(word, text):
+    mask = Mask([word], personal=False)
+    hidden = mask.hide(text)
+    assert "{{SECRET_1}}" in hidden and word.casefold() not in hidden.casefold()
+    assert word in mask.show(hidden)
+
+
+def test_secret_words_leave_the_rest_alone():
+    assert Mask(["Ram", "Acme"]).hide("Program, Ramp, acmeology") == "Program, Ramp, acmeology"
+    mask = Mask(["Falcon", "Project Falcon"])
+    assert mask.hide("Project Falcon, Falcon") == "{{SECRET_1}}, {{SECRET_2}}"
+    assert Mask(["Acme"]).hide("write to a@acme.com") == "write to {{EMAIL_1}}"
+    messages = [{"role": "system", "content": "Use the CONTEXT"}, {"role": "user", "content": "context"}]
+    hidden = Mask(["context"]).hide_messages(messages)
+    assert hidden[0]["content"].startswith("Use the CONTEXT\n") and hidden[1]["content"] == "{{SECRET_1}}"
+    assert messages[0]["content"] == "Use the CONTEXT"
+
+
+def test_word_list():
+    assert privacy.read_words(" Project   Falcon \n\nproject falcon\nx\nAcme") == [
+        "Project Falcon", "Acme"]
+    with pytest.raises(ValueError, match="at most 200"):
+        privacy.read_words("\n".join(f"word {n}" for n in range(201)))
+
+
+def test_secret_words_never_leave_and_come_back(team, wire):
+    ws, _token = team
+    privacy.save_team_key("Groq", "team key")
+    protect(ws, words=["Ravi", "people"])
+    wire.reply = lambda _m: "{{SECRET_1}} has {{PHONE_1}} [{{SECRET_2}}.txt, Page 1]."
+    app = ask(as_user("Ed", ws), "What is the phone number of RAVI in accounts?")
+    assert "ravi" not in wire.text().casefold() and "people.txt" not in wire.text()
+    answer = last(app, ws)["content"]
+    assert "98765 43210" in answer and "Ravi" in answer and "{{" not in answer
+    assert any("personal details and secret words are hidden" in c.value for c in app.caption)
+    privacy.save_policy(Policy(hide=False))  # the words don't depend on the admin's setting
+    wire.requests.clear()
+    ask(as_user("Ed", ws), QUESTION)
+    assert "ravi" not in wire.text().casefold() and "98765 43210" in wire.text()
+
+
+# --- see what was sent ---------------------------------------------------------
+
+def test_what_was_sent_is_shown_exactly(team, wire):
+    ws, _token = team
+    privacy.save_team_key("Groq", "team key")
+
+    def reply(messages):
+        if "query intelligence" in messages[0]["content"]:
+            return json.dumps({"standalone_query": "phone of Ravi", "intent": "qa",
+                               "query_variants": ["contact phone"]})
+        return "It is {{PHONE_1}} [people.txt, Page 1]."
+
+    wire.reply = reply
+    app = ask(as_user("Ed", ws), "his phone?")
+    sent = last(app, ws)["sent"]
+    assert sent["provider"] == "Groq"
+    assert [p["purpose"] for p in sent["parts"]] == [
+        "To understand the question", "To write the answer"]
+    assert len(wire.requests) == 2
+    for part, request in zip(sent["parts"], wire.requests):
+        assert part["model"] == request["model"]
+        assert part["instructions"] == request["messages"][0]["content"]
+        assert part["text"] == request["messages"][1]["content"]
+    press(app, "See what was sent")
+    assert not app.exception
+    shown = [c.value for c in app.code]
+    assert shown == [p["text"] for p in sent["parts"]] and "98765" not in str(shown)
+
+
+def test_sent_text_goes_with_its_chat(team, wire):
+    ws, _token = team
+    privacy.save_team_key("Groq", "team key")
+    app = ask(as_user("Ed", ws), QUESTION)
+    assert last(app, ws)["sent"]["parts"]
+    storage.delete_chat(ws, app.session_state["chat_id"], "Ed")
+    assert storage.messages(ws, app.session_state["chat_id"]) == []
+
+
+# --- the owner's window ---------------------------------------------------------
+
+def test_protection_window(team):
+    ws, token = team
+    app = as_user("Ada", ws)
+    press(app, "Protection")
+    field(app.text_area, "Secret words, one per line").set_value("Project Falcon\nAcme").run()
+    press(app, "Save")
+    assert not app.exception
+    assert privacy.load_protection(ws) == Protection(False, ["Project Falcon", "Acme"])
+    press(app, "Protection")
+    app.radio[0].set_value(True).run()
+    press(app, "Save")
+    assert privacy.load_protection(ws) == Protection(True, ["Project Falcon", "Acme"])  # kept
+    done = [text for _at, _by, text in storage.events(ws)][:2]
+    assert done == ["switched AI off (Secret)", "changed the secret words"]
+    press(app, "Protection")
+    app.radio[0].set_value(False).run()
+    assert "send passages to an AI provider" in app.warning[0].value
+
+    assert b"Falcon" not in b"".join(p.read_bytes() for p in Path("rag_stores").glob("docuask.db*"))
+    for other in (as_user("Ed", ws), with_token(ws, token)):
+        assert "Protection" not in labels(other)
+        assert "Falcon" not in str([str(e.proto) for kind in ("text_area", "caption", "markdown", "html")
+                                    for e in other.get(kind)])
+
+
+def test_other_workspaces_are_not_affected(team):
+    ws, _token = team
+    other, _ = space("ada", name="Other")
+    protect(ws, secret=True, words=["Acme"])
+    assert privacy.load_protection(other) == Protection()

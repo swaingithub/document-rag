@@ -838,6 +838,50 @@ def settings_dialog() -> None:
                 "Delete workspace", delete)
 
 
+_LEVELS = {
+    False: "Protected",
+    True: "Secret",
+}
+
+
+@dialog("Protection from AI providers")
+def protection_dialog() -> None:
+    visit = allowed("manage")
+    if visit is None:
+        return
+    now = privacy.load_protection(visit.space.id)
+    secret = st.radio(
+        "Level", list(_LEVELS), index=int(now.secret), format_func=_LEVELS.get,
+        captions=[
+            "Questions and the best passages go to an AI provider, with details hidden.",
+            "AI is off. You get the matching passages and pages, and nothing is ever sent "
+            "to an AI provider.",
+        ],
+    )
+    typed = st.text_area(
+        "Secret words, one per line", value="\n".join(now.words), height=140, disabled=secret,
+        placeholder="Project Falcon\nAcme Industries",
+        help="Names of clients, projects or products. The AI sees {{SECRET_1}} instead, and "
+        "the answer shows the real word. Add each spelling that your documents use.",
+    )
+    st.caption("Only owners see this list. Words that aren't on it are sent as they are, and "
+               "other details can still give away who or what is meant.")
+    if now.secret and not secret:
+        st.warning("From then on, questions in this workspace send passages to an AI provider.")
+    if not st.button("Save", type="primary", width="stretch"):
+        return
+    try:
+        words = now.words if secret else privacy.read_words(typed)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    new = privacy.Protection(secret, words)
+    if new != now:
+        privacy.save_protection(visit.space.id, new, visit.name)
+    notify("Protection saved.")
+    st.rerun()
+
+
 @dialog("History", width="medium")
 def history_dialog() -> None:
     visit = allowed("ask")
@@ -873,6 +917,10 @@ def render_workspace_section(visit: Visit) -> None:
         "Settings", icon=":material/settings:", width="stretch"
     ):
         settings_dialog()
+    if can(visit.role, "manage") and st.button(
+        "Protection", icon=":material/shield:", width="stretch"
+    ):
+        protection_dialog()
     if visit.role != GUEST and st.button("History", icon=":material/history:", width="stretch"):
         history_dialog()
     if not visit.accounts and visit.space.token:

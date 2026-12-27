@@ -464,10 +464,12 @@ def render_brand() -> None:
     st.markdown(_brand_html(), unsafe_allow_html=True)
 
 
-def render_top_bar(state, provider: str, model: str, ready: bool) -> None:
+def render_top_bar(state, provider: str, model: str, ready: bool, ai_off: bool = False) -> None:
     files = len({c.filename for c in state.chunks})
     chips = f'<span class="chip">{files} file{"" if files == 1 else "s"}</span>' if files else ""
-    if ready:
+    if ai_off:
+        chips += '<span class="chip">AI off</span>'
+    elif ready:
         chips += f'<span class="chip">{html.escape(provider)} · {html.escape(model)}</span>'
     else:
         chips += '<span class="chip warn">API key needed</span>'

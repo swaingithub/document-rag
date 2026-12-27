@@ -62,7 +62,7 @@ def script_of(char: str) -> str:
 
 
 @lru_cache(maxsize=None)
-def _kind(char: str) -> int:
+def letter_kind(char: str) -> int:
     script = script_of(char)
     if script in _INDIC:
         return INDIC
@@ -146,12 +146,12 @@ def _segments(text: str) -> list[tuple[int, str, bool]]:
         close = bool(found) and text[end:match.start()].isspace()
         end = match.end()
         word, start = match.group(), 0
-        kind = _kind(word[0])
+        kind = letter_kind(word[0])
         for i in range(1, len(word) + 1):
-            if i == len(word) or _kind(word[i]) != kind:
+            if i == len(word) or letter_kind(word[i]) != kind:
                 found.append((kind, word[start:i], close))
                 start, close = i, False
-                kind = _kind(word[i]) if i < len(word) else kind
+                kind = letter_kind(word[i]) if i < len(word) else kind
     return found
 
 
@@ -174,7 +174,7 @@ def words(text: str) -> list[str]:
 
 def word_terms(word: str) -> list[str]:
     """What to look for in the index to find one word."""
-    kind = _kind(word[0])
+    kind = letter_kind(word[0])
     if kind == LATIN:
         return [word]
     groups = _groups(word, _GROUP[kind])
@@ -215,7 +215,7 @@ def squeeze(text: str) -> str:
         return text
     return re.sub(
         r"(?<=(.))\s+(?=(.))",
-        lambda m: "" if _kind(m.group(1)) == INDIC == _kind(m.group(2)) else " ", text,
+        lambda m: "" if letter_kind(m.group(1)) == INDIC == letter_kind(m.group(2)) else " ", text,
     )
 
 

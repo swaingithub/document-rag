@@ -142,6 +142,8 @@ CREATE TABLE IF NOT EXISTS sources (
 CREATE TABLE IF NOT EXISTS drive_files (id_hash TEXT PRIMARY KEY, account TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS questions (
     day TEXT NOT NULL, who TEXT NOT NULL, count INTEGER NOT NULL, PRIMARY KEY (day, who));
+CREATE TABLE IF NOT EXISTS protection (
+    workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE, data BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS files_of ON files(workspace);
 CREATE INDEX IF NOT EXISTS passages_of ON passages(file);
 CREATE INDEX IF NOT EXISTS messages_of ON messages(workspace, chat);
@@ -513,6 +515,25 @@ def rename_workspace(workspace_id: str, name: str, by: str) -> None:
         db.execute("UPDATE workspaces SET name = ? WHERE id = ?",
                    (_store().lock(name, f"name:{workspace_id}"), workspace_id))
         _log(db, workspace_id, by, "renamed the workspace")
+
+
+def protection(workspace_id: str) -> dict:
+    """How the workspace is protected from AI providers, {} by default."""
+    with _reading() as db:
+        row = db.execute(
+            "SELECT data FROM protection WHERE workspace = ?", (workspace_id,)
+        ).fetchone()
+    return _store().open(row["data"], f"protection:{workspace_id}") if row else {}
+
+
+def set_protection(workspace_id: str, data: dict, by: str, what: str) -> None:
+    with _writing() as db:
+        _changed(db, workspace_id)
+        db.execute(
+            "INSERT OR REPLACE INTO protection VALUES (?, ?)",
+            (workspace_id, _store().lock(data, f"protection:{workspace_id}")),
+        )
+        _log(db, workspace_id, by, what)
 
 
 def set_theme(workspace_id: str, theme: str) -> None:
@@ -1481,7 +1502,7 @@ def _chunk_from_dict(data: dict) -> Chunk:
     )
 
 
-_FLAGS = ("sources_expanded", "is_error", "note", "by")  # kept only when set
+_FLAGS = ("sources_expanded", "is_error", "note", "by", "sent")  # kept only when set
 
 
 def _message_to_dict(message: dict) -> dict:

@@ -326,6 +326,11 @@ button[data-testid^="stBaseButton-header"] *, button[data-testid="stBaseButton-e
   color: var(--muted); font: inherit; font-size: 0.82rem;
   cursor: pointer;
 }
+.copy-btn.wide { width: 100%; justify-content: center; min-height: 44px; font-size: .95rem; color: var(--text); }
+[data-testid="stCode"] code { overflow-wrap: anywhere; }
+/* Streamlit's own copy icon is a trap: it is hidden until hovered, and does
+   nothing when the browser blocks the clipboard. The app has its own buttons. */
+[data-testid="stCode"] > div:has([data-testid="stElementToolbarButton"]) { display: none !important; }
 .copy-btn:hover { color: var(--text); border-color: var(--accent); background: var(--raised); }
 .copy-btn::before {
   content: ""; width: 14px; height: 14px; background: currentColor;
@@ -516,7 +521,7 @@ def render_sources_panel(retrieved: list[tuple[Chunk, float]], expanded: bool = 
         ))
 
 
-def render_copy_button(text: str) -> None:
+def render_copy_button(text: str, label: str = "Copy", wide: bool = False) -> None:
     """Clipboard button whose script runs in the main document.
 
     st.html(unsafe_allow_javascript=True) executes the handler in the app's
@@ -524,10 +529,11 @@ def render_copy_button(text: str) -> None:
     execCommand fallback for restricted contexts (such as plain http).
     """
     text_js = json.dumps(text).replace("<", "\\u003c")
+    label_js = json.dumps(label)
     uid = f"copy-{uuid.uuid4().hex[:8]}"
     st.html(
         f"""
-        <button id="{uid}" class="copy-btn" type="button">Copy</button>
+        <button id="{uid}" class="copy-btn{" wide" if wide else ""}" type="button">{html.escape(label)}</button>
         <script>
         (() => {{
           const btn = document.getElementById('{uid}');
@@ -542,20 +548,31 @@ def render_copy_button(text: str) -> None:
               area.value = text;
               area.style.position = 'fixed';
               area.style.opacity = '0';
-              document.body.appendChild(area);
+              // Next to the button: a dialog takes the focus back from outside it.
+              btn.parentElement.appendChild(area);
               area.select();
               try {{ copied = document.execCommand('copy'); }} catch (e) {{}}
               area.remove();
             }}
             btn.textContent = copied ? 'Copied' : 'Copy failed';
             btn.classList.toggle('done', copied);
-            setTimeout(() => {{ btn.textContent = 'Copy'; btn.classList.remove('done'); }}, 2000);
+            setTimeout(() => {{ btn.textContent = {label_js}; btn.classList.remove('done'); }}, 2000);
           }});
         }})();
         </script>
         """,
         unsafe_allow_javascript=True,
     )
+
+
+def show_copyable(text: str, what: str) -> None:
+    """A link or token in full, with a button to copy it that is always visible.
+
+    The copy icon of ``st.code`` only appears under a mouse, so never on a
+    phone, and fails without a word when the browser blocks the clipboard.
+    """
+    st.code(text, language=None, wrap_lines=True)
+    render_copy_button(text, f"Copy {what}", wide=True)
 
 
 def notify(message: str, *, error: bool = False, place: str = "sidebar") -> None:

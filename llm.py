@@ -41,7 +41,18 @@ PROVIDERS: dict[str, dict] = {
     "Groq": {
         "base_url": "https://api.groq.com/openai/v1",
         "model": "openai/gpt-oss-120b",
-        "fallbacks": ["openai/gpt-oss-20b"],
+        "fallbacks": ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"],
+        # What the free plan allows each model, read in December 2026. Groq
+        # lists more models, but those check text or are too small for passages.
+        "about": {
+            "openai/gpt-oss-120b": ("200K/day", "Best answers."),
+            "openai/gpt-oss-20b": ("200K/day", "Smaller and faster."),
+            "qwen/qwen3.8-27b": ("200K/day", "Medium size."),
+        },
+        "limit": "Groq's free plan: 200,000 tokens and 100 requests a day.",
+        "limits": "Groq's free plan allows each model 200,000 tokens and 100 requests a day, and "
+                  "8,000 tokens a minute, for everyone who uses the same Groq account. When one "
+                  "model is used up, the app goes on with the next.",
         "env": "GROQ_API_KEY",
         "local": False,
     },
@@ -495,6 +506,8 @@ def request_options(
         extra["thinking"] = {"type": "disabled"}
     elif "gpt-oss" in name:
         options["reasoning_effort"] = "low"
+    elif host == "api.groq.com" and "qwen3" in name:
+        options["reasoning_effort"] = "none"
     elif parsed.port == 11434:  # Ollama
         options["reasoning_effort"] = "none"
     if extra:
@@ -955,7 +968,8 @@ def model_chain(provider: str, model: str) -> list[str]:
     fallbacks = PROVIDERS.get(provider, {}).get("fallbacks", [])
     if provider == "OpenRouter" and not (model == DEFAULT_MODEL or model.endswith(":free")):
         fallbacks = []
-    return [model] + [name for name in fallbacks if name != model]
+    known = [PROVIDERS.get(provider, {}).get("model"), *fallbacks] if fallbacks else []
+    return [model] + [name for name in known if name and name != model]
 
 
 def generate_answer(

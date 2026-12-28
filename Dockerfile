@@ -9,7 +9,12 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY *.py ./
+# Search by meaning: made once, and again only when these two files change.
+COPY meaning.py language.py ./
+RUN python meaning.py
+
+COPY *.py forms.json ./
+COPY web ./web
 COPY .streamlit/config.toml ./.streamlit/config.toml
 
 # Run without root rights. Workspaces are saved in rag_stores: attach storage

@@ -1,9 +1,11 @@
-"""DocuAsk as a web server: the app plus one address that sets a cookie.
+"""DocuAsk as a web server: the app, an address that sets a cookie, and files.
 
     streamlit run server.py
 
 ``streamlit run app.py`` works too, only without "Stay signed in": a page
 can't set a cookie that its own scripts are unable to read, a server can.
+"Private AI" needs this file as well: it hands out the program that runs in
+the visitor's browser.
 """
 
 from pathlib import Path
@@ -13,6 +15,7 @@ from starlette.responses import Response
 from starlette.routing import Route
 from streamlit.starlette import App
 
+import private_ai
 import staying
 
 
@@ -33,5 +36,15 @@ async def session(request: Request) -> Response:
     return response
 
 
-staying.available = True
-app = App(Path(__file__).parent / "app.py", routes=[Route("/session", session, methods=["POST"])])
+async def web_file(request: Request) -> Response:
+    found = private_ai.web_file(request.path_params["name"])
+    if found is None:
+        return Response(status_code=404)
+    return Response(found[0], headers=found[1])
+
+
+staying.available = private_ai.available = True
+app = App(Path(__file__).parent / "app.py", routes=[
+    Route("/session", session, methods=["POST"]),
+    Route("/private-ai/{name}", web_file),
+])

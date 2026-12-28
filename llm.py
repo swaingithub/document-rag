@@ -159,14 +159,23 @@ Rules:
 3. If the CONTEXT does not contain the answer, reply only with: {FALLBACK_ANSWER}
 4. If sources disagree, say so and cite both.
 5. Answer in the language of the QUESTION, even when the CONTEXT is in another language. Citations stay exactly as in rule 2: the filename unchanged, the English word Page, and the digits 0-9.
-6. Some CONTEXT comes from PDFs with wrong gaps inside words. Read over them and write the words correctly.
+6. A line that starts with "Section:" says which part of the document the text below it is from. Use its terms to name what the QUESTION describes.
+7. Some CONTEXT comes from PDFs with wrong gaps inside words. Read over them and write the words correctly.
 
-Answer style (clean and scannable):
+"""
+
+SHORT_STYLE = """Answer style (short and scannable):
 - Start directly with the answer in the first sentence. Never restate the question or add filler.
 - Use clean bullet points with **bold lead-ins** for key concepts, steps, or comparisons.
 - Use short, natural paragraphs (2-3 sentences max) and Markdown tables when comparing multiple items.
-- Use at most 2-3 clear ### headings for longer multi-part answers.
 - Write clearly in your own words; use brief quotes only when exact phrasing matters."""
+
+DETAILED_STYLE = """Answer style (complete and clear):
+- Never restate the question. Use plain words and short sentences, as if you explain it to a colleague who is new to the subject. Explain a difficult term when the CONTEXT does.
+- Use everything in the CONTEXT that belongs to the QUESTION, and leave out what doesn't.
+- Use **bold** for what matters most, and Markdown tables, lists and ### headings where they make it easier to read.
+- Finish an answer of several parts with one line that starts with "**In short:**".
+- The length follows the question and the CONTEXT: a fact takes a few sentences, an explanation usually 150 to 400 words. Never fill up with repetition, general knowledge or guesses."""
 
 REWRITE_SYSTEM_PROMPT = """You are a query intelligence assistant. Given a conversation history and a new user question, produce a JSON object with:
 1. "standalone_query": a typo-corrected, self-contained search query that resolves pronouns and follow-ups (e.g., "explain the second one" -> "explain Experienced Artist in the music analogy").
@@ -694,7 +703,7 @@ def heuristic_intent(question: str) -> str:
     return "qa"
 
 def cheap_query_variants(question: str) -> list[str]:
-    """Two BM25 queries for RRF without paying for an LLM rewrite."""
+    """Two searches without paying for an LLM rewrite."""
     variants = [question.strip()]
     keywords = " ".join(words(question))
     if keywords and keywords.lower() != question.strip().lower():
@@ -709,12 +718,16 @@ def other_language(question: str, scripts: tuple[str, ...]) -> bool:
     return bool(set(scripts) - set(scripts_in([question])))
 
 
+def refers_back(question: str) -> bool:
+    """Whether a question is about something said before, like "and the second one?"."""
+    return bool(FOLLOWUP_RE.search(question) or ELLIPSIS_RE.search(question))
+
+
 def plan_query(
     question: str, history: list[dict], index: BM25Index
 ) -> dict | None:
     """Return a rewrite-free plan when the question is already self-contained."""
-    refers_back = bool(FOLLOWUP_RE.search(question) or ELLIPSIS_RE.search(question))
-    if history and refers_back:
+    if history and refers_back(question):
         return None
 
     intent = heuristic_intent(question)
@@ -764,12 +777,12 @@ def plain_query(question: str, history: list[dict]) -> dict:
     previous = next(
         (m.get("content") or "" for m in reversed(history) if m.get("role") == "user"), ""
     )
-    refers_back = FOLLOWUP_RE.search(question) or ELLIPSIS_RE.search(question)
+    follows = refers_back(question)
     # Searching with the previous question too keeps follow-ups on topic.
-    search = f"{previous} {question}".strip() if previous and refers_back else question
+    search = f"{previous} {question}".strip() if previous and follows else question
     return {
         "standalone_query": search,
-        "intent": "qa" if refers_back else heuristic_intent(question),
+        "intent": "qa" if follows else heuristic_intent(question),
         "query_variants": [question],
     }
 
@@ -876,10 +889,14 @@ def build_messages(
     retrieved: list[tuple[Chunk, float]],
     all_chunks: list[Chunk],
     standalone: str = "",
+    detailed: bool = False,
+    how: str = "",
 ) -> list[dict]:
     meta = build_meta_header(all_chunks)
     context = "\n\n".join(
-        f"[{chunk.filename}, Page {chunk.page}]\n{_clip_context(redact_secrets(chunk.text))}"
+        f"[{chunk.filename}, Page {chunk.page}]\n"
+        + (f"Section: {redact_secrets(chunk.section)}\n" if chunk.section else "")
+        + _clip_context(redact_secrets(chunk.text))
         for chunk, _score in retrieved
     )
     asked = redact_secrets(question)
@@ -887,7 +904,9 @@ def build_messages(
         # The model does not see the chat, so spell out what a follow-up means.
         asked += f"\n(From the conversation, this means: {redact_secrets(standalone)})"
     return [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system",
+         "content": SYSTEM_PROMPT + (DETAILED_STYLE if detailed else SHORT_STYLE)
+         + (f"\n\nHow to answer this one:\n{how}" if how else "")},
         {"role": "user", "content": f"{meta}CONTEXT:\n{context}\n\nQUESTION: {asked}"},
     ]
 

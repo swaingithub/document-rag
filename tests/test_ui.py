@@ -239,7 +239,7 @@ def test_docker_image_gets_every_module():
     from helpers import ROOT
 
     dockerfile = (ROOT / "Dockerfile").read_text()
-    assert "COPY *.py ./" in dockerfile and "REQUIRE_LOGIN=1" in dockerfile
+    assert "COPY *.py forms.json ./" in dockerfile and "REQUIRE_LOGIN=1" in dockerfile
     ignored = (ROOT / ".dockerignore").read_text().split()
     assert {".streamlit/secrets.toml", ".streamlit/users.toml", ".streamlit/*.key",
             "rag_store*"} <= set(ignored)

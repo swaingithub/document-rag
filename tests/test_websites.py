@@ -100,7 +100,7 @@ def adding(website, monkeypatch):
     from types import SimpleNamespace
 
     ws, _token = space()
-    visit = SimpleNamespace(space=storage.workspace(ws), name="Ada")
+    visit = SimpleNamespace(space=storage.workspace(ws), name="Ada", here=False)
     real = app.read_pages
     monkeypatch.setattr(app, "SAVE_EVERY", 2)
     monkeypatch.setattr(app, "read_pages", lambda urls, n, **o: real(urls, n, True, **o))
@@ -203,7 +203,7 @@ def test_the_form_shows_what_is_left(website, monkeypatch):
 
 def test_a_full_workspace_is_one_message(monkeypatch):
     ws, token = space()
-    visit = type("Visit", (), {"space": storage.workspace(ws)})()
+    visit = type("Visit", (), {"space": storage.workspace(ws), "here": False})()
     monkeypatch.setattr(app, "page_limit", lambda _visit: 1)
     assert len(app.refusals({f"Page {n}": 2 for n in range(40)}, visit)) == 1
     assert len(app.refusals({"One": 2, "Two": 2}, visit)) == 2

@@ -259,16 +259,16 @@ def test_deleting_a_workspace_takes_everything_with_it():
 
 # --- clearing ----------------------------------------------------------------
 
-def test_new_workspaces_clear_after_thirty_days(clock):
+def test_new_workspaces_clear_after_thirty_hours(clock):
     ws = make()
     add(ws, "secret text")
     ask(ws, "old", "old question")
-    clock.days = 20
+    clock.days = 20 / 24
     ask(ws, "new", "new question")
-    clock.days = 29.9
+    clock.days = 29.9 / 24
     storage.purge()
     assert len(storage.chats(ws)) == 2 and docs(ws)
-    clock.days = 30.1
+    clock.days = 30.1 / 24
     storage.purge()
     assert [c.id for c in storage.chats(ws)] == ["new"] and docs(ws) == []
     assert "Cleared automatically: 1 chat and 1 file" in storage.events(ws)[0][2]
@@ -279,9 +279,9 @@ def test_new_workspaces_clear_after_thirty_days(clock):
 def test_use_keeps_documents(clock):
     ws = make()
     add(ws, "text")
-    clock.days = 20
+    clock.days = 20 / 24
     storage.touch(storage.workspace(ws))
-    clock.days = 45
+    clock.days = 45 / 24
     storage.purge()
     assert docs(ws)
 

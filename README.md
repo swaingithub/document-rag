@@ -29,8 +29,8 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 - **Any language**: search works in Hindi, Odia and other Indian scripts, Arabic, Cyrillic, Chinese, Thai and more. A question in another language than the documents is translated for the search, and the answer comes in the language of the question
 - **Private mode**: questions go only to AI providers that promise not to train on them, personal details are hidden on the way, and the team can share one key with a daily limit
 - **Shared workspaces**: invite people by link as `owner`, `editor` or `viewer`; see who is here, who asked what, and a history of changes. Anyone with its **guest link** can read and ask without an account, if the owner allows it
-- **Accounts only where needed**: people create their own account when they want a workspace of their own, with limits that admins set
-- **Clears itself**: chats and documents are deleted after 1, 7, 30 or 90 days, or never. New workspaces start with 30 days
+- **Accounts only where needed**: anyone can start without one. Their documents are saved in their own browser, not on the server. They create an account to share, or to use other devices
+- **Clears itself**: chats and documents are deleted after 30 hours, 7, 30 or 90 days, or never. New workspaces start with 30 hours
 - **Take your documents along**: **Download as text**, under the files, gives owners and editors the text of every document, for example before it is cleared
 - **Google Drive links**: paste links to files or folders. The documents stay in Drive; the app keeps their text and the link, so even a 200 MB PDF takes little space. Sources have an **Open original** link, and changed files can be read again
 - **Optional SharePoint sync**: sync a Microsoft 365 document-library folder via Microsoft Graph (app-only Azure AD credentials, stdlib-only client — no new dependencies). Subfolders are recursed and re-syncs deduplicate
@@ -154,6 +154,18 @@ Where accounts are used, **Create a new workspace** on the start page lets anyon
 - With a team key, these accounts use it too, up to the daily number of questions for each person under **Privacy**.
 - There is no password reset, and no email address is asked for.
 
+### Without an account
+
+Where accounts are used, **Start without an account** on the start page opens a workspace that the server never saves:
+
+- **Where it is**: in the server's memory while a window is open and for 10 minutes after, and in the visitor's browser (IndexedDB). The browser's copy is sealed with `DATA_KEY`: only this server can open it, and it refuses one that was changed. The server does read the documents, to search them.
+- **Never on the server's disk**: uploads of up to 10 MB stay in memory. Google Drive and SharePoint need a temporary file, so they need an account.
+- **It can get lost**: clearing the browser's data deletes it, and Safari may do so after 7 days without a visit. **Download as text** makes a copy. A new `DATA_KEY` makes the copies unreadable.
+- **Delete my data**, under the files, deletes it from the memory and the browser.
+- **Share** or **Save online** asks for an account and moves documents and chats there. The browser's copy is then deleted.
+- **Limits**: 200 pages, and 40 people at once. Nobody new can start while the server's memory is 85% full. 40 people with 200 pages each needed about 150 MB in a test. With a team key they share 100 questions a day; admins change that under **New accounts**, or turn all of this off.
+- It needs `streamlit run server.py`.
+
 ## Workspaces
 
 | Role | Read and ask | Add and delete documents and chats | People, settings, delete workspace |
@@ -206,6 +218,8 @@ No program can stop a provider once it has the text. What helps is its contract,
 ## Staying signed in
 
 "Stay signed in for 14 days" keeps a random token in a cookie that scripts on the page can't read; the database holds only its hash. Signing out or changing the password ends it. It needs `streamlit run server.py`; with `streamlit run app.py` everything else works and the box isn't shown.
+
+A window that nobody uses is closed after 10 minutes, or 30 when its user would have to sign in again. A page without a connection takes its place, so a host that puts quiet apps to sleep can do so. Coming back to the tab opens the same workspace and chat. It waits while an answer is written, a model is downloaded or something is typed.
 
 ## Where the data is
 
@@ -316,8 +330,9 @@ plan.py              What a question wants (learned from forms.json) and how to 
 outline.py           What a source is made of: chapters, sections, headlines
 language.py          Words, spellings and scripts for searching in any language
 pdf.py               PDF text, with a second reader for non-English scripts
+here.py              Without an account: the copy in the visitor's browser
 private_ai.py        Private AI: what the visitor's browser gets, and checking its answer
-web/                 The program of private AI for the browser (WebLLM, Apache-2.0)
+web/                 Programs for the browser: private AI (WebLLM, Apache-2.0) and here.js
 privacy.py           Private mode: approved providers, hiding details, team key
 server.py            Starts the app, sets the sign-in cookie, hands out web/
 staying.py           Staying signed in after a refresh

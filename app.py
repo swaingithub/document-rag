@@ -35,6 +35,7 @@ from openpyxl import load_workbook
 
 from auth import can, login_required
 import drive
+import here
 import meaning
 import outline
 import plan
@@ -654,16 +655,17 @@ def refusals(refused: dict[str, int], visit: sharing.Visit) -> list[str]:
     if not refused:
         return []
     limit = page_limit(visit)
+    more = "create an account" if visit.here else "ask the app's admin"
     used = len(storage.library(storage.workspace(visit.space.id) or visit.space).chunks)
     if len(refused) > 3:  # a whole website, for example
         return [
             f"{len(refused):,} documents were not added, because the workspace is full: "
-            f"{used:,} of its {limit:,} pages are in use. Delete files, or ask the app's "
-            "admin for more."
+            f"{used:,} of its {limit:,} pages are in use. Delete files, or {more} "
+            "for more."
         ]
     return [
         f"{name}: not added, it needs {pages:,} pages. This workspace has {used:,} of its "
-        f"{limit:,} pages in use. Delete files, or ask the app's admin for more."
+        f"{limit:,} pages in use. Delete files, or {more} for more."
         for name, pages in refused.items()
     ]
 
@@ -1010,6 +1012,8 @@ def add_from_drive(links: list[str], on_progress) -> tuple[int, list[str], list[
     replaced by a new version, errors).
     """
     added, replaced, errors = 0, [], []
+    if sharing.current_visit().here:  # they are read from a temporary file on the server
+        return 0, [], ["Adding files from Google Drive needs an account."]
     for link in links:
         try:
             items = drive.list_items(drive.parse_link(link))
@@ -1293,12 +1297,13 @@ def _finish_indexing(
     st.rerun()
 
 
-def _render_upload(state: AppState, place: str) -> None:
+def _render_upload(state: AppState, place: str, small: bool = False) -> None:
     files = st.file_uploader(
         "Upload documents",
         type=UPLOAD_TYPES,
         accept_multiple_files=True,
         key=f"files_{place}_{st.session_state.get('_upload_round', 0)}",
+        max_upload_size=here.FILE_MB if small else None,
         help="PDF, Word, text, spreadsheets and images. Scanned pages and images "
         "need the optional OCR packages (requirements-ocr.txt).",
     )
@@ -1507,8 +1512,7 @@ def _render_chats_section(state: AppState, visit: sharing.Visit) -> None:
     if len(chats) > MAX_CHAT_ROWS:
         st.caption(f"Showing the latest {MAX_CHAT_ROWS} of {len(chats)}.")
     if visit.space.chat_days is not None:
-        st.caption(f"Each chat clears {visit.space.chat_days} "
-                   f"day{'' if visit.space.chat_days == 1 else 's'} after its last message.")
+        st.caption(f"Each chat clears {storage.span(visit.space.chat_days)} after its last message.")
 
 
 MAX_FILE_ROWS = 50
@@ -1564,7 +1568,9 @@ def _render_file_list(state: AppState, visit: sharing.Visit) -> None:
                         _delete_file_dialog(name)
         if len(names) > MAX_FILE_ROWS:
             st.caption(f"Showing {MAX_FILE_ROWS} of {len(names)}. Search to find the others.")
-        if can(visit.role, "manage") and st.button(
+        if visit.here:
+            sharing.render_delete_here("files")
+        elif can(visit.role, "manage") and st.button(
             "Delete all documents", icon=":material/delete:", type="tertiary"
         ):
             _clear_dialog(len(counts))
@@ -1618,9 +1624,13 @@ def _render_documents_section(state: AppState, visit: sharing.Visit) -> None:
     if can(visit.role, "edit"):
         if state.chunks:  # with no documents yet, the main page shows the upload box
             with st.expander("Add files"):
-                _render_upload(state, "sidebar")
-        with st.expander("Add from web, Drive or SharePoint"):
-            _render_other_sources(state, visit)
+                _render_upload(state, "sidebar", visit.here)
+        with st.expander("Add from web" if visit.here else "Add from web, Drive or SharePoint"):
+            if visit.here:
+                _render_web_pages(state, visit)
+                st.caption("With an account you can also add files from Google Drive.")
+            else:
+                _render_other_sources(state, visit)
     elif visit.user is None:
         st.caption("You can ask questions without an account.")
         if st.button("Sign in to make changes", icon=":material/login:", width="stretch"):
@@ -1634,7 +1644,16 @@ def _render_documents_section(state: AppState, visit: sharing.Visit) -> None:
 
 def _team_member(visit: sharing.Visit) -> str:
     """Whose daily questions these are. Guests of a workspace share theirs."""
+    if visit.here:
+        return visit.key or sharing.TRYING
     return visit.key or f"guests of {visit.space.id}"
+
+
+def _daily(visit: sharing.Visit, policy: privacy.Policy) -> int:
+    """How many questions a day that is, with the team's key."""
+    if visit.here and not visit.key:
+        return storage.sign_up_rules().questions
+    return policy.daily
 
 
 def _pick_model(provider: str, key: str, *, others: bool) -> str:
@@ -1675,9 +1694,12 @@ def _render_private_model_section(visit: sharing.Visit, policy: privacy.Policy) 
     team = privacy.team_key(provider)
     typed = ""
     if team:
-        left = max(0, policy.daily - storage.questions_today(_team_member(visit)))
-        st.caption(f"{provider}, with the team's key. {left} of {policy.daily} questions left "
-                   f"today{'' if visit.user else ' for all guests of this workspace'}.")
+        daily = _daily(visit, policy)
+        left = max(0, daily - storage.questions_today(_team_member(visit)))
+        whose = ("" if visit.user else " for everyone without an account" if visit.here
+                 else " for all guests of this workspace")
+        st.caption(f"{provider}, with the team's key. {left} of {daily} questions left "
+                   f"today{whose}.")
     elif not preset["local"]:
         typed = st.text_input(
             f"{provider} API key", type="password", key=f"api_key_{provider}",
@@ -2061,12 +2083,17 @@ def main() -> None:
         sharing.sign_out()  # the account was removed or its password changed
     st.session_state.pop("_backup", None)  # only while its dialog is open
     staying.send_cookie()
+    if visit.accounts:  # elsewhere the token would be needed again
+        staying.pause_when_forgotten(easy=visit.user is None or "_session_token" in st.session_state)
     sharing.warn_admin(visit)
     invitation = st.query_params.get("invite")
     if invitation:
         sharing.render_invitation(visit, invitation)
         return
     if visit.role is None:
+        if st.session_state.pop("_here", None):  # it left the memory; the browser has it
+            st.session_state.pop("workspace_id", None)
+            st.session_state["_open_here"] = True
         if st.session_state.pop("workspace_id", None):
             st.session_state["_gate_note"] = "You no longer have access to this workspace."
         sharing.render_gate(visit)
@@ -2083,7 +2110,8 @@ def main() -> None:
 def _render_workspace(visit: sharing.Visit) -> None:
     space = visit.space
     storage.touch(space)
-    chat_id = st.session_state.setdefault("chat_id", secrets.token_hex(4))
+    chat_id = st.session_state.setdefault(
+        "chat_id", st.session_state.pop("_chat_before", "") or secrets.token_hex(4))
     # Read before the contents, so a change in between is noticed later.
     seen = storage.signal(space.id, chat_id)
     if seen is None:
@@ -2127,6 +2155,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
     protection = privacy.load_protection(space.id)
     render_status(status, state, model, ready=here or effective_key is not None, ai_off=protection.secret)
     sharing.render_new_token()
+    sharing.forget_in_browser()
     show_notices("main")
 
     if not state.chunks:
@@ -2136,8 +2165,9 @@ def _render_workspace(visit: sharing.Visit) -> None:
             "Every answer shows the page it came from.",
         )
         if can(visit.role, "edit"):
-            _render_upload(state, "main")
-            st.caption("To add web pages or a shared folder, open the sidebar.")
+            _render_upload(state, "main", visit.here)
+            st.caption(sharing.clearing_note(space) if visit.here
+                       else "To add web pages or a shared folder, open the sidebar.")
         else:
             st.info("There are no documents yet. Ask the owner or an editor to add some.")
             if visit.user is None and st.button(
@@ -2311,10 +2341,10 @@ def _render_workspace(visit: sharing.Visit) -> None:
                     raise LLMError("private", "The protection of this workspace has just changed. "
                                               "Nothing was sent. Ask again.")
                 if settings["team"] and not storage.count_question(
-                    _team_member(visit), policy.daily
+                    _team_member(visit), _daily(visit, policy)
                 ):
                     raise LLMError("limit", (
-                        f"Today's {policy.daily} questions with the team's key are used up. "
+                        f"Today's {_daily(visit, policy)} questions with the team's key are used up. "
                         "They start again tomorrow, or ask the app's admin for more."))
             if planned is None and not has_key:
                 planned = plain_query(question, earlier)  # without a key, or with AI off

@@ -171,7 +171,7 @@ def test_creating_a_workspace_needs_the_right_account(team):
     assert not app.exception and "Share" in labels(app)
     [(ws, name, role)] = storage.my_workspaces("max")
     assert (name, role) == ("Max's own", "owner")
-    assert (storage.workspace(ws).chat_days, storage.workspace(ws).doc_days) == (30, 30)
+    assert (storage.workspace(ws).chat_days, storage.workspace(ws).doc_days) == (1.25, 1.25)
 
     storage.save_sign_up_rules(storage.SignUp(on=False))
     app = visit()
@@ -325,6 +325,7 @@ def test_start_sharing_from_an_app_without_accounts():
 
 def test_settings(team, clock):
     ws, _token = team
+    storage.set_timers(ws, 30, 30, "Ada")
     storage.add_message(ws, "old", {"role": "user", "content": "old question"})
     clock.days = 10
     app = as_user("Ada", ws)
@@ -354,7 +355,7 @@ def test_everyone_is_told_when_things_clear(team):
     ws, token = team
     app = with_token(ws, token)
     captions = " ".join(c.value for c in app.sidebar.caption)
-    assert f"Clears on {sharing.day(storage.workspace(ws).docs_clear_at)}" in captions
+    assert f"Clears on {sharing.when(storage.workspace(ws).docs_clear_at)}" in captions
 
 
 def test_expired_documents_are_never_shown(team, clock):

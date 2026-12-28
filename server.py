@@ -10,9 +10,9 @@ keeps the documents, and this file passes them on.
 """
 
 from pathlib import Path
+from urllib.parse import unquote
 
 from starlette.concurrency import run_in_threadpool
-from starlette.formparsers import MultiPartParser
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
@@ -65,25 +65,54 @@ async def here_copy(request: Request) -> Response:
         "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Version": found[1]})
 
 
+async def _body(request: Request, kind: str) -> bytes | None:
+    """What was sent, or None when it doesn't fit into the memory right now."""
+    try:
+        size = int(request.headers.get("content-length", ""))
+    except ValueError:
+        return None
+    if not here.room_for(size, "text" if kind == "copy" else kind):
+        return None
+    blob = bytearray()
+    async for part in request.stream():
+        blob += part
+        if len(blob) > size:
+            return None
+    return bytes(blob)
+
+
+async def here_file(request: Request) -> Response:
+    """A file, or the text the browser read in it, for a page that may add files."""
+    code, kind = request.path_params["code"], request.headers.get("x-kind", "")
+    if (request.headers.get("x-docuask") != "1" or not here.knows(code)
+            or kind not in ("text", "file")):
+        return Response(status_code=403)
+    name = Path(unquote(request.headers.get("x-name", ""))[:300]).name or "document"
+    data = await _body(request, kind)
+    answer = {"error": here.NO_ROOM} if data is None else {
+        "ticket": here.keep_file(code, name, kind, data)}
+    return JSONResponse(answer, headers={"Cache-Control": "no-store"})
+
+
+async def pdf_file(request: Request) -> Response:
+    found = here.pdf_file(request.path_params["name"])
+    return Response(found[0], headers=found[1]) if found else Response(status_code=404)
+
+
 async def here_open(request: Request) -> Response:
     """Take such a copy back in, for a page that shows the ticket it gets."""
     if request.headers.get("x-docuask") != "1":  # as another site would
         return Response(status_code=403)
-    blob = bytearray()
-    async for part in request.stream():
-        blob += part
-        if len(blob) > 2 * storage.HERE_BYTES:
-            return Response(status_code=413)
+    blob = await _body(request, "copy")
+    if blob is None:
+        return JSONResponse({"error": "Many people are using the app right now. Try again in a "
+                                      "few minutes. Your documents are still in this browser."})
     try:
-        answer = {"ticket": await run_in_threadpool(here.take_in, bytes(blob))}
+        answer = {"ticket": await run_in_threadpool(here.take_in, blob)}
     except storage.StorageError as exc:
         answer = {"error": str(exc), "moved": isinstance(exc, storage.Moved)}
     return JSONResponse(answer, headers={"Cache-Control": "no-store"})
 
-
-# Uploads up to this size stay in memory. Larger ones, which need an account,
-# are in a temporary file while they arrive.
-MultiPartParser.spool_max_size = (here.FILE_MB + 1) * 1024 * 1024
 
 staying.available = private_ai.available = here.available = True
 app = App(Path(__file__).parent / "app.py", routes=[
@@ -91,5 +120,7 @@ app = App(Path(__file__).parent / "app.py", routes=[
     Route("/private-ai/{name}", web_file),
     Route("/paused", paused),
     Route("/here", here_open, methods=["POST"]),
+    Route("/here/file/{code}", here_file, methods=["POST"]),
     Route("/here/{code}", here_copy),
+    Route("/pdf/{name}", pdf_file),
 ])

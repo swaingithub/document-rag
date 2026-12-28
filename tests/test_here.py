@@ -1,6 +1,9 @@
 """Starting without an account: in memory, and saved in the visitor's browser."""
 
+import io
+import json
 import sqlite3
+import zipfile
 
 import pytest
 from starlette.applications import Starlette
@@ -80,20 +83,81 @@ def test_start_add_and_ask_without_an_account(team, answers):
     assert ws.encode() not in on_disk()
 
 
-def test_upload_has_the_limit_of_200_pages(team, monkeypatch):
-    app, ws = start()
+def test_only_the_memory_limits_the_pages(team, monkeypatch):
     import app as module
-    big = [("big.txt", [Chunk(f"page {i}", "big.txt", i) for i in range(201)])]
-    monkeypatch.setattr(storage, "HERE_PAGES", 200)
-    assert storage.page_limit(ws) == 200
-    added, _replaced, refused = storage.add_files(ws, big, "", limit=storage.page_limit(ws))
-    assert added == 0 and refused == {"big.txt": 201}
-    found = module.refusals(refused, sharing.Visit(space=storage.workspace(ws), accounts=True))
-    assert "create an account for more" in found[0]
-    monkeypatch.setattr(storage, "HERE_BYTES", 1000)
-    with pytest.raises(storage.Full, match="too large to keep in your browser"):
-        add_file(ws, "a.txt", "text")
-    assert files(ws) == []
+    ws, _token = storage.start_here()
+    here_visit = sharing.Visit(space=storage.workspace(ws), accounts=True)
+    assert module.page_limit(here_visit) is None
+    big = [("big.txt", [Chunk(f"page {i}", "big.txt", i) for i in range(6000)])]
+    assert storage.add_files(ws, big, "", limit=None)[0] == 6000
+    monkeypatch.setattr(storage, "memory", lambda: (300e6, 524e6))  # 182 MB are free
+    add_file(ws, "small.txt", "text")
+    monkeypatch.setattr(storage, "memory", lambda: (400e6, 524e6))
+    with pytest.raises(storage.Full, match="no room for this many pages"):
+        add_file(ws, "more.txt", "text")
+    assert files(ws) == ["big.txt", "small.txt"]
+    storage.move_to_account(ws, "ada", storage.SignUp(pages=100))
+    assert storage.page_limit(ws) == 6001  # what they have stays
+
+
+# --- adding files ------------------------------------------------------------
+
+def test_reading_what_the_browser_sent(team):
+    import app as module
+    ws, other = "a" * 16, "b" * 16
+    here._codes["code"] = (ws, float("inf"))
+    pages = ["First page about the merger with Blue Whale.", "", "The third page has more words."]
+    ok = here.keep_file("code", "book.pdf", "text", json.dumps(pages).encode())
+    raw = here.keep_file("code", "notes.txt", "file", b"plain notes")
+    scan = here.keep_file("code", "scan.pdf", "text", json.dumps(["", " "]).encode())
+    odd = here.keep_file("code", "odd.pdf", "text", b"not json")
+    theirs = here.keep_file("code", "x.txt", "file", b"x")
+    assert here.take_file(theirs, other) is None
+    read, errors = module.read_picked([
+        {"name": "book.pdf", "ticket": ok}, {"name": "notes.txt", "ticket": raw},
+        {"name": "scan.pdf", "ticket": scan}, {"name": "odd.pdf", "ticket": odd},
+        {"name": "again.pdf", "ticket": ok}, {"name": "locked.pdf", "error": "is locked"},
+    ], ws)
+    assert [name for name, _c in read] == ["book.pdf", "notes.txt"]
+    assert [(c.page, c.text) for c in read[0][1]][0] == (1, pages[0])
+    assert [c.page for c in read[0][1]] == [1, 2, 3]
+    bad = here.keep_file("code", "bad.pdf", "file", b"%PDF-1.4 nonsense")
+    assert "damaged" in module.read_picked([{"name": "bad.pdf", "ticket": bad}], ws)[1][0]
+    assert len(errors) == 4 and "no extractable text" in errors[0]
+    assert "not received" in errors[2] and errors[3] == "locked.pdf: is locked"
+
+
+def test_picked_files_are_added_and_replaced(team, news, monkeypatch):
+    app, ws = start()
+    sent = []
+    monkeypatch.setattr(here, "pick_files", lambda *_: sent.pop() if sent else [])
+    here._codes["code"] = (ws, float("inf"))
+    for text in ("old text", "new text"):
+        sent.append([{"name": "plan.txt",
+                      "ticket": here.keep_file("code", "plan.txt", "file", text.encode())}])
+        app.run()
+        assert not app.exception
+    assert [c.text for c in storage.library(storage.workspace(ws)).chunks] == ["new text"]
+
+
+def test_packed_files_larger_than_the_memory(monkeypatch):
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as inside:
+        inside.writestr("sheet.xml", b"0" * 51 * 2**20)
+    here.check_unzipped("bomb.xlsx", packed.getvalue())
+    monkeypatch.setattr(storage, "memory", lambda: (300e6, 524e6))
+    with pytest.raises(ValueError, match="no room"):
+        here.check_unzipped("bomb.xlsx", packed.getvalue())
+    here.check_unzipped("broken.xlsx", b"not a zip")
+
+
+def test_the_reader_for_the_browser():
+    import gzip
+    for name in ("pdf.mjs", "pdf.worker.mjs"):
+        body, headers = here.pdf_file(name)
+        assert here.PDFJS.encode() in gzip.decompress(body)
+        assert headers["Content-Type"].startswith("text/javascript")
+    assert here.pdf_file("../storage.py") is None
 
 
 def test_coming_back_with_the_copy(team, news):
@@ -175,7 +239,7 @@ def test_share_moves_it_into_a_new_account(team, news, answers):
     make_account(app, "Nina")
     assert not app.exception and ws in app.query_params["w"]
     assert ws not in storage._here and storage.role_of(ws, "nina") == "owner"
-    assert files(ws) == ["plan.txt"] and storage.page_limit(ws) == 500
+    assert files(ws) == ["plan.txt"] and storage.page_limit(ws) == 1000
     after = storage.messages(ws, storage.chats(ws)[0].id)
     assert [m["content"] for m in after] == [m["content"] for m in said_before]
     assert storage.workspace(ws).doc_days == 1.25
@@ -284,16 +348,11 @@ def test_everything_moves(team):
 def test_memory_is_given_back(team, monkeypatch):
     ws, _token = storage.start_here()
     storage._here[ws].seen -= storage.HERE_MINUTES * 60 + 1
-    storage._close_idle()
+    storage.close_forgotten()
     assert ws not in storage._here and storage.workspace(ws) is None
     with pytest.raises(storage.Gone):
         add_file(ws, "late.txt", "text")
-    monkeypatch.setattr(storage, "HERE_AT_ONCE", 1)
-    storage.start_here()
-    with pytest.raises(storage.StorageError, match="Many people"):
-        storage.start_here()
-    monkeypatch.setattr(storage, "HERE_AT_ONCE", 9)
-    monkeypatch.setattr(storage, "memory", lambda: (90.0, 100.0))
+    monkeypatch.setattr(storage, "memory", lambda: (480.0e6, 524e6))
     with pytest.raises(storage.StorageError, match="Many people"):
         storage.start_here()
 
@@ -319,5 +378,25 @@ def test_addresses(team):
     assert "can't be opened" in answer["error"] and not answer["moved"]
     storage.move_to_account(ws, "ada", None)
     assert client.post("/here", content=reply.content, headers=mine).json()["moved"]
-    big = client.post("/here", content=b"x" * (2 * storage.HERE_BYTES + 1), headers=mine)
-    assert big.status_code == 413
+
+
+def test_address_for_files(team, monkeypatch):
+    import server
+    client = TestClient(Starlette(routes=[
+        Route("/here", server.here_open, methods=["POST"]),
+        Route("/here/file/{code}", server.here_file, methods=["POST"])]))
+    here._codes["good"] = ("w", float("inf"))
+    here._codes["old"] = ("w", 0.0)
+    mine = {"X-DocuAsk": "1", "X-Name": "..%2F%E0%A4%95.pdf", "X-Kind": "text"}
+    ticket = client.post("/here/file/good", content=b"[]", headers=mine).json()["ticket"]
+    assert here._files[ticket][1] == "\u0915.pdf" and here.take_file(ticket, "w") == ("text", b"[]")
+    for code, headers in (("old", mine), ("bad", mine), ("good", {**mine, "X-DocuAsk": "0"}),
+                          ("good", {**mine, "X-Kind": "other"})):
+        assert client.post(f"/here/file/{code}", content=b"x", headers=headers).status_code == 403
+    monkeypatch.setattr(storage, "memory", lambda: (400e6, 524e6))  # 82 MB are free
+    text = client.post("/here/file/good", content=b"x" * 5_000_000, headers=mine).json()
+    raw = client.post("/here/file/good", content=b"x" * 5_000_000,
+                      headers={**mine, "X-Kind": "file"}).json()
+    assert "ticket" in text and "no room" in raw["error"]
+    full = client.post("/here", content=b"x" * 30_000_000, headers=mine).json()
+    assert "still in this browser" in full["error"]

@@ -148,7 +148,7 @@ With `REQUIRE_LOGIN=1` (the default in Docker) the app stays closed until an acc
 
 Where accounts are used, **Create a new workspace** on the start page lets anyone create an account with a username and password. Admins change this under **New accounts**, or turn it off:
 
-- Each of these accounts may have 1 workspace with up to 500 pages. The database checks this, not only the screen.
+- Each of these accounts may have 1 workspace with up to 1,000 pages. The database checks this, not only the screen.
 - All together, at most 20 accounts can be made in 24 hours, and none while the server is 70% full.
 - Inviting others passes these limits on. An invitation as editor or owner from an admin or member lifts them.
 - With a team key, these accounts use it too, up to the daily number of questions for each person under **Privacy**.
@@ -159,12 +159,16 @@ Where accounts are used, **Create a new workspace** on the start page lets anyon
 Where accounts are used, **Start without an account** on the start page opens a workspace that the server never saves:
 
 - **Where it is**: in the server's memory while a window is open and for 10 minutes after, and in the visitor's browser (IndexedDB). The browser's copy is sealed with `DATA_KEY`: only this server can open it, and it refuses one that was changed. The server does read the documents, to search them.
-- **Never on the server's disk**: uploads of up to 10 MB stay in memory. Google Drive and SharePoint need a temporary file, so they need an account.
+- **Never on the server's disk**: files that are added stay in memory. Google Drive and SharePoint need a temporary file, so they need an account.
 - **It can get lost**: clearing the browser's data deletes it, and Safari may do so after 7 days without a visit. **Download as text** makes a copy. A new `DATA_KEY` makes the copies unreadable.
 - **Delete my data**, under the files, deletes it from the memory and the browser.
 - **Share** or **Save online** asks for an account and moves documents and chats there. The browser's copy is then deleted.
-- **Limits**: 200 pages, and 40 people at once. Nobody new can start while the server's memory is 85% full. 40 people with 200 pages each needed about 150 MB in a test. With a team key they share 100 questions a day; admins change that under **New accounts**, or turn all of this off.
+- **No fixed limits**: files and pages may be as large as the server's free memory allows at that moment (about 17 KB for a page of 350 words). When nothing is free, new visitors are asked to try again in a few minutes. With a team key all of them together share 100 questions a day; admins change that under **New accounts**, or turn all of this off.
 - It needs `streamlit run server.py`.
+
+### Adding files
+
+With `streamlit run server.py` and accounts, the visitor's browser reads PDFs itself (PDF.js) and sends only their text, so a PDF of 200 MB costs the server no more than its words. In a comparison on a book of 417 pages, search found the same pages as before for 96% of them. PDFs in Hindi, Odia and other scripts than Latin and Greek, PDFs with old fonts and those the browser can't open are read by the server, in processes of their own that give their memory back. The same goes for all other kinds of files. They are refused when the server has no room for them.
 
 ## Workspaces
 
@@ -332,7 +336,7 @@ language.py          Words, spellings and scripts for searching in any language
 pdf.py               PDF text, with a second reader for non-English scripts
 here.py              Without an account: the copy in the visitor's browser
 private_ai.py        Private AI: what the visitor's browser gets, and checking its answer
-web/                 Programs for the browser: private AI (WebLLM, Apache-2.0) and here.js
+web/                 Programs for the browser: private AI (WebLLM), PDF.js (both Apache-2.0) and the app's own
 privacy.py           Private mode: approved providers, hiding details, team key
 server.py            Starts the app, sets the sign-in cookie, hands out web/
 staying.py           Staying signed in after a refresh

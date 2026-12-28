@@ -13,6 +13,7 @@ from __future__ import annotations
 import csv
 import html
 import io
+import json
 import ipaddress
 import os
 import re
@@ -67,7 +68,7 @@ from llm import (
     server_key_allowed,
     warm_up,
 )
-from pdf import old_font_problem, read_pdf, read_pdf_apart
+from pdf import OLD_FONTS, old_font_problem, read_pdf_apart, read_upload
 from retrieval import (
     BM25Index,
     Chunk,
@@ -329,7 +330,7 @@ def extract_pages(filename: str, data: bytes) -> list[tuple[int, str]]:
     suffix = Path(filename).suffix.lower()
 
     if suffix == ".pdf":
-        return _pdf_pages_with_ocr(data, read_pdf(data))
+        return _pdf_pages_with_ocr(data, read_upload(data))
 
     if suffix in (".png", ".jpg", ".jpeg", ".webp"):
         if not _ocr_available():
@@ -647,25 +648,24 @@ def source_label(url: str, title: str) -> str:
 
 
 def page_limit(visit: sharing.Visit) -> int | None:
-    """No limit without accounts: that is someone's own computer."""
-    return storage.page_limit(visit.space.id) if visit.accounts else None
+    """No limit without accounts, on someone's own computer or in their browser."""
+    return storage.page_limit(visit.space.id) if visit.accounts and not visit.here else None
 
 
 def refusals(refused: dict[str, int], visit: sharing.Visit) -> list[str]:
     if not refused:
         return []
     limit = page_limit(visit)
-    more = "create an account" if visit.here else "ask the app's admin"
     used = len(storage.library(storage.workspace(visit.space.id) or visit.space).chunks)
     if len(refused) > 3:  # a whole website, for example
         return [
             f"{len(refused):,} documents were not added, because the workspace is full: "
-            f"{used:,} of its {limit:,} pages are in use. Delete files, or {more} "
-            "for more."
+            f"{used:,} of its {limit:,} pages are in use. Delete files, or ask the app's "
+            "admin for more."
         ]
     return [
         f"{name}: not added, it needs {pages:,} pages. This workspace has {used:,} of its "
-        f"{limit:,} pages in use. Delete files, or {more} for more."
+        f"{limit:,} pages in use. Delete files, or ask the app's admin for more."
         for name, pages in refused.items()
     ]
 
@@ -1158,12 +1158,17 @@ def update_embeddings(
     return len(pending)
 
 
+LARGE_UPLOAD = 5_000_000
+
+
 def read_documents(files) -> tuple[list[tuple[str, list[Chunk]]], list[str]]:
     """The passages of each upload, as (name, passages), and what went wrong."""
     errors: list[str] = []
     read: list[tuple[str, list[Chunk]]] = []
     for file in files:
         try:
+            if file.size > LARGE_UPLOAD:
+                storage.give_memory_back()  # reading it needs a lot for a moment
             chunks = chunk_pages(extract_pages(file.name, file.getvalue()), file.name)
         except Exception as exc:
             errors.append(f"{file.name}: {exc}")
@@ -1297,13 +1302,72 @@ def _finish_indexing(
     st.rerun()
 
 
-def _render_upload(state: AppState, place: str, small: bool = False) -> None:
+def read_picked(picked: list[dict], workspace_id: str
+                ) -> tuple[list[tuple[str, list[Chunk]]], list[str]]:
+    """Like ``read_documents``, for files that came through ``here.pick_files``."""
+    read, errors = [], []
+    for item in picked:
+        name = str(item.get("name") or "document")
+        if item.get("error"):
+            errors.append(f"{name}: {item['error']}")
+            continue
+        found = here.take_file(str(item.get("ticket")), workspace_id)
+        if found is None:
+            errors.append(f"{name}: was not received. Add it again")
+            continue
+        kind, data = found
+        try:
+            if kind == "text":
+                pages = [(number, str(text)) for number, text in enumerate(json.loads(data), 1)]
+                pages = _pdf_pages_with_ocr(b"", pages)
+            else:
+                here.check_unzipped(name, data)
+                storage.give_memory_back()
+                pages = extract_pages(name, data)
+            chunks = chunk_pages(pages, name)
+        except ValueError as exc:
+            errors.append(f"{name}: {exc}")
+            continue
+        except Exception as exc:
+            get_logger().warning("upload not read: %s", type(exc).__name__)
+            errors.append(f"{name}: can't be read, the file seems to be damaged")
+            continue
+        if chunks:
+            read.append((name, chunks))
+        else:
+            errors.append(f"{name}: no readable text found")
+    return read, errors
+
+
+def _save_read(read, errors: list[str], place: str, replace) -> None:
+    """Save what was read, and show how it went."""
+    visit = sharing.allowed("edit")
+    if visit is None:
+        return
+    added, replaced = 0, []
+    if read:
+        try:
+            added, replaced, refused = storage.add_files(
+                visit.space.id, read, visit.name, replace=replace, limit=page_limit(visit))
+            errors += refusals(refused, visit)
+        except Full as exc:
+            errors.append(str(exc))
+    _finish_indexing(added, errors, place, replaced)
+
+
+def _render_upload(state: AppState, place: str, visit: sharing.Visit) -> None:
+    if here.available and visit.accounts:
+        picked = here.pick_files(f"pick_{place}", visit.space.id, UPLOAD_TYPES, OLD_FONTS)
+        if picked:
+            with st.spinner("Saving documents ..."):
+                read, errors = read_picked(picked, visit.space.id)
+            _save_read(read, errors, place, [name for name, _chunks in read])
+        return
     files = st.file_uploader(
         "Upload documents",
         type=UPLOAD_TYPES,
         accept_multiple_files=True,
         key=f"files_{place}_{st.session_state.get('_upload_round', 0)}",
-        max_upload_size=here.FILE_MB if small else None,
         help="PDF, Word, text, spreadsheets and images. Scanned pages and images "
         "need the optional OCR packages (requirements-ocr.txt).",
     )
@@ -1328,20 +1392,7 @@ def _render_upload(state: AppState, place: str, small: bool = False) -> None:
     ):
         with st.spinner("Reading documents ..."):
             read, errors = read_documents(files)
-        visit = sharing.allowed("edit")
-        if visit is None:
-            return
-        added, replaced = 0, []
-        if read:
-            try:
-                added, replaced, refused = storage.add_files(
-                    visit.space.id, read, visit.name, replace=repeated if replace else (),
-                    limit=page_limit(visit),
-                )
-                errors += refusals(refused, visit)
-            except Full as exc:
-                errors.append(str(exc))
-        _finish_indexing(added, errors, place, replaced)
+        _save_read(read, errors, place, repeated if replace else ())
 
 
 def _render_web_pages(state: AppState, visit: sharing.Visit) -> None:
@@ -1624,7 +1675,7 @@ def _render_documents_section(state: AppState, visit: sharing.Visit) -> None:
     if can(visit.role, "edit"):
         if state.chunks:  # with no documents yet, the main page shows the upload box
             with st.expander("Add files"):
-                _render_upload(state, "sidebar", visit.here)
+                _render_upload(state, "sidebar", visit)
         with st.expander("Add from web" if visit.here else "Add from web, Drive or SharePoint"):
             if visit.here:
                 _render_web_pages(state, visit)
@@ -2165,7 +2216,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
             "Every answer shows the page it came from.",
         )
         if can(visit.role, "edit"):
-            _render_upload(state, "main", visit.here)
+            _render_upload(state, "main", visit)
             st.caption(sharing.clearing_note(space) if visit.here
                        else "To add web pages or a shared folder, open the sidebar.")
         else:

@@ -20,7 +20,6 @@ import secrets
 import socket
 import time
 import urllib.request
-import urllib.robotparser
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from pathlib import Path
@@ -71,6 +70,7 @@ from retrieval import (
     select_summary_chunks,
 )
 import privacy
+import robots
 import sharing
 import staying
 import storage
@@ -539,22 +539,40 @@ def fetch_url(url: str, allow_private: bool = False) -> tuple[str, str, bytes]:
     return final_url, content_type, data
 
 
-_ROBOTS_CACHE: dict[str, urllib.robotparser.RobotFileParser | None] = {}
+BLOCKED = "the site's rules (robots.txt) don't allow apps to read it"
+REFUSED = "the site refuses apps, or the page needs a sign-in"
+NO_TEXT = "no readable text was found, maybe because the page is built by JavaScript"
+SAVE_IT = ("If you may use it, open the page in your browser, choose Print, then Save as PDF, "
+           "and add that file.")
 
 
-def robots_allowed(url: str) -> bool:
-    parsed = urlparse(url)
-    origin = f"{parsed.scheme}://{parsed.netloc}"
-    if origin not in _ROBOTS_CACHE:
-        parser = urllib.robotparser.RobotFileParser()
-        parser.set_url(f"{origin}/robots.txt")
-        try:
-            parser.read()
-        except Exception:
-            parser = None
-        _ROBOTS_CACHE[origin] = parser
-    parser = _ROBOTS_CACHE[origin]
-    return True if parser is None else parser.can_fetch(USER_AGENT, url)
+def _why(exc: Exception) -> str:
+    """Why a page could not be read, in plain words."""
+    code = getattr(exc, "code", None)
+    if code in (401, 403):
+        return REFUSED
+    if code in (404, 410):
+        return "the page doesn't exist"
+    if code == 429:
+        return "the site asks to slow down. Try again later"
+    if code and code >= 500:
+        return "the site has a problem. Try again later"
+    if isinstance(exc, TimeoutError) or "timed out" in str(exc):
+        return "the site didn't answer in time"
+    return str(exc)
+
+
+def page_problems(errors: list[tuple[str, str]]) -> list[str]:
+    """One message for each site and reason, not one for each page."""
+    groups: dict[tuple[str, str], list[str]] = {}
+    for url, reason in errors:
+        groups.setdefault((urlparse(url).netloc, reason), []).append(url)
+    messages = []
+    for (site, reason), urls in groups.items():
+        what = urls[0] if len(urls) == 1 else f"{len(urls)} pages of {site or 'this list'}"
+        hint = f" {SAVE_IT}" if reason in (BLOCKED, REFUSED, NO_TEXT) else ""
+        messages.append(f"{what}: {reason}.{hint}")
+    return messages
 
 
 def source_label(url: str, title: str) -> str:
@@ -642,7 +660,7 @@ def read_urls(
     Web chunks are smaller than file chunks to keep prompt tokens low.
     """
     found: list[Chunk] = []
-    errors: list[str] = []
+    errors: list[tuple[str, str]] = []  # (address, reason)
     queue: list[str] = []
     scopes: list[tuple[str, str, str]] = []  # scheme, netloc, path prefix
 
@@ -651,7 +669,7 @@ def read_urls(
         if not url:
             continue
         if not url.startswith(("http://", "https://")):
-            errors.append(f"{url}: only http/https URLs are supported")
+            errors.append((url, "only http/https URLs are supported"))
             continue
         parsed = urlparse(url)
         segments = [s for s in parsed.path.split("/") if s]
@@ -664,6 +682,7 @@ def read_urls(
             prefix = "/"
         scopes.append((parsed.scheme, parsed.netloc, prefix))
         queue.append(url)
+    asked = list(queue)
 
     # Sitemaps widen coverage without blindly following every link.
     for scheme, netloc, prefix in scopes:
@@ -680,16 +699,16 @@ def read_urls(
             continue
         visited.add(url)
         if not allow_private and not is_public_url(url):
-            errors.append(f"{url}: only public URLs are allowed")
+            errors.append((url, "only public URLs are allowed"))
             continue
-        if not robots_allowed(url):
-            errors.append(f"{url}: blocked by robots.txt")
+        if not robots.allowed(url, lambda at: fetch_url(at, allow_private=allow_private)[2]):
+            errors.append((url, BLOCKED))
             continue
         time.sleep(CRAWL_DELAY)  # be polite to the docs server
         try:
             final_url, content_type, data = fetch_url(url, allow_private=allow_private)
         except Exception as exc:
-            errors.append(f"{url}: {exc}")
+            errors.append((url, _why(exc)))
             continue
 
         suffix = Path(urlparse(final_url).path).suffix.lower()
@@ -749,11 +768,11 @@ def read_urls(
                 found.append(chunk)
 
         else:
-            errors.append(
-                f"{url}: skipped unsupported content type ({content_type or 'unknown'})"
-            )
+            errors.append((url, f"this kind of file can't be read ({content_type or 'unknown'})"))
 
-    return found, errors
+    if visited and not found and not errors:
+        errors.append((asked[0], NO_TEXT))
+    return found, page_problems(errors)
 
 
 def _drive_pages(name: str, path: Path, on_progress) -> list[tuple[int, str]]:

@@ -6,6 +6,7 @@ Kept free of Streamlit so they can be unit-tested and reused.
 from __future__ import annotations
 
 import re
+from urllib.parse import urlsplit, urlunsplit
 
 FALLBACK_ANSWER = "I could not find the answer to that in the uploaded documents."
 
@@ -161,3 +162,26 @@ def normalize_answer(text: str) -> str:
     if stripped.lower().startswith(REFUSAL_PREFIXES):
         return FALLBACK_ANSWER
     return stripped
+
+
+# What advertising and newsletters add to an address, to follow who clicked.
+_TRACKING = re.compile(
+    r"^(utm_\w+|gad_\w+|mc_\w+|gclid|gclsrc|dclid|gbraid|wbraid|fbclid|msclkid|igshid|yclid"
+    r"|twclid|ttclid|_ga|_gl)$", re.IGNORECASE)
+
+
+def clean_url(url: str) -> str:
+    """The address without tracking codes. They say nothing about the page."""
+    if "?" not in url:
+        return url
+    parts = urlsplit(url)
+    kept = [pair for pair in parts.query.split("&")
+            if pair and not _TRACKING.match(pair.split("=", 1)[0])]
+    return urlunsplit(parts._replace(query="&".join(kept)))
+
+
+def short_url(url: str, longest: int = 60) -> str:
+    """For people to read: where a page is, without the technical parts."""
+    parts = urlsplit(clean_url(url))
+    shown = (parts.netloc.removeprefix("www.") + parts.path).rstrip("/")
+    return shown if len(shown) <= longest else shown[: longest - 1] + "…"

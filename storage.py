@@ -872,6 +872,13 @@ def _file_ids(db, workspace_id: str) -> dict[str, int]:
     }
 
 
+def files_added(workspace_id: str) -> dict[str, float]:
+    """When each file was added: a web page is as old as that."""
+    with _reading() as db:
+        return {_store().open(r["name"], f"file:{workspace_id}"): r["added"] for r in db.execute(
+            "SELECT name, added FROM files WHERE workspace = ?", (workspace_id,))}
+
+
 def _passages(db, workspace_id: str, file_id: int | None = None) -> list[Chunk]:
     return [_chunk_from_dict(value) for _row, value in _read_passages(db, workspace_id, file_id)]
 

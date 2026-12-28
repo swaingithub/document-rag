@@ -14,7 +14,7 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 | Extraction | `pypdf`, `python-docx`, `openpyxl`, optional OCR | PDF page-by-page text, DOCX paragraphs/tables, plain TXT, CSV/TSV/XLSX rows labelled by column header, scanned PDF pages/images via optional RapidOCR |
 | Web ingestion | stdlib `urllib` + `HTMLParser` | Fetch docs URLs, crawl same-path pages, section-aware chunks, SSRF guard, robots.txt |
 | Chunking | Custom word splitter | 350 words per chunk, 60-word overlap; tracks `filename`, `page`, `chunk_id`, `url`, `section` |
-| Retrieval | NumPy BM25 | Okapi BM25 + Multi-Query BM25 + RRF + optional dense hybrid (embeddings) + lexical reranker |
+| Retrieval | NumPy BM25 | Okapi BM25 over many passages, headings from the table of contents, optional search by meaning (embeddings), then only the best sentences |
 | Generation | OpenAI-compatible API | Works with OpenRouter, OpenAI, Groq, Together, DeepSeek, Mistral, Ollama, LM Studio, or any compatible endpoint |
 | Query Intelligence | Configured LLM | Typo normalization, follow-up/pronoun resolution, intent routing (`metadata` / `summary` / `qa`) |
 | Math rendering | Streamlit KaTeX | LaTeX is normalized (`\[..\]`, `[..]`, bare environments) and rendered properly |
@@ -30,16 +30,19 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 - **Private mode**: questions go only to AI providers that promise not to train on them, personal details are hidden on the way, and the team can share one key with a daily limit
 - **Shared workspaces**: invite people by link as `owner`, `editor` or `viewer`; see who is here, who asked what, and a history of changes. Anyone with a workspace's token can read and ask without an account, if the owner allows it
 - **Clears itself**: chats and documents are deleted after 1, 7, 30 or 90 days, or never. New workspaces start with 30 days
+- **Take your documents along**: **Download as text**, under the files, gives owners and editors the text of every document, for example before it is cleared
 - **Google Drive links**: paste links to files or folders. The documents stay in Drive; the app keeps their text and the link, so even a 200 MB PDF takes little space. Sources have an **Open original** link, and changed files can be read again
 - **Optional SharePoint sync**: sync a Microsoft 365 document-library folder via Microsoft Graph (app-only Azure AD credentials, stdlib-only client — no new dependencies). Subfolders are recursed and re-syncs deduplicate
 - **Documentation URLs**: index any public docs page (one per line); crawls up to 12 same-path pages, extracts headings and sections, and shows the source URL under each citation
 - **BM25 retrieval**: Top-K lexical search, no embeddings, no model downloads
-- **Multi-Query BM25 + RRF**: Query variants fused with Reciprocal Rank Fusion for better recall on conceptual questions
-- **Optional dense hybrid**: build embeddings from any OpenAI-compatible embeddings endpoint; dense and BM25 rankings are fused with RRF, then reranked
+- **Best sentences, not whole pages**: a question looks at 30 passages and sends only the sentences that matter, so answers are more accurate and start sooner
+- **Optional dense hybrid**: build embeddings from any OpenAI-compatible embeddings endpoint; they are added to the word search with RRF, then reranked
 - **Lexical reranker**: boosts exact phrases, query-term coverage and section/title matches at no model cost
 - **Rewrite fast-path**: self-contained first questions skip the rewrite LLM call (one less round-trip, fewer tokens)
 - **Retrieval evaluation**: `eval_retrieval.py` reports Hit@k and MRR on your own question set
-- **Intent routing**: `metadata` (file inventory, page counts), `summary` (opening + sampled chunks), `qa` (targeted questions)
+- **Questions are read by a small learned model, not by lists of words**: plan.py trains on the examples in forms.json in half a second, and tells whether someone wants a fact, an explanation, steps, a list, a comparison or an overview. That decides how much text is sent, what the AI is asked to write, and whether the source is searched or shown as a whole. On 74 other questions in English, Hindi and Odia it was right for 88%, and for all 18 about a whole source. To teach it more, add examples.
+- **Only what fits**: sentences that match less than about half as well as the best one are not sent. That is 28 to 55% less text with the same results in our tests.
+- **A small AI is checked**: counts come from the app, a list may only name parts that exist, numbers must be in the text, and after a wrong "not found" the closest sentences are shown.
 - **Strict grounding**: Answers only from retrieved chunks; the exact fallback sentence is enforced when the model refuses
 - **Inline citations**: `[Filename, Page X]` styled as monospace badges after every claim
 - **Source cards**: retrieved chunks with filename, page badge, source URL/section, and retrieval score
@@ -67,6 +70,7 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 # Optional, only for scanned PDFs/images: pip install -r requirements-ocr.txt
+# Search by meaning (downloads 530 MB once, keeps 100 MB): python meaning.py
 
 # 3. Get an API key from your provider
 #    OpenRouter (default, free tier): https://openrouter.ai/keys
@@ -109,6 +113,22 @@ Each provider's default model is set in `PROVIDERS` in `llm.py` (last checked 20
 **Use today**: with a team key, admins see the requests and tokens of each model and the questions of each person, in the menu with their name. The numbers come from the provider's reply where it gives them and are estimated otherwise.
 
 **Speed and failures**: the app asks for low reasoning effort and stops waiting for a silent model after 20 seconds. If a model is retired, rate-limited, slow or returns nothing, it tries another model from the *same provider* where one is configured and says so under the answer. Turn this off with **Switch model if slow or unavailable**. A bad key or a stopped local server is reported straight away.
+
+**Answers** (in the same menu): *Detailed* explains everything the documents say about the question, with headings, lists and tables; *Short* gives the main point and uses fewer tokens.
+
+**Private AI** (AI model > Who writes the answers): a free Qwen3.5 model writes the answers in the visitor's own browser. No question goes to an AI company, there is no daily limit and no key. The server still searches, and still stores documents and chats.
+
+| Model | Download | Memory of the computer (estimate) | In our test of 30 facts and 11 explanations |
+|---|---|---|---|
+| Light (0.8B) | 0.4 GB | 8 GB is enough | Quick; about half of the English facts right, mixes languages |
+| Standard (2B) | 1.1 GB | 8 GB or more | Facts mostly right, a third of the explanations had a mistake |
+| Strong (4B) | 2.4 GB | 16 GB or more | Facts about the same, explanations much better; half as fast |
+
+- The page marks the model that suits the computer. Browsers tell the memory only roughly, and Safari not at all: there it is Standard.
+- Each browser downloads a model once, from Hugging Face and GitHub, in exact versions with checksums. It doesn't pass through this server. **Manage** switches to another model or removes one.
+- **Another browser needs no download**: after the download the app saves one file, such as `DocuAsk private AI.model`, in Downloads. **I already have it** loads that file in any other browser, after checking every part of it. The file isn't needed after that, and can be moved or deleted.
+- It needs a browser with WebGPU and enough buffers, which the app checks before the download. On an Apple M2 Pro in December 2026, Chrome 159, Brave and Safari 27 worked, Firefox 155 didn't. It also needs `https` or `localhost`, and `streamlit run server.py`. Phones aren't supported.
+- It makes more mistakes than online models. The app finds the source itself, warns when a word of the question or a number of the answer isn't in the passages, and never uses these answers again for other people.
 
 **Key safety**: a key stored on the server is only sent to that provider's own address. With a changed or custom Base URL, visitors must enter their own key (or set `OPENAI_BASE_URL` on the server to trust one custom endpoint). Base URLs must use `https://`, except on this machine or a private network.
 
@@ -170,7 +190,7 @@ No program can stop a provider once it has the text. What helps is its contract,
   - *Protected*: as described here. The owner can also list **secret words**, such as names of clients or projects. The provider sees `{{SECRET_1}}`, the answer shows the real word. Only words on the list are hidden, in the spellings that are on it.
   - *Secret*: AI is off. People get the matching passages and pages, and nothing is sent to an AI provider.
 - **See what was sent**: under each answer, the exact text that went to the provider. It is kept encrypted with the chat and deleted with it.
-- **What is sent**: the question, recent chat when needed, file names, and up to 4 passages (12 for a summary). Never whole files. Search by meaning is off in private mode, because it would send all text.
+- **What is sent**: the question, recent chat when needed, file names, and the best sentences of up to 12 passages: about 4,200 letters, or 6,000 for an explanation. Never whole files. Search by meaning is off in private mode, because it would send all text.
 
 ## Staying signed in
 
@@ -215,7 +235,7 @@ Docs URL → Fetch + crawl (urllib) → sections ────────┤
      → Intent Router:
          metadata → instant file inventory (no model call)
          summary  → opening + sampled chunks
-         qa       → Multi-Query BM25 + RRF fusion → top 6 chunks
+         qa       → BM25 over 30 passages → best sentences of 12
      → Configured LLM (OpenAI-compatible) → grounded answer with [Filename, Page X] citations
      → Sources panel + chat history
 ```
@@ -225,8 +245,9 @@ Docs URL → Fetch + crawl (urllib) → sections ────────┤
 | Question | Intent | What happens |
 |---|---|---|
 | "How many pages are in this file?" | `metadata` | File inventory from chunk metadata |
+| "How many topics are there?", "What is in the news?" | `summary` | The AI gets the source's own structure: chapters, or headlines with the day the page was read |
 | "Summarize this document" | `summary` | Opening + sampled chunks across the document |
-| "How does the Adam optimizer update learning rates?" | `qa` | Multi-Query BM25 + RRF; grounded refusal if not in docs |
+| "How does the Adam optimizer update learning rates?" | `qa` | Best sentences of the best passages; grounded refusal if not in docs |
 | "Explain the second one" (follow-up) | `qa` | Query rewriter resolves "the second one" using chat history |
 
 ## Evaluation
@@ -261,8 +282,8 @@ This is a small sanity set, not a benchmark. Swapping in your own documents give
 
 ## Design Decisions
 
-- **BM25 before embeddings** — zero model downloads, deterministic, strong on exact terminology. `rrf_fusion()` is the seam where hybrid retrieval can be added later.
-- **Multi-query + RRF** — rank fusion needs no score normalization and is robust across query variants.
+- **Words and meaning together**: BM25 finds exact words. A table of 500,000 word parts in about 100 languages (potion-multilingual-128M by Minish, MIT) finds the same thing in other words, also from Hindi to English. It needs no AI and no key, about 5 MB of memory and a second for a book. Among 819 passages, 45 questions that share almost no word with the answer were found 72% (English), 80% (Hindi) and 67% (Odia, only 3 questions) of the time, against 9%, 0% and 0% with words only; one exact sentence still 98.7% (99.3%).
+- **Many passages, few sentences**: a question looks at 30 passages, and only the best sentences of 12 are sent. On a 417-page book this found the right section for 100% of 210 questions (4 whole passages: 94%) and one exact sentence for 99.3% of 300 (92%), with a quarter less text. A question that names a section also gets the page where it begins.
 - **Chunk sizes** — 350/60 words for files keeps sections coherent; 220/40 for web docs trades context for precision and fewer prompt tokens.
 - **Page/section metadata** — every citation stays verifiable, and source cards show the URL and section.
 - **Strict grounding** — the prompt forbids outside knowledge, and the app enforces the exact fallback sentence.
@@ -280,15 +301,20 @@ For 10k documents and 100 users: move chunks to a vector store (Chroma/pgvector)
 app.py               Streamlit entrypoint: ingestion, session state, main flow
 auth.py              Accounts from settings, passwords, role permissions (stdlib only)
 sharing.py           Opening, inviting, settings, history, backup, who is online
+plan.py              What a question wants (learned from forms.json) and how to answer it
+outline.py           What a source is made of: chapters, sections, headlines
 language.py          Words, spellings and scripts for searching in any language
 pdf.py               PDF text, with a second reader for non-English scripts
+private_ai.py        Private AI: what the visitor's browser gets, and checking its answer
+web/                 The program of private AI for the browser (WebLLM, Apache-2.0)
 privacy.py           Private mode: approved providers, hiding details, team key
-server.py            Starts the app and sets the sign-in cookie
+server.py            Starts the app, sets the sign-in cookie, hands out web/
 staying.py           Staying signed in after a refresh
 drive.py             Google Drive links: public files, and private ones shared with the app
 sharepoint.py        Optional SharePoint sync via Microsoft Graph (stdlib only)
+meaning.py           Search by meaning without an AI; `python meaning.py` installs its table
 packing.py           Zips passages on disk and in memory
-retrieval.py         Chunk model, BM25, RRF fusion, lexical reranker
+retrieval.py         Chunk model, BM25, choosing passages and sentences
 storage.py           Encrypted SQLite database: workspaces, people, documents, chats, clearing
 llm.py               Providers, prompts, query planning, streaming
 ui.py                Theme CSS + reusable UI pieces
@@ -325,7 +351,7 @@ pip install -r requirements-dev.txt
 pytest -q
 ```
 
-The suite covers BM25/RRF ranking, chunking and metadata, LaTeX normalization, query fast-path heuristics, provider failures (retired model, bad key, rate limit, timeout, empty answer) against a local fake server, URL crawling (SSRF guard, HTML parsing, local server), and state persistence.
+The suite covers the search, chunking and metadata, LaTeX normalization, query fast-path heuristics, provider failures (retired model, bad key, rate limit, timeout, empty answer) against a local fake server, URL crawling (SSRF guard, HTML parsing, local server), and state persistence.
 
 ## Requirements
 

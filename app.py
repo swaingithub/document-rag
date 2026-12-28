@@ -21,6 +21,7 @@ import socket
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -34,12 +35,15 @@ from openpyxl import load_workbook
 
 from auth import can, login_required
 import drive
+import meaning
+import outline
+import plan
 from sharepoint import ENV_CLIENT_ID, ENV_CLIENT_SECRET, ENV_TENANT_ID
 from sharepoint import build_client as build_sharepoint_client
 from sharepoint import fetch_file as fetch_sharepoint_file
 from sharepoint import iter_folder_files as iter_sharepoint_files
 from sharepoint import resolve_folder as resolve_sharepoint_folder
-from language import script_name, split_long_words
+from language import asks_to_explain, script_name, split_long_words
 from llm import (
     MISSING_KEY_ERROR,
     STRICT,
@@ -58,6 +62,7 @@ from llm import (
     resolve_api_key,
     rewrite_question,
     run_with_deadline,
+    refers_back,
     server_key_allowed,
     warm_up,
 )
@@ -65,13 +70,14 @@ from pdf import old_font_problem, read_pdf, read_pdf_apart
 from retrieval import (
     BM25Index,
     Chunk,
-    dense_ranking,
-    fuse_rankings,
-    rerank,
-    rrf_fusion,
+    LETTERS,
+    dense_closeness,
+    focus,
+    gather,
     select_summary_chunks,
 )
 import privacy
+import private_ai
 import robots
 import sharing
 import staying
@@ -79,7 +85,9 @@ import storage
 from storage import AppState, Chat, Full, Gone, StorageError, only_files
 from telemetry import Metrics, get_logger
 from text_utils import (
+    CITATION_RE,
     FALLBACK_ANSWER,
+    clean_url,
     format_citations,
     normalize_answer,
     normalize_math,
@@ -412,6 +420,44 @@ def chunk_pages(
     return chunks
 
 
+def joined_text(chunks: list[Chunk]) -> str:
+    """The text of one file from its passages, without what they repeat."""
+    pages: dict[int, str] = {}
+    for chunk in sorted(chunks, key=lambda c: (c.page, c.chunk_id)):
+        text, before = chunk.text, pages.get(chunk.page)
+        if before is None:
+            heading = " · ".join(part for part in (chunk.section, chunk.url) if part)
+            pages[chunk.page] = f"{heading}\n{text}" if heading else text
+            continue
+        for overlap in (CHUNK_OVERLAP_WORDS, WEB_CHUNK_OVERLAP):
+            start = "".join(split_long_words(text)[:overlap]).strip()
+            if before.endswith(start):
+                pages[chunk.page] = before + text[len(start):]
+                break
+        else:
+            pages[chunk.page] = f"{before}\n{text}"
+    return "\n\n".join(f"--- Page {page} ---\n{text}" for page, text in pages.items())
+
+
+def documents_zip(chunks: list[Chunk]) -> bytes:
+    """Every document as a text file, for people to keep."""
+    files: dict[str, list[Chunk]] = {}
+    for chunk in chunks:
+        files.setdefault(chunk.filename, []).append(chunk)
+    packed = io.BytesIO()
+    taken: set[str] = set()
+    with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, passages in files.items():
+            # No folders and no signs that Windows refuses.
+            safe = re.sub(r'[\x00-\x1f<>:"/\\|?*]+', "_", name).strip(" .")[:100] or "document"
+            entry, number = f"{safe}.txt", 2
+            while entry.lower() in taken:
+                entry, number = f"{safe} ({number}).txt", number + 1
+            taken.add(entry.lower())
+            archive.writestr(entry, joined_text(passages))
+    return packed.getvalue()
+
+
 # ---------------------------------------------------------------------------
 # Web documentation ingestion (stdlib only)
 # ---------------------------------------------------------------------------
@@ -433,6 +479,8 @@ class DocsHTMLParser(HTMLParser):
         self.title = ""
         self.links: list[str] = []
         self.sections: list[tuple[str, str]] = []
+        self._in_link = 0
+        self._linked = 0  # letters of the section that are links
         self._skip = 0
         self._in_title = False
         self._heading_tag: str | None = None
@@ -442,9 +490,12 @@ class DocsHTMLParser(HTMLParser):
 
     def _flush(self) -> None:
         body = re.sub(r"\s+", " ", " ".join(self._body)).strip()
-        if body:
+        if (len(body.split()) >= 8 and self._linked > 0.7 * len(body)
+                and not re.search(r"[.!?।:](\s|$)", body)):
+            body = ""  # a menu: many links and no sentence
+        if body or len(self._heading.split()) >= 5:
             self.sections.append((self._heading or "Introduction", body))
-        self._body = []
+        self._body, self._linked = [], 0
 
     def handle_starttag(self, tag, attrs):
         if tag in SKIP_TAGS:
@@ -459,6 +510,7 @@ class DocsHTMLParser(HTMLParser):
             self._heading_tag = tag
             self._heading_parts = []
         elif tag == "a":
+            self._in_link += 1
             href = dict(attrs).get("href")
             if href:
                 self.links.append(href)
@@ -476,6 +528,8 @@ class DocsHTMLParser(HTMLParser):
         elif tag == self._heading_tag:
             self._heading = re.sub(r"\s+", " ", " ".join(self._heading_parts)).strip()
             self._heading_tag = None
+        elif tag == "a":
+            self._in_link = max(0, self._in_link - 1)
         elif tag in BLOCK_TAGS:
             self._body.append(" ")
 
@@ -488,6 +542,8 @@ class DocsHTMLParser(HTMLParser):
             self._heading_parts.append(data)
         else:
             self._body.append(data)
+            if self._in_link:
+                self._linked += len(data.strip())
 
     def close(self):
         super().close()
@@ -667,7 +723,7 @@ def host_of(url: str) -> str:
 
 def page_key(url: str) -> str:
     """The same for addresses that lead to the same page."""
-    parsed = urlparse(urldefrag(url)[0])
+    parsed = urlparse(clean_url(urldefrag(url)[0]))
     return f"{host_of(url)}{parsed.path.rstrip('/')}" + (
         f"?{parsed.query}" if parsed.query else "")
 
@@ -685,7 +741,7 @@ class Site:
         key = page_key(url)
         if key in self.pages:
             return False
-        self.pages[key] = urldefrag(url)[0]
+        self.pages[key] = clean_url(urldefrag(url)[0])
         return True
 
     def depth(self) -> int:
@@ -829,10 +885,12 @@ def read_pages(
             parser.feed(data.decode(charset, errors="replace"))
             parser.close()
             label = source_label(final_url, parser.title)
+            final_url = clean_url(final_url)
 
             for section_idx, (heading, body) in enumerate(parser.sections, start=1):
-                if only_links or len(body.split()) < 5:
-                    continue  # skip nav / stub sections
+                # A headline says something by itself; "Follow us" and "More" don't.
+                if only_links or max(len(body.split()), len(heading.split())) < 5:
+                    continue
                 for chunk in chunk_pages(
                     [(section_idx, f"{heading}\n{body}")],
                     label,
@@ -1007,6 +1065,31 @@ def _run_drive(links: list[str]) -> None:
     added, replaced, errors = add_from_drive(links, lambda text: progress.info(plain(text)))
     progress.empty()
     _finish_indexing(added, errors, "sidebar", replaced)
+
+
+def _update_web_page(name: str, url: str) -> None:
+    """Read a page again and put it in the place of the old one, such as today's news."""
+    with st.spinner("Reading the page again ..."):
+        found, errors = read_pages([url], 1, site=Site())
+    visit = sharing.allowed("edit")
+    if visit is None:
+        return
+    if not found:
+        why = errors[0][1] if errors else NO_TEXT
+        notify(f"{plain(name)} was not updated: {why}", error=True)
+        return
+    for chunk in found:
+        chunk.filename = name  # its title can be another one today
+    try:
+        added, _replaced, refused = storage.add_files(
+            visit.space.id, [(name, found)], visit.name, replace=[name], limit=page_limit(visit))
+    except Full as exc:
+        notify(str(exc), error=True)
+        return
+    for problem in refusals(refused, visit):
+        notify(problem, error=True)
+    if not refused:
+        notify(f"{plain(name)} is up to date." if added else f"{plain(name)} hasn't changed.")
 
 
 def read_sharepoint_folder(folder_url: str) -> tuple[list[Chunk], list[str]]:
@@ -1433,8 +1516,11 @@ MAX_FILE_ROWS = 50
 
 def _render_file_list(state: AppState, visit: sharing.Visit) -> None:
     counts: dict[str, int] = {}
+    web: dict[str, str] = {}  # files that are one web page, which can be read again
     for chunk in state.chunks:
         counts[chunk.filename] = counts.get(chunk.filename, 0) + 1
+        if web.setdefault(chunk.filename, chunk.url) != chunk.url:
+            web[chunk.filename] = ""
     with st.expander(f"Files ({len(counts)})", expanded=len(counts) <= 7):
         names = sorted(counts, key=str.lower)
         if len(names) > 10:
@@ -1464,6 +1550,13 @@ def _render_file_list(state: AppState, visit: sharing.Visit) -> None:
                     ):
                         st.session_state["_update"] = link
                         st.rerun()
+                    page = "" if link else web.get(name, "")
+                    if page and can(visit.role, "edit") and st.button(
+                        f"Update {plain(name)}", key=f"update_file_{name}",
+                        icon=":material/sync:", type="tertiary",
+                    ):
+                        st.session_state["_update_page"] = (name, page)
+                        st.rerun()
                     if can(visit.role, "edit") and st.button(
                         f"Delete {plain(name)}", key=f"delete_file_{name}",
                         icon=":material/delete:", type="tertiary",
@@ -1481,6 +1574,15 @@ def _render_file_list(state: AppState, visit: sharing.Visit) -> None:
     note = sharing.clearing_note(visit.space)
     if note:
         st.caption(note)
+    if can(visit.role, "edit"):
+        chunks = state.chunks
+        st.download_button(
+            "Download as text", lambda: documents_zip(chunks), file_name="docuask-documents.zip",
+            mime="application/zip", icon=":material/download:", width="stretch",
+            on_click="ignore",
+            help="The text of every document, one file each. The original files aren't kept "
+                 "here, so keep those yourself.",
+        )
 
 
 def _render_file_filter(state: AppState) -> list[str]:
@@ -1509,6 +1611,10 @@ def _render_documents_section(state: AppState, visit: sharing.Visit) -> None:
     update = st.session_state.pop("_update", None)
     if update and can(visit.role, "edit"):
         _run_drive([update])
+    page = st.session_state.pop("_update_page", None)
+    if page and can(visit.role, "edit"):
+        _update_web_page(*page)
+        st.rerun()
     if can(visit.role, "edit"):
         if state.chunks:  # with no documents yet, the main page shows the upload box
             with st.expander("Add files"):
@@ -1553,7 +1659,7 @@ def _render_private_model_section(visit: sharing.Visit, policy: privacy.Policy) 
     settings = {
         "provider": "", "model": "", "base_url": "", "effective_key": None, "team": False,
         "privacy_deny": STRICT, "allow_fallback": True, "embedding_model": "",
-        "policy": policy, "hide": policy.hide,
+        "policy": policy, "hide": policy.hide, "here": False,
     }
     if not policy.approved:
         st.caption("No AI provider is approved yet. Ask the app's admin.")
@@ -1587,17 +1693,43 @@ def _render_private_model_section(visit: sharing.Visit, policy: privacy.Policy) 
     return settings
 
 
+ONLINE_AI = "Online AI"
+
+
 def _render_model_section(state: AppState, visit: sharing.Visit) -> dict:
     """Draw the model settings and return the ones the question needs."""
+    settings = _render_model_choice(state, visit)
+    if settings["here"] or settings["provider"]:
+        st.radio("Answers", ["Detailed", "Short"], key="answer_length", horizontal=True,
+                 captions=["Explained in full", "Only the main point"])
+    settings["detailed"] = st.session_state.get("answer_length") != "Short"
+    return settings
+
+
+def _render_model_choice(state: AppState, visit: sharing.Visit) -> dict:
     policy = privacy.load_policy(visit.accounts)
+    nobody = {
+        "provider": "", "model": "", "base_url": "", "effective_key": None, "team": False,
+        "privacy_deny": STRICT, "allow_fallback": False, "embedding_model": "",
+        "policy": policy, "hide": False, "here": False,
+    }
     if privacy.load_protection(visit.space.id).secret:
         st.caption("AI is off in this workspace. You get the matching passages, and nothing is "
                    "sent to an AI provider.")
-        return {
-            "provider": "", "model": "", "base_url": "", "effective_key": None, "team": False,
-            "privacy_deny": STRICT, "allow_fallback": False, "embedding_model": "",
-            "policy": policy, "hide": False,
-        }
+        return nobody
+    if private_ai.available:
+        where = st.radio("Who writes the answers", [ONLINE_AI, private_ai.NAME], key="who_writes",
+                         index=int(private_ai.chosen()),
+                         captions=["Better answers, with a daily limit",
+                                   "On your own computer, with no limit"])
+        private_ai.choose(where == private_ai.NAME)
+        if where == private_ai.NAME:
+            st.caption("The model runs in this browser, so no AI company sees your questions or "
+                       "documents. You choose one of three sizes on the page and download it "
+                       "once. A copy in your Downloads folder is for your other browsers.")
+            st.caption("It makes more mistakes than online AI, so check the source under each "
+                       "answer.")
+            return {**nobody, "model": private_ai.NAME, "here": True}
     if policy.private:
         return _render_private_model_section(visit, policy)
     names = list(PROVIDERS)
@@ -1724,6 +1856,7 @@ def _render_model_section(state: AppState, visit: sharing.Visit) -> dict:
         "policy": policy,
         "hide": hide,
         "team": False,
+        "here": False,
     }
 
 
@@ -1771,6 +1904,54 @@ def _ask_next(question: str, fresh: bool = False) -> None:
     st.session_state["_fresh"] = fresh  # don't show a saved answer
 
 
+def _searched_only(files: list[str]) -> str:
+    more = len(files) - 3
+    return f"Searched only: {', '.join(files[:3])}" + (f" and {more} more" if more > 0 else "")
+
+
+def _private_job(visit: sharing.Visit, chat_id: str) -> dict | None:
+    """The question this visitor's own browser is answering in this chat."""
+    job = st.session_state.get("_private_job")
+    if job and (job["workspace"], job["chat"]) == (visit.space.id, chat_id):
+        return job
+    st.session_state.pop("_private_job", None)  # they went elsewhere: "Try again" is shown there
+    return None
+
+
+def _save_private_answer(visit: sharing.Visit, job: dict, written: dict) -> None:
+    """Save what the visitor's browser wrote, and say so: the app can't check it.
+
+    It is never used again for someone else's question, unlike online answers.
+    """
+    st.session_state.pop("_private_job", None)
+    error = written["error"]
+    answer = "" if error else private_ai.finish(job, written["text"])
+    notes = [_searched_only(job["files"])] if job["files"] else []
+    if not error and answer != FALLBACK_ANSWER and not answer.startswith(private_ai.NEAREST):
+        whose = f"{visit.name}'s" if visit.name else "the asker's own"
+        section = "" if job["summary"] else private_ai.source_of(job, answer).section
+        if section:  # it often names what the question only describes
+            notes.append(f"From the section: {section}")
+        notes.append(f"Written by private AI on {whose} computer. Check it against the source.")
+        wrong = private_ai.made_up_numbers(CITATION_RE.sub("", answer), job)
+        if wrong:
+            notes.append(f"Careful: {', '.join(wrong)} is not in these passages.")
+        if job["missing"]:
+            notes.append(f"Not in these passages: {', '.join(job['missing'])}. "
+                         "The answer may be about something else.")
+    message = {
+        "role": "assistant", "content": error or answer, "sources": job["sources"],
+        "sources_expanded": bool(error) and "You stopped" not in error,
+        "sent": {"provider": "", "parts": []}, "note": "\n".join(notes),
+    }
+    if error:
+        message["is_error"] = True
+    st.session_state["metrics"].record(job["latency_ms"], len(job["sources"]), error=bool(error))
+    get_logger().info("query private_ai retrieved=%d error=%s", len(job["sources"]), bool(error))
+    storage.add_message(visit.space.id, job["chat"], message, question=job["question_id"])
+    st.rerun()
+
+
 def _bubble(question: str, by: str, at: str) -> str:
     caption = f"{html.escape(by)} · {at}" if by else at
     return (f'<div class="asked">{html.escape(question)}</div>'
@@ -1810,7 +1991,8 @@ def _render_history(state: AppState, visit: sharing.Visit, busy: bool) -> None:
             elif message.get("is_error"):
                 st.warning(content.strip("_").removesuffix(" Retrieved sources are shown below."))
             else:
-                st.markdown(format_citations(content), unsafe_allow_html=True)
+                with st.container(key=f"prose_{message['id']}"):
+                    st.markdown(format_citations(content), unsafe_allow_html=True)
                 if message.get("reused"):
                     st.caption(f"Saved answer from {sharing.when(message['reused'])}. "
                                "The documents haven't changed since.")
@@ -1939,9 +2121,11 @@ def _render_workspace(visit: sharing.Visit) -> None:
     base_url, effective_key = settings["base_url"], settings["effective_key"]
     privacy_deny, allow_fallback = settings["privacy_deny"], settings["allow_fallback"]
     embedding_model = settings["embedding_model"]
+    detailed = settings["detailed"]
+    here = settings["here"]  # the visitor's own browser writes the answers
 
     protection = privacy.load_protection(space.id)
-    render_status(status, state, model, ready=effective_key is not None, ai_off=protection.secret)
+    render_status(status, state, model, ready=here or effective_key is not None, ai_off=protection.secret)
     sharing.render_new_token()
     show_notices("main")
 
@@ -1963,6 +2147,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
         return
 
     assert state.index is not None
+    meaning.prepare(state.index)  # ready by the time someone has typed a question
 
     chosen_files = _render_file_filter(state)
     if len(chosen_files) == 1:
@@ -1976,6 +2161,9 @@ def _render_workspace(visit: sharing.Visit) -> None:
     secret_words = [] if local else protection.words
     if protection.secret:
         st.bottom.caption(":material/lock: AI is off here: nothing is sent to an AI provider")
+    elif here:
+        st.bottom.caption(":material/lock: Private AI: answers are written on your computer, and "
+                          "nothing is sent to an AI provider")
     elif provider:
         safe = settings["policy"].private or provider in privacy.PROMISES
         st.bottom.caption(f":material/{'lock' if safe else 'info'}: " + privacy.label(
@@ -1983,8 +2171,16 @@ def _render_workspace(visit: sharing.Visit) -> None:
     if not question:
         question = st.session_state.pop("pending_question", None)
     fresh = st.session_state.pop("_fresh", False)
+    job = _private_job(visit, chat_id) if here else None
+    if job and question:
+        st.toast("Wait for the answer, or stop it first.", icon=":material/hourglass_empty:")
+        question = None
 
-    _render_history(state, visit, busy=bool(question))
+    _render_history(state, visit, busy=bool(question or job))
+    if here:
+        written = private_ai.show(job)
+        if written:
+            _save_private_answer(visit, job, written)
 
     if not question:
         if not state.messages:
@@ -2002,7 +2198,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
                     # question has just taken the place of these buttons.
                     st.button(suggestion, key=f"suggest_{suggestion}", width="stretch",
                               on_click=_ask_next, args=(suggestion,))
-            if effective_key is None and not protection.secret:
+            if effective_key is None and not protection.secret and not here:
                 st.caption("To get written answers, choose a provider and enter an API key "
                            "under AI model, at the top.")
         return
@@ -2043,10 +2239,20 @@ def _render_workspace(visit: sharing.Visit) -> None:
 
     # ---- The same question again: nothing is sent and nothing is counted ----
     planned = plan_query(question, earlier, docs.index)
+    # What the question wants decides what is searched, how much is sent and how to answer.
+    form = plan.form_of(question, docs.index)
+    if form == "overview" and earlier and refers_back(question):
+        form = "explain"  # "and the second one?" is about the chat, not about the source
+    if form == "overview" and (planned is None or planned["intent"] != "metadata"):
+        planned = {"standalone_query": question, "query_variants": [question],
+                   "intent": "summary"}
+    elif form and form != "overview" and planned and planned["intent"] == "summary":
+        planned = {**planned, "intent": "qa"}  # "What is a summary statistic?"
     mark = ""
     # A follow-up means something else in each chat, and file facts are instant.
     if has_key and (planned["intent"] != "metadata" if planned else not earlier):
-        mark = storage.answer_mark(space, question, chosen_files, f"{provider} {model}")
+        mark = storage.answer_mark(space, question, chosen_files,
+                                   f"{provider} {model}{'' if detailed else ' short'}")
         saved = None if fresh else storage.saved_answer(space.id, mark)
         if saved:
             storage.add_message(space.id, chat_id, {
@@ -2063,7 +2269,8 @@ def _render_workspace(visit: sharing.Visit) -> None:
     # ---- Assistant turn ----
     with st.chat_message("assistant"):
         activity_placeholder = st.empty()
-        answer_placeholder = st.empty()
+        with st.container(key="prose_new"):
+            answer_placeholder = st.empty()
 
         def set_activity(text: str, detail: str = "") -> None:
             detail_html = (
@@ -2159,7 +2366,17 @@ def _render_workspace(visit: sharing.Visit) -> None:
                 set_activity("Reading file inventory", f"{len(file_info)} file(s) · {len(docs.chunks)} chunks · {latency_ms:.0f} ms")
 
             elif intent == "summary":
-                summary_chunks = select_summary_chunks(docs.chunks)
+                # Its chapters or headlines say more about a source than a few of its pages.
+                parts = outline.structures(docs.chunks, {
+                    name: sharing.day(at) for name, at in storage.files_added(space.id).items()})
+                known = {source.filename for source in parts}
+                summary_chunks = [
+                    # The small AI in a browser reads slowly.
+                    *(outline.as_passages(parts, 3_500) if here else outline.as_passages(parts)),
+                    *select_summary_chunks([c for c in docs.chunks if c.filename not in known],
+                                           4 if parts else 12)]
+                if parts and not has_key and not here:
+                    answer = outline.as_answer(parts)
                 retrieved = [(c, 1.0) for c in summary_chunks]
                 latency_ms = (time.time() - t0) * 1000
                 results_for_llm = sorted(
@@ -2167,15 +2384,11 @@ def _render_workspace(visit: sharing.Visit) -> None:
                     key=lambda r: (r[0].filename, r[0].page, r[0].chunk_id),
                 )
                 results_ui = retrieved
-                set_activity("Selecting overview chunks", f"{len(summary_chunks)} chunks · {latency_ms:.0f} ms")
+                set_activity("Reading what the documents are made of", f"{latency_ms:.0f} ms")
 
             else:
                 # Always retrieve so sources can be shown even without an API key.
-                fused = rrf_fusion(
-                    docs.index,
-                    standalone_query,
-                    query_variants,
-                )
+                closeness = None  # how far each passage stands out by its meaning
                 # Optional dense half of hybrid retrieval.
                 if (
                     docs.embeddings is not None
@@ -2201,20 +2414,23 @@ def _render_workspace(visit: sharing.Visit) -> None:
                             )[0],
                             dtype=np.float32,
                         )
-                        dense = dense_ranking(
-                            query_vector, docs.embeddings, docs.chunks
-                        )
-                        if dense:
-                            fused = fuse_rankings(
-                                [[c for c, _ in fused], dense]
-                            )
+                        closeness = dense_closeness(query_vector, docs.embeddings)
                     except Exception:
                         pass
                 # Across languages only the translated words can be in the text.
                 translated = other_language(question, docs.index.scripts)
-                retrieved = rerank(
-                    " ".join(query_variants) if translated else standalone_query, fused
-                )
+                if docs.index.headings is None:
+                    docs.index.headings = outline.sections(docs.chunks)
+                wanted = " ".join(query_variants) if translated else standalone_query
+                if closeness is None:
+                    vectors = meaning.of(docs.index)
+                    closeness = vectors.closeness(
+                        wanted, docs.index.headings.titles) if vectors else None
+                wide = gather(docs.index, [standalone_query, *query_variants], closeness,
+                              docs.index.headings)
+                needs = plan.HOW[form or ("explain" if asks_to_explain(question) else "fact")]
+                retrieved = focus(wanted, wide, needs.letters if detailed else LETTERS,
+                                  meaning.table(), needs.floor)
                 if translated and not retrieved:
                     languages = ", ".join(script_name(s) for s in docs.index.scripts)
                     switch_note = (f"Nothing matched. The documents use: {languages}. "
@@ -2226,7 +2442,8 @@ def _render_workspace(visit: sharing.Visit) -> None:
                     key=lambda r: (r[0].filename, r[0].page, r[0].chunk_id),
                 )
                 results_ui = retrieved
-                set_activity("Fusing results with RRF", f"{len(retrieved)} chunk{'' if len(retrieved) == 1 else 's'} · {latency_ms:.0f} ms")
+                set_activity("Choosing the best sentences", f"from {len(wide)} "
+                             f"passage{'' if len(wide) == 1 else 's'} · {latency_ms:.0f} ms")
 
             if answer:
                 answer_placeholder.markdown(format_citations(answer), unsafe_allow_html=True)
@@ -2236,6 +2453,17 @@ def _render_workspace(visit: sharing.Visit) -> None:
             elif protection.secret:
                 answer = "AI is off in this workspace. These passages match your question best."
                 answer_placeholder.markdown(answer)
+            elif here:
+                st.session_state["_private_job"] = {
+                    **private_ai.prepare(
+                        question, standalone_query,
+                        results_for_llm if intent == "summary" else wide, docs.chunks,
+                        summary=intent == "summary", detailed=detailed, form=form,
+                        facts=outline.counts(parts) if intent == "summary" else ""),
+                    "workspace": space.id, "chat": chat_id, "question_id": question_id,
+                    "sources": results_ui, "files": chosen_files, "latency_ms": latency_ms,
+                }
+                st.rerun()  # the browser writes the answer now
             elif not has_key:
                 error = MISSING_KEY_ERROR
             else:
@@ -2243,6 +2471,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
                 llm_messages = build_messages(
                     question, results_for_llm, docs.chunks,
                     standalone=standalone_query if rewrite.get("rewritten") else "",
+                    detailed=detailed, how=plan.HOW[form].how if form else "",
                 )
 
                 if mask is not None:
@@ -2326,15 +2555,12 @@ def _render_workspace(visit: sharing.Visit) -> None:
             "content": error or answer,
             "sources": results_ui,
             # Open the sources when there is no written answer to read.
-            "sources_expanded": (
-                bool(error) or protection.secret or answer.strip() == FALLBACK_ANSWER),
+            "sources_expanded": bool(error) or protection.secret,
             "sent": sent,
         }
         notes = [switch_note] if switch_note else []
         if chosen_files:
-            more = len(chosen_files) - 3
-            notes.insert(0, f"Searched only: {', '.join(chosen_files[:3])}"
-                         + (f" and {more} more" if more > 0 else ""))
+            notes.insert(0, _searched_only(chosen_files))
         if error:
             message["is_error"] = True
         elif notes:

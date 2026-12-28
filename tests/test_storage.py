@@ -596,7 +596,7 @@ def test_a_full_server_keeps_what_it_has(monkeypatch):
         used = storage._used_bytes(db)
     monkeypatch.setenv("STORAGE_LIMIT_MB", str((used + 50_000) * 3 / 1e6))
     with pytest.raises(storage.Full):
-        add(ws, *["x" * 2000 + str(n) for n in range(100)], name="huge.txt")
+        add(ws, *[os.urandom(1000).hex() for _ in range(100)], name="huge.txt")
     assert [c.text for c in docs(ws)] == ["kept"]
     assert not any("huge" in text for _a, _b, text in storage.events(ws))
     ask(ws, "c", "questions still work")
@@ -619,7 +619,7 @@ def test_disk_full_is_explained(monkeypatch):
 
 def test_deleted_space_is_free_again():
     ws = make()
-    add(ws, *["x" * 2000 + str(n) for n in range(300)], name="huge.txt")
+    add(ws, *[os.urandom(1000).hex() for _ in range(300)], name="huge.txt")
     full = storage.usage().used
     storage.remove_file(ws, "huge.txt", "ada")
     assert storage.usage().used < full / 3
@@ -646,7 +646,7 @@ def test_limits_and_largest():
     big, small = make("Big"), make("Small", "ben")
     add(big, "1", "2", "3")
     add(small, "1")
-    assert storage.page_limit(big) == storage.PAGE_LIMIT == 2000
+    assert storage.page_limit(big) == storage.PAGE_LIMIT == 5000
     storage.set_default_page_limit(500)
     storage.set_page_limit(big, 9000)
     assert (storage.page_limit(big), storage.page_limit(small)) == (9000, 500)

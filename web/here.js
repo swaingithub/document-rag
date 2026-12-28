@@ -29,11 +29,13 @@ const cookie = (yes) => {
 
 async function save({ id, code, version }) {
   if (page.busy || page.gone[id] || page.saved[id] === version) return null;
+  if (page.large && Date.now() - page.large < 30000) return null; // not again and again
   page.busy = true;
   try {
     const reply = await fetch(address(`here/${code}`), { headers: HEADERS, cache: "no-store" });
     if (!reply.ok) return null; // closed meanwhile: the page finds out by itself
     const copy = await reply.arrayBuffer();
+    page.large = copy.byteLength > 5e6 ? Date.now() : 0;
     if (page.gone[id]) return null; // deleted while this was on its way
     await stored("readwrite", (all) => all.put({ id, copy, at: Date.now() }));
     if (!Object.keys(page.saved).length) {

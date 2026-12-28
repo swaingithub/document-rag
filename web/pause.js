@@ -11,7 +11,7 @@ if (!rest.timer) {
   document.addEventListener("visibilitychange", used);
   const busy = () => {
     const ai = window.__docuaskPrivateAI; // a download, or an answer being written
-    return document.querySelector('[data-test-script-state="running"]')
+    return window.__docuaskPick?.working || document.querySelector('[data-test-script-state="running"]')
       || ai && (ai.copy || ai.phase === "loading" || ai.job && !ai.job.done)
       || [...document.querySelectorAll("textarea, [role=dialog] input")].some((field) => field.value);
   };

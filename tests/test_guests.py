@@ -105,7 +105,7 @@ def test_new_person_makes_an_account_and_a_workspace(team):
     assert not app.exception and "Share" in labels(app)
     [(ws, name, role)] = storage.my_workspaces("nina")
     assert (name, role) == ("Nina's own", "owner")
-    assert storage.page_limit(ws) == 500 and storage.page_limit(team[0]) == 5000
+    assert storage.page_limit(ws) == 1000 and storage.page_limit(team[0]) == 5000
     assert storage.role_of(team[0], "nina") is None
 
     app = as_user("Nina")

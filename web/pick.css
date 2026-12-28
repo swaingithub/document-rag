@@ -1,0 +1,15 @@
+.pick { font: 400 1rem/1.5 var(--sans, "Source Sans", sans-serif); color: var(--text); border: 1px dashed var(--line-strong); border-radius: 6px; padding: 16px; }
+.pick.over { border-style: solid; background: var(--raised); }
+.pick p { margin: 0; }
+.pick .hint { margin-top: 8px; color: var(--muted); font-size: .9rem; }
+.pick .now { margin-top: 10px; overflow-wrap: anywhere; }
+button { font: inherit; font-weight: 600; min-height: 40px; width: 100%; padding: 6px 14px; border-radius: 6px; cursor: pointer; border: 1px solid var(--primary); background: var(--primary); color: var(--on-primary); }
+button:hover:not(:disabled) { background: var(--primary-hover); }
+button:disabled { opacity: .6; cursor: default; }
+button:focus-visible { outline: 3px solid var(--mark); outline-offset: 2px; }
+progress { display: block; width: 100%; height: 6px; margin-top: 10px; border: 0; border-radius: 3px; overflow: hidden; background: var(--raised); accent-color: var(--primary); }
+progress::-webkit-progress-bar { background: var(--raised); }
+progress::-webkit-progress-value { background: var(--primary); }
+progress::-moz-progress-bar { background: var(--primary); }
+[hidden] { display: none !important; }
+@media (pointer: coarse) { button { min-height: 44px; } }

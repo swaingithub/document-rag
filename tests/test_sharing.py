@@ -6,6 +6,7 @@ import pytest
 from starlette.routing import Route
 
 import auth
+import here
 import sharing
 import staying
 import storage
@@ -420,6 +421,7 @@ def server(monkeypatch):
     from starlette.testclient import TestClient
 
     import server as module
+    monkeypatch.setattr(here, "available", False)  # its own tests are in test_here.py
 
     monkeypatch.setattr(staying, "available", True)
     return TestClient(Starlette(routes=[Route("/session", module.session, methods=["POST"])]),

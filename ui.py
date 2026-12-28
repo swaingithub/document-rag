@@ -12,6 +12,7 @@ import streamlit as st
 
 from language import words
 from retrieval import Chunk
+from text_utils import clean_url, short_url
 
 
 # The look: a printed page and a highlighter. Everything is ink on paper, and
@@ -84,8 +85,9 @@ summary, [role="tab"], [role="option"], .stApp button, [role="dialog"] button { 
 }
 
 /* ---------- Top bar ---------- */
-[data-testid="stHeader"] { pointer-events: none; }
-[data-testid="stHeader"] button { pointer-events: auto; }
+/* The empty header lies over the top bar: only its own buttons take clicks. */
+[data-testid="stHeader"], [data-testid="stHeader"] * { pointer-events: none; }
+[data-testid="stHeader"] button, [data-testid="stHeader"] button * { pointer-events: auto; }
 [data-testid="stLayoutWrapper"]:has(> .st-key-topbar) { position: sticky; top: 0; z-index: 99; }
 .st-key-topbar {
   margin-bottom: 0.75rem;
@@ -380,12 +382,21 @@ blockquote { border-left-color: var(--line-strong) !important; color: var(--mute
 .ts-caption { font-size: 0.875rem; color: var(--faint); font-variant-numeric: tabular-nums; }
 [data-testid="stChatMessage"] .stMarkdown :is(p, li) { font-size: 1.09rem; line-height: 1.6; overflow-wrap: anywhere; }
 .stApp [data-testid="stChatMessage"] [data-testid="stCaptionContainer"] p { font-size: 0.9rem; line-height: 1.45; }
-[data-testid="stChatMessage"] .stMarkdown h1 { font-size: 1.25rem; }
-[data-testid="stChatMessage"] .stMarkdown h2 { font-size: 1.12rem; }
-[data-testid="stChatMessage"] .stMarkdown h3 { font-size: 1rem; }
-[data-testid="stChatMessage"] .stMarkdown :is(h1, h2, h3) { font-weight: 650; padding: 0.6rem 0 0.2rem; }
-[data-testid="stChatMessage"] .stMarkdown table { display: block; max-width: 100%; overflow-x: auto; font-size: 0.88rem; }
-[data-testid="stChatMessage"] .stMarkdown :is(th, td) { padding: 6px 10px; border: 1px solid var(--line); }
+/* An answer reads like a page: a lead, then parts with clear headings. */
+[class*="st-key-prose_"] { max-width: 44rem; }
+[class*="st-key-prose_"] .stMarkdown :is(p, li) { font-size: 1.09rem; line-height: 1.68; }
+[class*="st-key-prose_"] .stMarkdown p { margin: 0 0 0.85rem; }
+[class*="st-key-prose_"] [data-testid="stMarkdownContainer"] > p:first-child:not(:last-child) { font-size: 1.2rem; line-height: 1.55; margin-bottom: 1.1rem; }
+[class*="st-key-prose_"] .stMarkdown :is(h1, h2, h3, h4) { font-size: 1.28rem; line-height: 1.3; font-weight: 600; padding: 0; margin: 1.7rem 0 0.55rem; }
+[class*="st-key-prose_"] .stMarkdown h4 { font-size: 1.1rem; }
+[class*="st-key-prose_"] .stMarkdown :is(ul, ol) { margin: 0 0 1rem; padding-left: 1.35rem; }
+[class*="st-key-prose_"] .stMarkdown li { margin: 0 0 0.5rem; padding-left: 0.2rem; }
+[class*="st-key-prose_"] .stMarkdown li p { margin: 0; }
+[class*="st-key-prose_"] .stMarkdown li::marker { color: var(--faint); }
+[class*="st-key-prose_"] .stMarkdown strong { font-weight: 650; }
+[class*="st-key-prose_"] .stMarkdown table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; margin: 0.3rem 0 1.2rem; }
+[class*="st-key-prose_"] .stMarkdown :is(th, td) { padding: 9px 16px 9px 0; border: 0; border-bottom: 1px solid var(--line); font-size: 1rem; line-height: 1.5; text-align: left; vertical-align: top; }
+[class*="st-key-prose_"] .stMarkdown th { border-bottom: 1.5px solid var(--text); font-weight: 650; }
 .stApp .stMarkdown code { background: var(--raised); color: var(--text); border-radius: 5px; padding: 1px 5px; }
 .stApp .stMarkdown pre { background: var(--code) !important; border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; }
 .stApp .stMarkdown pre code { background: transparent; padding: 0; }
@@ -395,7 +406,7 @@ blockquote { border-left-color: var(--line-strong) !important; color: var(--mute
   box-decoration-break: clone; -webkit-box-decoration-break: clone;
   overflow-wrap: anywhere;
 }
-.cite-pill { display: inline; padding: 1px 5px; font-size: 0.86em; }
+.cite-pill { display: inline-block; max-width: 100%; padding: 1px 5px; font-size: 0.86em; line-height: 1.35; }
 .source-text mark { padding: 1px 0; }
 .activity { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 0.88rem; color: var(--muted); }
 .activity-dot {
@@ -539,11 +550,16 @@ blockquote { border-left-color: var(--line-strong) !important; color: var(--mute
   .st-key-gate [data-testid="stColumn"]:has(.proof) { display: none; }
   .st-key-gate [data-testid="stColumn"] { min-width: 100%; }
 }
+@media (max-width: 860px) {
+  /* Room for the arrow that opens the sidebar. */
+  .stApp:has([data-testid="stExpandSidebarButton"]) .st-key-topbar { padding-left: 44px; }
+}
 @media (max-width: 640px) {
   [data-testid="stMainBlockContainer"] { padding: 0.25rem 1rem 1rem; }
   [data-testid="stBottomBlockContainer"] { padding: 0.5rem 1rem 1rem; }
   .welcome { margin-top: 1.75rem; }
   .asked { font-size: 1.25rem; }
+  [class*="st-key-prose_"] [data-testid="stMarkdownContainer"] > p:first-child:not(:last-child) { font-size: 1.12rem; }
   /* One row: the arrow that opens the sidebar, then the two buttons. */
   .status { display: none; }
   .st-key-topbar { flex-wrap: nowrap !important; justify-content: flex-end !important; padding-left: 52px; }
@@ -642,14 +658,15 @@ def _marked(text: str, wanted: frozenset[str]) -> str:
 
 
 def _source_card(chunk: Chunk, wanted: frozenset[str], is_last: bool) -> str:
-    url_html = ""
+    section = html.escape(chunk.section)
+    url_html = f'<div class="source-url">{section}</div>' if section else ""
     if chunk.url:
-        section = f"{html.escape(chunk.section)} · " if chunk.section else ""
-        address = html.escape(chunk.url)
+        section = f"{section} · " if section else ""
+        address = html.escape(clean_url(chunk.url))
         # Only web addresses: a document must not be able to plant a script here.
         link = (f'<a href="{address}" target="_blank" rel="noopener noreferrer">Open original</a>'
                 if chunk.url.startswith(("https://", "http://")) else address)
-        shown = "" if chunk.url.startswith(DRIVE) else f" · {address}"
+        shown = "" if chunk.url.startswith(DRIVE) else f" · {html.escape(short_url(chunk.url))}"
         url_html = f'<div class="source-url">{section}{link}{shown}</div>'
     return (
         f'<div class="source-card{" last" if is_last else ""}">'

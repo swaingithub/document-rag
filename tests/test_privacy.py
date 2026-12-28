@@ -484,13 +484,13 @@ def test_protection_window(team):
     assert not app.exception
     assert privacy.load_protection(ws) == Protection(False, ["Project Falcon", "Acme"])
     press(app, "Protection")
-    app.radio[0].set_value(True).run()
+    app.radio[-1].set_value(True).run()
     press(app, "Save")
     assert privacy.load_protection(ws) == Protection(True, ["Project Falcon", "Acme"])  # kept
     done = [text for _at, _by, text in storage.events(ws)][:2]
     assert done == ["switched AI off (Secret)", "changed the secret words"]
     press(app, "Protection")
-    app.radio[0].set_value(False).run()
+    app.radio[-1].set_value(False).run()
     assert "send passages to an AI provider" in app.warning[0].value
 
     assert b"Falcon" not in b"".join(p.read_bytes() for p in Path("rag_stores").glob("docuask.db*"))

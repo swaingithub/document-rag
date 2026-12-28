@@ -65,8 +65,8 @@ class Full(StorageError):
 
 class TooLarge(Full):
     def __init__(self) -> None:
-        StorageError.__init__(self, "These documents are too large to keep in your browser. "
-                                    "Create an account to add more.")
+        StorageError.__init__(self, "The server has no room for this many pages right now. Add "
+                                    "fewer, or try again in a few minutes.")
 
 
 class Gone(StorageError):
@@ -458,7 +458,7 @@ class SignUp:
     """What people may do who made their account themselves."""
     on: bool = True
     workspaces: int = 1
-    pages: int = 500  # for each of those workspaces
+    pages: int = 1000  # for each of those workspaces
     trying: bool = True  # whether people may start without an account
     questions: int = 100  # a day with the team's key, for all of them together
 
@@ -1075,10 +1075,14 @@ def _room(db, workspace_id: str, limit: int | None) -> float:
     return limit - used
 
 
+def _pages(db) -> int:
+    return db.execute("SELECT COUNT(*) FROM passages").fetchone()[0]
+
+
 def _check_storage(db, workspace_id: str) -> None:
     """Raises Full, which undoes the change, when the server has no space for it."""
     if workspace_id in _here:
-        if _used_bytes(db) > HERE_BYTES:
+        if _pages(db) * PAGE_MEMORY > free_memory():
             raise TooLarge
     elif _used_bytes(db) > capacity():
         raise Full
@@ -1395,11 +1399,10 @@ def delete_chat(workspace_id: str, chat_id: str, by: str) -> None:
 # Without an account: in memory here, and saved in the visitor's browser
 # ---------------------------------------------------------------------------
 
-HERE_PAGES = 200
-HERE_BYTES = 8_000_000  # of one database
+# There are no fixed limits, only what fits into this server's memory at the moment.
+PAGE_MEMORY = 22_000  # bytes to search one page; measured: 17,000, less with many pages
 HERE_MINUTES = 10  # how long one stays in memory after its last window closed
-HERE_AT_ONCE = 40
-HERE_MEMORY = 0.85  # of the server's memory: no new ones above this
+HERE_START = 15_000_000  # bytes that must be free for one more
 _SEAL = "a workspace in its visitor's browser"
 
 
@@ -1408,10 +1411,9 @@ def here_problem() -> str | None:
     return _no_room_here() if sign_up_rules().trying else "You need an account."
 
 
-def _no_room_here() -> str | None:
-    _close_idle()
-    use = memory()
-    if len(_here) >= HERE_AT_ONCE or use and use[0] > HERE_MEMORY * use[1]:
+def _no_room_here(pages: int = 0) -> str | None:
+    close_forgotten()
+    if free_memory() < max(HERE_START, pages * PAGE_MEMORY):
         return "Many people are trying the app right now. Try again in a few minutes."
     return None
 
@@ -1426,7 +1428,6 @@ def start_here() -> tuple[str, str]:
         db.execute(_NEW_WORKSPACE, (
             workspace, hash_token(token), store.lock(token, f"token:{workspace}"),
             store.lock("My workspace", f"name:{workspace}"), now(), now(), None, None))
-        db.execute("INSERT INTO limits VALUES (?, ?)", (workspace, HERE_PAGES))
     _keep_open(workspace, store)
     return workspace, token
 
@@ -1441,19 +1442,19 @@ def _keep_open(workspace_id: str, store: _Here) -> None:
 def _watch_idle() -> None:
     while _here:
         time.sleep(60)
-        _close_idle()
+        close_forgotten()
 
 
-def _close_idle() -> None:
+def close_forgotten() -> None:
     late = time.monotonic() - HERE_MINUTES * 60
     idle = [w for w, store in list(_here.items()) if store.seen < late]
     for workspace_id in idle:
         _close_here(workspace_id)
     if idle:
-        _give_memory_back()
+        give_memory_back()
 
 
-def _give_memory_back() -> None:
+def give_memory_back() -> None:
     """Python keeps freed memory for itself, and nobody new could start then."""
     gc.collect()
     try:
@@ -1495,18 +1496,17 @@ def open_copy(blob: bytes) -> tuple[str, str]:
     they made or changed themselves.
     """
     try:
-        unzip = zlib.decompressobj()
-        contents = unzip.decompress(_store().open_bytes(blob, _SEAL), 4 * HERE_BYTES)
+        contents = zlib.decompress(_store().open_bytes(blob, _SEAL))
     except (InvalidTag, zlib.error, ValueError):
         raise StorageError("The copy in this browser can't be opened any more.") from None
     store = _Here(contents)
     with _transaction(store, write=False) as db:
-        row = db.execute("SELECT * FROM workspaces").fetchone()
+        row, pages = db.execute("SELECT * FROM workspaces").fetchone(), _pages(db)
     space = _read_workspace(row)
     if space.id not in _here:  # else another window has it open, and that one is newer
         if workspace(space.id):
             raise Moved
-        problem = _no_room_here()  # their own documents, even when nobody new may start
+        problem = _no_room_here(pages)  # their own documents, even when nobody new may start
         if problem:
             raise StorageError(problem)
         _keep_open(space.id, store)
@@ -1538,7 +1538,7 @@ def move_to_account(workspace_id: str, username: str, rules: SignUp | None) -> N
                                "last_used": now(), "version": row["version"] + 1})
         add("members", {"workspace": workspace_id, "account": user_key(username), "role": OWNER})
         if rules:
-            pages = min(rules.pages, default_page_limit())
+            pages = max(min(rules.pages, default_page_limit()), _pages(old))
             add("limits", {"workspace": workspace_id, "pages": pages})
         files, messages = {}, {}
         for row in rows("SELECT * FROM files ORDER BY id"):
@@ -1703,6 +1703,12 @@ def memory() -> tuple[float, float] | None:
         return float(stat["anon"]), allowed
     except (OSError, ValueError, KeyError):  # "max" means there is no limit
         return None
+
+
+def free_memory() -> float:
+    """Bytes that can still be used here without risk."""
+    use = memory()
+    return use[1] * 0.92 - use[0] if use else float("inf")
 
 
 CGROUP = Path("/sys/fs/cgroup")

@@ -904,8 +904,8 @@ def _sign_up_dialog() -> None:
                             help="For workspaces made from now on. Under Storage you can change "
                             "the limit of one workspace.")
     trying = st.toggle("People can start without an account", value=rules.trying)
-    st.caption(f"Their documents are saved only in their own browser, up to {storage.HERE_PAGES} "
-               "pages. The server keeps them in memory while they use the app.")
+    st.caption("Their documents are saved only in their own browser. The server keeps them in "
+               "memory while they use the app, as many as fit.")
     questions = st.number_input(
         "Questions a day for all of them together", 0, 10_000, rules.questions, step=10,
         disabled=not trying, help="With a team key. With their own key or Private AI there is "

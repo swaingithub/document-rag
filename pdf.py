@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import io
 import json
 import re
@@ -25,6 +26,8 @@ _OLD_FONTS = re.compile(
     r"bijoy|sutonny|priti|himalb|agra(thin)?$|dvb?-?tt|4cgandhi|narad|sambad",
     re.IGNORECASE,
 )
+
+OLD_FONTS = _OLD_FONTS.pattern  # for the browser, which leaves such files to the server
 
 OLD_FONT_MESSAGE = (
     "is written with an old font ({font}) that isn't real {what} text, so it can't be searched. "
@@ -115,6 +118,12 @@ def read_pdf(data: bytes) -> list[tuple[int, str]]:
         if failure is not None:
             raise failure from None
         better = None
+    return _best_of(usual, fonts, better)
+
+
+def _best_of(usual: list[str] | None, fonts: list[list[str]], better: list[str] | None
+             ) -> list[tuple[int, str]]:
+    """Choose between what the two readers found on each page. One may be missing."""
     if usual is None:
         pages = better
     elif better is None or len(better) != len(usual):
@@ -130,6 +139,97 @@ def read_pdf(data: bytes) -> list[tuple[int, str]]:
         (number, "" if number <= len(problems) and problems[number - 1] else text)
         for number, text in enumerate(pages, start=1)
     ]
+
+
+# ---------------------------------------------------------------------------
+# Uploads: the same text, with little memory
+# ---------------------------------------------------------------------------
+
+ALONE_BYTES = 1_000_000  # larger ones are read in processes of their own
+_PAGES_EACH = 25
+_one_reader = threading.Lock()  # a small server has no memory for two at once
+
+
+def read_upload(data: bytes, seconds: float = 300) -> list[tuple[int, str]]:
+    """``read_pdf`` for a small server. Nothing is written to the disk.
+
+    The two readers run one after the other, each in a process that gives all
+    its memory back. If memory runs out, only that process ends.
+    """
+    if len(data) <= ALONE_BYTES:
+        return read_pdf(data)
+    with _one_reader:
+        better = _ask_reader("pdfium", data, seconds)
+        usual = _ask_reader("pypdf", data, seconds)
+    if "pages" not in usual and "pages" not in better:
+        raise ValueError(usual.get("error") or better.get("error") or
+                         "could not be read: the file is damaged, or too large for this server")
+    return _best_of(usual.get("pages"), usual.get("fonts", []), better.get("pages"))
+
+
+def _ask_reader(name: str, data: bytes, seconds: float) -> dict:
+    try:
+        done = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), name], input=data,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=seconds,
+        )
+        return json.loads(done.stdout) if done.returncode == 0 else {}
+    except (subprocess.TimeoutExpired, ValueError):
+        return {}
+
+
+def _read_few_at_once(name: str, data: bytes) -> dict:
+    """In the process of a reader. Opening the file again lets go of its pictures."""
+    pages, fonts, count = [], [], None
+    while count is None or len(pages) < count:
+        if name == "pdfium":
+            some, count = _pdfium_some(data, len(pages), _PAGES_EACH)
+            pages += some
+            continue
+        reader = PdfReader(io.BytesIO(data)).pages
+        count = len(reader)
+        for number in range(len(pages), min(count, len(pages) + _PAGES_EACH)):
+            page = reader[number]
+            pages.append(page.extract_text() or "")
+            fonts.append(_fonts(page))
+        del reader
+        gc.collect()
+    return {"pages": pages, "fonts": fonts}
+
+
+def _pdfium_some(data: bytes, start: int, many: int) -> tuple[list[str], int]:
+    import pypdfium2 as pdfium
+
+    document = pdfium.PdfDocument(data)
+    try:
+        pages, count = [], len(document)
+        for number in range(start, min(count, start + many)):
+            page = document[number]
+            text_page = page.get_textpage()
+            text = text_page.get_text_bounded()
+            pages.append(_without_false_gaps(text_page) if _needs_pdfium(text) else text)
+            text_page.close()
+            page.close()
+        return pages, count
+    finally:
+        document.close()
+
+
+def _reader(name: str) -> None:
+    """Runs in a process of its own: the file comes in, the text goes out."""
+    _stop_me_first()
+    try:
+        result = _read_few_at_once(name, sys.stdin.buffer.read())
+    except Exception as exc:
+        result = {"error": str(exc)[:300] or type(exc).__name__}
+    sys.stdout.write(json.dumps(result))
+
+
+def _stop_me_first() -> None:
+    try:  # when memory runs out, Linux should stop this process and not the app
+        Path("/proc/self/oom_score_adj").write_text("1000")
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -177,10 +277,7 @@ def _read_large(path: Path, on_page) -> list[tuple[int, str]]:
 
 def _child(source: str, target: str) -> None:
     """Runs in a process of its own; tells its parent how far it is."""
-    try:  # when memory runs out, Linux should stop this process and not the app
-        Path("/proc/self/oom_score_adj").write_text("1000")
-    except OSError:
-        pass
+    _stop_me_first()
     path = Path(source)
     try:
         if path.stat().st_size <= SMALL_BYTES:
@@ -230,4 +327,4 @@ def read_pdf_apart(path: Path, on_page=lambda _n, _of: None, seconds: float = 60
 
 
 if __name__ == "__main__":
-    _child(sys.argv[1], sys.argv[2])
+    _reader(sys.argv[1]) if len(sys.argv) == 2 else _child(sys.argv[1], sys.argv[2])

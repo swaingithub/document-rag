@@ -172,6 +172,23 @@ def test_pdfs_are_read_by_several_people_at_once():
     assert all(r == results[0] for r in results)
 
 
+def test_uploads_are_read_apart_with_the_same_result(monkeypatch):
+    monkeypatch.setattr(pdf, "ALONE_BYTES", 0)
+    for name in ("hindi.pdf", "odia.pdf"):
+        data = (DATA / name).read_bytes()
+        assert pdf.read_upload(data) == pdf.read_pdf(data)
+    with pytest.raises(ValueError):
+        pdf.read_upload(b"%PDF-1.4 nonsense")
+    # One reader that runs out of memory or time isn't the end.
+    real = pdf._ask_reader
+    monkeypatch.setattr(pdf, "_ask_reader", lambda name, data, seconds:
+                        {} if name == "pypdf" else real(name, data, seconds))
+    assert len(pdf.read_upload(data)) == len(pdf.read_pdf(data))
+    monkeypatch.setattr(pdf, "_ask_reader", lambda *_: {})
+    with pytest.raises(ValueError, match="too large for this server"):
+        pdf.read_upload(data)
+
+
 def test_broken_pdf_is_an_error():
     with pytest.raises(Exception):
         pdf.read_pdf(b"%PDF-1.4 nonsense")

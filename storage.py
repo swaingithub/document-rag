@@ -19,6 +19,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import zlib
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -31,18 +32,20 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from auth import EDITOR, OWNER, User, login_required, user_key
+from packing import ENOUGH, FileZip, ZippedChunk
 from retrieval import BM25Index, Chunk
 from telemetry import get_logger
 
 DATA_DIR = Path("./rag_stores")
 KEY_PATH = Path("./.streamlit/data.key")
 WORKSPACE_TOKEN_CHARS = 20  # hex chars (80 bits of entropy)
-PAGE_LIMIT = 2000  # pages of text (about 350 words) a workspace may have
+PAGE_LIMIT = 5000  # pages of text (about 350 words) a workspace may have
 DEFAULT_DAYS = 30  # new workspaces clear themselves; imported ones don't
 DAY = 86400.0
 EVENT_DAYS = 90
 INVITE_DAYS = 7
-REPLACED_DAYS = 7  # what a restore replaced is kept this long
+REPLACED_DAYS = 7  # what a restore or the zipping replaced is kept this long
+BEFORE_ZIP = "before-zip.db"
 REUSE_DAYS = 30  # an older answer is written again
 
 now = time.time  # replaced in tests
@@ -254,7 +257,52 @@ def _open_store(path: Path) -> _Store:
                     "DATA_KEY is not the key these documents were saved with."
                 ) from None
     _import_old_files(store)
+    _zip_old_passages(store)
     return store
+
+
+def _zip_old_passages(store: _Store) -> None:
+    """Zip what an earlier version saved, once. Every passage is read back and
+    compared before anything is written, and a copy is kept for a week."""
+    with _transaction(store, write=False) as db:
+        done = db.execute("SELECT 1 FROM meta WHERE name = 'zipped'").fetchone()
+        any_passages = db.execute("SELECT 1 FROM passages LIMIT 1").fetchone()
+    if done:
+        return
+    try:
+        if any_passages:
+            _copy_to(store.path.with_name(BEFORE_ZIP), store)
+        with _transaction(store) as db:
+            if db.execute("SELECT 1 FROM meta WHERE name = 'zipped'").fetchone():
+                return  # another copy of the app was faster
+            count = 0
+            for file in db.execute("SELECT id, workspace FROM files").fetchall():
+                place = f"passage:{file['workspace']}"
+                rows = db.execute(
+                    "SELECT id, data FROM passages WHERE file = ? ORDER BY id", (file["id"],)
+                ).fetchall()
+                reader, writer, check = FileZip(), FileZip(), FileZip()
+                values = [reader.unpack(store.open_bytes(r["data"], place)) for r in rows]
+                blobs = [store.lock(writer.pack(value), place) for value in values]
+                if [check.unpack(store.open_bytes(blob, place)) for blob in blobs] != values:
+                    raise ValueError("a zipped passage differs")
+                db.executemany("UPDATE passages SET data = ? WHERE id = ?",
+                               [(blob, r["id"]) for blob, r in zip(blobs, rows)])
+                count += len(rows)
+            db.execute("INSERT INTO meta VALUES ('zipped', ?)", (store.lock("yes", "meta"),))
+    except (ValueError, OSError, sqlite3.Error, zlib.error, InvalidTag, StorageError) as exc:
+        # Nothing was changed, and passages of both kinds can be read.
+        get_logger().error("passages not zipped: %s %s", type(exc).__name__, exc)
+        return
+    if not count:
+        return
+    try:
+        with _connection(store) as db:  # give the half-empty pages back
+            db.execute("VACUUM")
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.OperationalError:
+        pass  # someone is reading: the space is used again bit by bit
+    get_logger().info("zipped and checked passages=%d", count)
 
 
 @contextmanager
@@ -709,24 +757,24 @@ def accept_invite(code: str, username: str, new_account: User | None = None) -> 
 class Library:
     """The searchable documents of a workspace. Shared by everyone: never change it."""
 
-    chunks: list[Chunk] = field(default_factory=list)
+    chunks: list[ZippedChunk] = field(default_factory=list)
     index: BM25Index | None = None
     embeddings: np.ndarray | None = None  # only when every passage has one
 
+    extra: int = 0  # bytes that the passages share
+
     @cached_property
     def size(self) -> int:
-        """About how many bytes of memory it takes.
-
-        The contents times three: that is what was measured, with what
-        building the index leaves behind.
-        """
-        size = sum(len(c.text.encode()) + 500 for c in self.chunks)
+        """About how many bytes of memory it takes."""
+        size = self.extra + sum(c.zipped_bytes + 230 for c in self.chunks)
         if self.index is not None:
             size += self.index.rows.nbytes + self.index.counts.nbytes
             size += 130 * len(self.index.vocabulary)
-        return 3 * size + (self.embeddings.nbytes if self.embeddings is not None else 0)
+        size *= MEMORY_FACTOR
+        return int(size) + (self.embeddings.nbytes if self.embeddings is not None else 0)
 
 
+MEMORY_FACTOR = 3  # measured: with what building the index leaves behind
 _libraries: OrderedDict[str, tuple[int, Library]] = OrderedDict()
 _libraries_lock = threading.Lock()
 _loading: dict[str, threading.Lock] = {}
@@ -761,22 +809,60 @@ def _forget_library(workspace_id: str) -> None:
 
 
 def _load_library(workspace_id: str) -> tuple[int, Library]:
+    """One passage at a time: only the zipped ones and the index stay in memory."""
     store, place = _store(), f"passage:{workspace_id}"
+    names: dict[str, str] = {}
+    chunks, vectors = [], []
     with _reading() as db:
         row = db.execute(
             "SELECT docs_version FROM workspaces WHERE id = ?", (workspace_id,)
         ).fetchone()
-        rows = db.execute(
-            "SELECT p.data, p.vector FROM passages p JOIN files f ON f.id = p.file "
-            "WHERE f.workspace = ? ORDER BY p.id", (workspace_id,),
-        ).fetchall()
-    chunks = [_chunk_from_dict(store.open(r["data"], place)) for r in rows]
+        words = _common_words(db, workspace_id)
+        for r, value in _read_passages(db, workspace_id, vectors=True):
+            chunks.append(ZippedChunk(_chunk_from_dict(value), words, names))
+            if r["vector"] is not None and vectors is not None:
+                vectors.append(np.frombuffer(store.open_bytes(r["vector"], place), np.float32))
+            else:
+                vectors = None
     found = Library(chunks, BM25Index.build(chunks) if chunks else None)
-    if rows and all(r["vector"] for r in rows):
-        found.embeddings = np.stack([
-            np.frombuffer(store.open_bytes(r["vector"], place), dtype=np.float32) for r in rows
-        ])
+    found.extra = len(words) + sum(len(name) + 50 for name in names)
+    if vectors:
+        found.embeddings = np.stack(vectors)
     return (row["docs_version"] if row else 0), found
+
+
+def _read_passages(db, workspace_id: str, file_id: int | None = None, vectors: bool = False):
+    """(row, contents) of each passage, in the order they were added."""
+    store, place = _store(), f"passage:{workspace_id}"
+    files: dict[int, FileZip] = {}
+    for row in db.execute(
+        f"SELECT p.id, p.file, p.data{', p.vector' if vectors else ''} "
+        "FROM passages p JOIN files f ON f.id = p.file "
+        "WHERE f.workspace = ? AND (? IS NULL OR f.id = ?) ORDER BY p.id",
+        (workspace_id, file_id, file_id),
+    ):
+        reader = files.setdefault(row["file"], FileZip())
+        yield row, reader.unpack(store.open_bytes(row["data"], place))
+
+
+def _common_words(db, workspace_id: str) -> bytes:
+    """Text from up to 32 files, to zip this workspace's passages in memory."""
+    store, place = _store(), f"passage:{workspace_id}"
+    files = [r["id"] for r in db.execute(
+        "SELECT id FROM files WHERE workspace = ? ORDER BY id", (workspace_id,))]
+    chosen = files[::max(1, -(-len(files) // 32))]
+    texts, share = [], ENOUGH // max(1, len(chosen))
+    for file_id in chosen:
+        reader, size = FileZip(), 0
+        for row in db.execute(
+            "SELECT data FROM passages WHERE file = ? ORDER BY id LIMIT 64", (file_id,)
+        ):
+            text = reader.unpack(store.open_bytes(row["data"], place))["text"].encode()
+            texts.append(text[:share - size])
+            size += len(text)
+            if size >= share:
+                break
+    return b"\n".join(texts)
 
 
 def _file_ids(db, workspace_id: str) -> dict[str, int]:
@@ -787,24 +873,31 @@ def _file_ids(db, workspace_id: str) -> dict[str, int]:
 
 
 def _passages(db, workspace_id: str, file_id: int | None = None) -> list[Chunk]:
-    rows = db.execute(
-        "SELECT p.data FROM passages p JOIN files f ON f.id = p.file "
-        "WHERE f.workspace = ? AND (? IS NULL OR f.id = ?)", (workspace_id, file_id, file_id),
-    )
-    return [_chunk_from_dict(_store().open(r["data"], f"passage:{workspace_id}")) for r in rows]
+    return [_chunk_from_dict(value) for _row, value in _read_passages(db, workspace_id, file_id)]
 
 
 def _add_passages(db, workspace_id: str, ids: dict[str, int], chunks: list[Chunk]) -> None:
-    store = _store()
+    store, place = _store(), f"passage:{workspace_id}"
+    zips: dict[str, FileZip] = {}
     for chunk in chunks:
-        if chunk.filename not in ids:
-            ids[chunk.filename] = db.execute(
+        name = chunk.filename
+        if name not in ids:
+            ids[name] = db.execute(
                 "INSERT INTO files (workspace, name, added) VALUES (?, ?, ?)",
-                (workspace_id, store.lock(chunk.filename, f"file:{workspace_id}"), now()),
+                (workspace_id, store.lock(name, f"file:{workspace_id}"), now()),
             ).lastrowid
+            zips[name] = FileZip()
+        elif name not in zips:  # go on after the passages the file already has
+            zips[name] = FileZip()
+            for row in db.execute(
+                "SELECT data FROM passages WHERE file = ? ORDER BY id", (ids[name],)
+            ):
+                zips[name].unpack(store.open_bytes(row["data"], place))
+                if zips[name].full:
+                    break
         db.execute(
             "INSERT INTO passages (file, data) VALUES (?, ?)",
-            (ids[chunk.filename], store.lock(_chunk_to_dict(chunk), f"passage:{workspace_id}")),
+            (ids[name], store.lock(zips[name].pack(_chunk_to_dict(chunk)), place)),
         )
 
 
@@ -972,12 +1065,10 @@ def passages_to_embed(workspace_id: str, model: str) -> list[tuple[int, str]]:
         ).fetchone()
         if row is None:
             raise Gone
-        rows = db.execute(
-            "SELECT p.id, p.data FROM passages p JOIN files f ON f.id = p.file "
-            "WHERE f.workspace = ? AND (p.vector IS NULL OR ?) ORDER BY p.id",
-            (workspace_id, row["embedding_model"] != model),
-        ).fetchall()
-    return [(r["id"], _store().open(r["data"], f"passage:{workspace_id}")["text"]) for r in rows]
+        other_model = row["embedding_model"] != model
+        return [(r["id"], value["text"])
+                for r, value in _read_passages(db, workspace_id, vectors=True)
+                if other_model or r["vector"] is None]
 
 
 def save_vectors(workspace_id: str, model: str, vectors: dict[int, list[float]]) -> None:
@@ -1183,9 +1274,9 @@ def purge(every: float = 60.0) -> None:
     if 0 <= now() - store.last_purge < every:
         return
     store.last_purge = now()
-    replaced = _replaced_path()
-    if replaced.exists() and now() - replaced.stat().st_mtime > REPLACED_DAYS * DAY:
-        replaced.unlink(missing_ok=True)
+    for replaced in (_replaced_path(), store.path.with_name(BEFORE_ZIP)):
+        if replaced.exists() and now() - replaced.stat().st_mtime > REPLACED_DAYS * DAY:
+            replaced.unlink(missing_ok=True)
     cleared: list[str] = []
     with _reading() as db:  # looking is cheap and doesn't make anyone wait
         due = db.execute(
@@ -1439,13 +1530,13 @@ def _replaced_path() -> Path:
     return _store().path.with_name("before-restore.db")
 
 
-def _copy_to(path: Path) -> None:
+def _copy_to(path: Path, store: _Store | None = None) -> None:
     """A complete copy of the database as it is now, while others keep working."""
     path.unlink(missing_ok=True)
     os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
     copy = sqlite3.connect(path)
     try:
-        with _connection(_store()) as db:
+        with _connection(store or _store()) as db:
             db.backup(copy)
         copy.execute("PRAGMA journal_mode=DELETE")  # one file, nothing beside it
     finally:
@@ -1495,6 +1586,7 @@ def restore(data: bytes) -> int:
         )
     with _libraries_lock:
         _libraries.clear()
+    _zip_old_passages(store)  # a backup from an older version
     return count
 
 
@@ -1663,8 +1755,10 @@ def _import_old_file(store: _Store, path: Path) -> None:
              old.get("theme", "Dark")),
         )
         ids: dict[str, int] = {}
+        zips: dict[str, FileZip] = {}
         for i, chunk in enumerate(chunks):
             if chunk.filename not in ids:
+                zips[chunk.filename] = FileZip()
                 ids[chunk.filename] = db.execute(
                     "INSERT INTO files (workspace, name, added) VALUES (?, ?, ?)",
                     (workspace_id, store.lock(chunk.filename, f"file:{workspace_id}"), saved_at),
@@ -1672,7 +1766,8 @@ def _import_old_file(store: _Store, path: Path) -> None:
             vector = vectors[i].tobytes() if vectors is not None and i < len(vectors) else None
             db.execute(
                 "INSERT INTO passages (file, data, vector) VALUES (?, ?, ?)",
-                (ids[chunk.filename], store.lock(_chunk_to_dict(chunk), f"passage:{workspace_id}"),
+                (ids[chunk.filename], store.lock(
+                    zips[chunk.filename].pack(_chunk_to_dict(chunk)), f"passage:{workspace_id}"),
                  store.lock(vector, f"passage:{workspace_id}") if vector else None),
             )
         for talk in talks:
@@ -1700,10 +1795,12 @@ def _import_old_file(store: _Store, path: Path) -> None:
 
 def _check_import(store: _Store, db, workspace_id: str, chunks: list[Chunk], talks: list) -> None:
     """Read everything back before the old file is put away."""
+    files: dict[int, FileZip] = {}
     saved = [
-        _chunk_from_dict(store.open(r["data"], f"passage:{workspace_id}"))
+        _chunk_from_dict(files.setdefault(r["file"], FileZip()).unpack(
+            store.open_bytes(r["data"], f"passage:{workspace_id}")))
         for r in db.execute(
-            "SELECT p.data FROM passages p JOIN files f ON f.id = p.file "
+            "SELECT p.file, p.data FROM passages p JOIN files f ON f.id = p.file "
             "WHERE f.workspace = ? ORDER BY p.id", (workspace_id,))
     ]
     said = [

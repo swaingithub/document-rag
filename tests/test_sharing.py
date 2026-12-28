@@ -580,7 +580,7 @@ def test_storage_window(team):
     press(app, "Storage")
     assert not app.exception
     shown = str([getattr(p.proto, "text", "") for p in app.get("progress")])
-    assert "Documents and chats" in shown and "Team: 1 of 2,000 pages" in shown
+    assert "Documents and chats" in shown and "Team: 1 of 5,000 pages" in shown
     assert "Workspace of Max" in shown and "Private plans" not in shown
     field(app.number_input, "Pages for each workspace").set_value(500).run()
     field(app.toggle, "Give one workspace a different limit").set_value(True).run()

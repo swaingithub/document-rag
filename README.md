@@ -333,7 +333,7 @@ The suite covers BM25/RRF ranking, chunking and metadata, LaTeX normalization, q
 ## Notes
 
 - URL ingestion works for public, server-rendered documentation pages. JavaScript-only pages, login-gated pages, and paywalls are not supported.
-- Indexing a URL respects `robots.txt`, caps each page at 2 MB, and crawls at most 12 same-path pages per URL.
+- Indexing a URL respects `robots.txt` (`robots.py`, following RFC 9309), caps each page at 2 MB, and crawls at most 12 same-path pages per URL.
 
 ## License
 

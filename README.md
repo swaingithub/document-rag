@@ -143,7 +143,7 @@ With `REQUIRE_LOGIN=1` (the default in Docker) the app stays closed until an acc
 
 Only the text of documents is stored: 4 to 5 KB for a full page of about 350 words. Admins see under **Storage** how full the server is and which workspaces are largest.
 
-- **Limit**: each workspace may have 2,000 pages. Admins can change that for all or for one workspace. A file that doesn't fit is refused as a whole, with the numbers. Without accounts there is no limit.
+- **Limit**: each workspace may have 5,000 pages. Admins can change that for all or for one workspace. A file that doesn't fit is refused as a whole, with the numbers. Without accounts there is no limit.
 - **Capacity**: the database may use a third of the disk, so that a restore always has room for the backup and for a copy of what it replaces. Set `STORAGE_LIMIT_MB` when the disk is larger than the space you may use.
 - **Memory** is what small servers run out of first. Text in Indian scripts takes about three to four times as much as English. Workspaces nobody used lately are unloaded when all together take more than about 200 MB.
 - **Warnings**: from 70% on, admins see a notice.
@@ -183,6 +183,8 @@ No program can stop a provider once it has the text. What helps is its contract,
 Workspaces from earlier versions (`rag_store_*.json`) are imported on the first start and never clear until their owner says so. The first admin who opens one with its token becomes its owner. The old files, which are not encrypted, are kept in `rag_stores/old`. An admin can delete them under **Backup** after checking the import.
 
 **Backup** (admins only) downloads everything as one encrypted file and can restore it. What a restore replaces is kept for 7 days as `rag_stores/before-restore.db`.
+
+**Zipped**: passages are zipped before they are encrypted (`packing.py`), which makes real documents about 3 times smaller. Each passage uses only earlier text of its own file, so deleting a file removes all of it. In memory they stay zipped too, and only the passages an answer needs are opened. A database from an earlier version is converted on the first start: every passage is read back and compared before anything is replaced, and the old database is kept for 7 days as `rag_stores/before-zip.db`. Earlier versions of the app can't read zipped passages, so go back to that copy if you go back to an older version.
 
 ## Google Drive links
 
@@ -285,6 +287,7 @@ server.py            Starts the app and sets the sign-in cookie
 staying.py           Staying signed in after a refresh
 drive.py             Google Drive links: public files, and private ones shared with the app
 sharepoint.py        Optional SharePoint sync via Microsoft Graph (stdlib only)
+packing.py           Zips passages on disk and in memory
 retrieval.py         Chunk model, BM25, RRF fusion, lexical reranker
 storage.py           Encrypted SQLite database: workspaces, people, documents, chats, clearing
 llm.py               Providers, prompts, query planning, streaming

@@ -22,7 +22,7 @@ import time
 import zlib
 from collections import OrderedDict
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from functools import cached_property
 from datetime import datetime
 from pathlib import Path
@@ -31,7 +31,7 @@ import numpy as np
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from auth import EDITOR, OWNER, User, login_required, user_key
+from auth import EDITOR, OWNER, User, load_users, login_required, may_create, user_key
 from packing import ENOUGH, FileZip, ZippedChunk
 from retrieval import BM25Index, Chunk
 from telemetry import get_logger
@@ -388,6 +388,49 @@ def save_account(user: User, *, new: bool) -> None:
         )
 
 
+@dataclass
+class SignUp:
+    """What people may do who made their account themselves."""
+    on: bool = True
+    workspaces: int = 1
+    pages: int = 500  # for each of those workspaces
+
+
+SIGN_UPS_A_DAY = 20  # by everyone together, so nobody fills the server with accounts
+
+
+def sign_up_rules() -> SignUp:
+    return SignUp(**(read_setting("sign up") or {}))
+
+
+def save_sign_up_rules(rules: SignUp) -> None:
+    save_setting("sign up", asdict(rules))
+
+
+def new_accounts() -> int:
+    """Accounts made in the last 24 hours."""
+    with _reading() as db:
+        return db.execute("SELECT COUNT(*) FROM accounts WHERE created > ?",
+                          (now() - DAY,)).fetchone()[0]
+
+
+def sign_up_problem() -> str | None:
+    """Why nobody can make an account right now, or None."""
+    if not sign_up_rules().on:
+        return "New accounts need an invitation."
+    if usage().share >= WARN_AT or new_accounts() >= SIGN_UPS_A_DAY:
+        return "No new accounts can be made right now. Try again tomorrow."
+    return None
+
+
+def sign_up(user: User) -> None:
+    """Save an account someone made without an invitation."""
+    problem = sign_up_problem()
+    if problem:
+        raise StorageError(problem)
+    save_account(User(user.username, user.password_hash, "viewer"), new=True)
+
+
 def start_session(username: str, proof: str, seconds: float) -> str:
     """Keep someone signed in; returns the token for their browser."""
     token = secrets.token_urlsafe(32)
@@ -446,10 +489,26 @@ def _read_workspace(row) -> Workspace:
     )
 
 
-def create_workspace(name: str = "", owner: str = "") -> tuple[str, str]:
-    """A new workspace; returns (id, token)."""
+def owned(username: str) -> int:
+    """How many workspaces this account owns."""
+    with _reading() as db:
+        return _owned(db, username)
+
+
+def _owned(db, username: str) -> int:
+    return db.execute("SELECT COUNT(*) FROM members WHERE account = ? AND role = ?",
+                      (user_key(username), OWNER)).fetchone()[0]
+
+
+def create_workspace(name: str = "", owner: str = "",
+                     rules: SignUp | None = None) -> tuple[str, str]:
+    """A new workspace; returns (id, token). ``rules``: the owner's limits, if any."""
+    pages = min(rules.pages, default_page_limit()) if rules else None
     store, workspace, token = _store(), secrets.token_hex(8), generate_workspace_token()
     with _writing() as db:
+        if rules and _owned(db, owner) >= rules.workspaces:
+            raise StorageError(
+                f"Your account can have {_count(rules.workspaces, 'workspace')}.")
         db.execute(
             "INSERT INTO workspaces (id, token_hash, token, name, created, last_used, "
             "chat_days, doc_days, theme) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Light')",
@@ -459,6 +518,8 @@ def create_workspace(name: str = "", owner: str = "") -> tuple[str, str]:
         )
         if owner:
             db.execute("INSERT INTO members VALUES (?, ?, ?)", (workspace, user_key(owner), OWNER))
+        if pages is not None:
+            db.execute("INSERT INTO limits VALUES (?, ?)", (workspace, pages))
         _log(db, workspace, owner, "created the workspace")
     return workspace, token
 
@@ -610,7 +671,7 @@ def set_link(workspace_id: str, on: bool, by: str) -> None:
     with _writing() as db:
         _changed(db, workspace_id)
         db.execute("UPDATE workspaces SET link_on = ? WHERE id = ?", (int(on), workspace_id))
-        _log(db, workspace_id, by, f"turned viewing with the token {'on' if on else 'off'}")
+        _log(db, workspace_id, by, f"turned the guest link {'on' if on else 'off'}")
 
 
 def replace_token(workspace_id: str, by: str) -> str:
@@ -621,7 +682,7 @@ def replace_token(workspace_id: str, by: str) -> str:
             "UPDATE workspaces SET token_hash = ?, token = ? WHERE id = ?",
             (hash_token(token), _store().lock(token, f"token:{workspace_id}"), workspace_id),
         )
-        _log(db, workspace_id, by, "made a new token; the old one stopped working")
+        _log(db, workspace_id, by, "made a new guest link; the old one stopped working")
     return token
 
 
@@ -710,6 +771,15 @@ def cancel_invite(workspace_id: str, invite_id: str, by: str) -> None:
 _RANK = {"viewer": 0, EDITOR: 1, OWNER: 2}
 
 
+def _without_limits(db, username: str) -> bool:
+    key = user_key(username)
+    user = load_users().get(key)  # the settings win
+    if user:
+        return may_create(user)
+    row = db.execute("SELECT role FROM accounts WHERE key = ?", (key,)).fetchone()
+    return row is not None and may_create(User(username, "", row["role"]))
+
+
 def accept_invite(code: str, username: str, new_account: User | None = None) -> str:
     """Join with an invitation, making the account in the same step if needed.
 
@@ -721,8 +791,11 @@ def accept_invite(code: str, username: str, new_account: User | None = None) -> 
             raise StorageError("This invitation was used, cancelled, or is too old. "
                                "Ask for a new one.")
         invite, key = rows[0], user_key(username)
-        # Editors and owners may make workspaces of their own.
-        level = "viewer" if invite["role"] == "viewer" else "member"
+        # Editors and owners may make workspaces of their own without the limits
+        # for new accounts, but only when someone without those limits invited them.
+        level = "viewer"
+        if invite["role"] != "viewer" and _without_limits(db, invite["by_name"]):
+            level = "member"
         if new_account is not None:
             if db.execute("SELECT 1 FROM accounts WHERE key = ?", (key,)).fetchone():
                 raise StorageError("This username is taken. Choose another one.")

@@ -188,6 +188,7 @@ def test_retry_only_removes_a_failed_turn():
 
 def test_invitation_makes_the_account_and_runs_out():
     ws = make()
+    storage.save_account(User("ada", "hash", "member"), new=True)
     code = storage.create_invite(ws, "editor", "ada", uses=1)
     invite = storage.find_invite(code)
     assert (invite.name, invite.role, invite.by, invite.uses_left) == ("Team", "editor", "ada", 1)
@@ -196,7 +197,7 @@ def test_invitation_makes_the_account_and_runs_out():
     assert storage.find_invite(code) is None
     with pytest.raises(StorageError, match="Ask for a new one"):
         storage.accept_invite(code, "Cy", User("Cy", "hash", "viewer"))
-    assert set(storage.accounts()) == {"ben"}  # no account without a valid invitation
+    assert set(storage.accounts()) == {"ada", "ben"}  # no account without a valid invitation
 
 
 def test_invitation_never_lowers_a_role_or_takes_a_name():

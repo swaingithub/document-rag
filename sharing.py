@@ -123,12 +123,38 @@ def recognise() -> None:
         if user and _proof(user) == found[1] and not st.session_state.get("auth_user"):
             st.session_state["auth_user"] = {"username": user.username, "proof": found[1]}
             st.session_state["_session_token"] = token
+    if st.session_state.get("workspace_id"):
+        return
+    code = st.query_params.get("guest")
+    if code:
+        _follow_guest_link(code)
+        return
     wanted = st.query_params.get("w")
-    if wanted and not st.session_state.get("workspace_id"):
+    if wanted:
         user = current_visit().user
         if user and storage.role_of(wanted, user.username):
             st.session_state["workspace_id"] = wanted
             st.session_state["workspace_token"] = ""
+
+
+def _follow_guest_link(code: str) -> None:
+    """Open the workspace of a guest link. The link stays in the address, so a
+    refresh opens it again. What a guest may do is decided in ``current_visit``.
+    """
+    try:
+        token = storage.normalize_workspace_token(code)
+        space = storage.find_by_token(token)
+    except ValueError:
+        space = None
+    if space and current_visit().accounts:  # without accounts the token gives every right
+        st.session_state["workspace_id"] = space.id
+        st.session_state["workspace_token"] = token
+        if current_visit().role:
+            return
+        del st.session_state["workspace_id"], st.session_state["workspace_token"]
+    st.query_params.clear()
+    st.session_state["_gate_note"] = ("This guest link doesn't work any more. "
+                                      "Ask the person who sent it for a new one.")
 
 
 def sign_out() -> None:
@@ -273,7 +299,7 @@ def _new_account_form(role: str, action: str) -> User | None:
         username = st.text_input("Choose a username", autocomplete="username").strip()
         password = st.text_input(
             "Choose a password", type="password", autocomplete="new-password",
-            help="At least 12 characters. A few unrelated words work well.",
+            placeholder="At least 12 characters", help="A few unrelated words work well.",
         )
         again = st.text_input("Same password again", type="password", autocomplete="new-password")
         _stay_box()
@@ -300,6 +326,59 @@ def sign_in_dialog(reason: str, then: str = "") -> None:
         remember_user(user)
         st.session_state["_after_sign_in"] = then
         st.rerun()
+
+
+@dialog("Create a workspace")
+def _start_dialog() -> None:
+    """For someone without an account who wants a workspace of their own."""
+    problem = storage.sign_up_problem()
+    if problem:
+        st.write(f"You need an account to create a workspace. {problem}")
+        user = _sign_in_form()
+    else:
+        rules = storage.sign_up_rules()
+        st.write("Your workspace needs an account, so that only you can change it.")
+        new, existing = st.tabs(["I'm new here", "I have an account"])
+        with new:
+            user = _new_account_form("viewer", "Create account")
+            st.caption(f"Free: {_allowance(rules)}. Keep your password safe: "
+                       "it can't be reset.")
+            if user:
+                try:
+                    storage.sign_up(user)
+                except StorageError as exc:
+                    st.error(str(exc))
+                    return
+        if not user:
+            with existing:
+                user = _sign_in_form()
+    if user:
+        remember_user(user)
+        st.session_state["_after_sign_in"] = "create"
+        st.rerun()
+
+
+def _allowance(rules: storage.SignUp) -> str:
+    many = rules.workspaces != 1
+    return (f"{rules.workspaces} workspace{'s' if many else ''} with up to "
+            f"{rules.pages:,} pages{' each' if many else ''}")
+
+
+def _limits_of(user: User | None) -> storage.SignUp | None:
+    """The limits for accounts that nobody gave the right to create workspaces."""
+    return None if user is None or may_create(user) else storage.sign_up_rules()
+
+
+def _no_right_to_create(user: User) -> str | None:
+    """Why this account can't create a workspace, or None."""
+    rules = _limits_of(user)
+    if rules is None:
+        return None
+    if not rules.on:
+        return "Your account can't create workspaces. Ask an admin."
+    if storage.owned(user.username) >= rules.workspaces:
+        return f"Your account can have {_allowance(rules)}."
+    return None
 
 
 def _open_with_token(visit: Visit, entered: str) -> None:
@@ -334,10 +413,16 @@ def _create_dialog() -> None:
     if not submitted:
         return
     visit = current_visit()
-    if visit.accounts and not (visit.user and may_create(visit.user)):
-        st.error("Your account can't create workspaces.")
+    problem = visit.accounts and (
+        _no_right_to_create(visit.user) if visit.user else "Sign in again first.")
+    if problem:
+        st.error(problem)
         return
-    workspace_id, token = storage.create_workspace(name, visit.key)
+    try:
+        workspace_id, token = storage.create_workspace(name, visit.key, _limits_of(visit.user))
+    except StorageError as exc:
+        st.error(str(exc))
+        return
     if not visit.accounts:
         st.session_state["_new_token"] = True
     enter(workspace_id, token)
@@ -360,6 +445,11 @@ def render_gate(visit: Visit) -> None:
         gone = st.session_state.pop("_gate_note", None)
         if gone:
             st.warning(gone)
+        elif visit.accounts and st.query_params.get("w"):
+            # Someone copied the address of their browser instead of a guest link.
+            st.info("This address only works for members of the workspace. "
+                    + ("" if visit.user else "If you are one, sign in below. ")
+                    + "Otherwise ask the person who sent it for a guest link.")
         mine = storage.my_workspaces(visit.user.username) if visit.user else []
         if mine:
             st.subheader("Your workspaces", anchor=False)
@@ -379,15 +469,15 @@ def render_gate(visit: Visit) -> None:
         if submitted:
             _open_with_token(visit, entered)
         create = st.session_state.pop("_after_sign_in", "") == "create"
-        no_right = visit.user is not None and not may_create(visit.user)
+        no_right = _no_right_to_create(visit.user) if visit.user else None
         if not no_right and st.button(
             "Create a new workspace", icon=":material/add:", width="stretch"
         ):
             create = True
         if create and no_right:
-            st.warning("Your account can't create workspaces. Ask an admin.")
+            st.warning(no_right)
         elif create and visit.accounts and not visit.user:
-            sign_in_dialog("You need an account to create a workspace.", then="create")
+            _start_dialog()
         elif create:
             _create_dialog()
         if visit.user:
@@ -411,6 +501,8 @@ def _account_row(visit: Visit) -> None:
         _use_dialog()
     if visit.admin and st.button("Storage", icon=":material/data_usage:", width="stretch"):
         _storage_dialog()
+    if visit.admin and st.button("New accounts", icon=":material/group_add:", width="stretch"):
+        _sign_up_dialog()
     if visit.admin and st.button("Backup", icon=":material/database:", width="stretch"):
         _backup_dialog()
     if st.button("Sign out", icon=":material/logout:", width="stretch"):
@@ -614,6 +706,30 @@ def _storage_dialog() -> None:
         st.rerun()
 
 
+@dialog("New accounts")
+def _sign_up_dialog() -> None:
+    if not current_visit().admin:
+        st.error("Only an admin can do this.")
+        return
+    rules = storage.sign_up_rules()
+    on = st.toggle("People can create their own account", value=rules.on)
+    st.caption("They need one only for a workspace of their own. When this is off, people need an "
+               "invitation. Guest links work without an account either way.")
+    workspaces = st.number_input("Workspaces for each new account", 1, 100, rules.workspaces,
+                                 disabled=not on)
+    pages = st.number_input("Pages for each of these workspaces", 50, 1_000_000, rules.pages,
+                            step=50, disabled=not on,
+                            help="For workspaces made from now on. Under Storage you can change "
+                            "the limit of one workspace.")
+    st.caption(f"{storage.new_accounts()} new in the last 24 hours. No more than "
+               f"{storage.SIGN_UPS_A_DAY} a day, and none while the server is "
+               f"{storage.WARN_AT:.0%} full.")
+    if st.button("Save", type="primary", width="stretch"):
+        storage.save_sign_up_rules(storage.SignUp(on, int(workspaces), int(pages)))
+        notify("Settings for new accounts saved.")
+        st.rerun()
+
+
 @dialog("Backup")
 def _backup_dialog() -> None:
     if not current_visit().admin:
@@ -731,18 +847,18 @@ def share_dialog() -> None:
         _start_sharing(visit)
         return
     owner = can(visit.role, "manage")
-    _render_people(visit, owner)
+    _render_link(visit, owner)
     if owner:
         st.divider()
         _render_invites(visit)
     st.divider()
-    _render_link(visit, owner)
+    _render_people(visit, owner)
 
 
 def _start_sharing(visit: Visit) -> None:
     st.write("To invite people as viewers or editors, first make an account for yourself. "
              "You become the owner of this workspace.")
-    st.caption("From then on, people who only have the token can read and ask questions, "
+    st.caption("From then on, people who only have the token or guest link can read and ask, "
                "and you sign in to change anything. This applies to every workspace here.")
     user = _new_account_form("admin", "Create my account")
     if user and not all_accounts():  # nobody was faster
@@ -781,11 +897,13 @@ def _render_people(visit: Visit, owner: bool) -> None:
     removed = st.session_state.pop("_removed", None)
     if removed:
         st.warning(f"{plain(removed)} was removed, but can still read this workspace if they have "
-                   "the token. Make a new token below to stop that.")
+                   "the guest link. Make a new link above to stop that.")
 
 
 def _render_invites(visit: Visit) -> None:
-    st.subheader("Invite", anchor=False)
+    st.subheader("Invite members", anchor=False)
+    st.caption("For people who add documents or manage the workspace. They need an account, "
+               "which they create with the link.")
     left, right = st.columns(2)
     role = left.selectbox("They can be", [VIEWER, EDITOR, OWNER], format_func=str.capitalize,
                           help="Viewer: read and ask. Editor: also add and delete documents. "
@@ -808,10 +926,10 @@ def _render_invites(visit: Visit) -> None:
 
 
 def _render_link(visit: Visit, owner: bool) -> None:
-    st.subheader("Without an account", anchor=False)
+    st.subheader("Guest link", anchor=False)
     space = visit.space
     if owner:
-        on = st.toggle("Anyone with the token can read and ask questions", value=space.link_on,
+        on = st.toggle("Anyone with the link can read and ask questions", value=space.link_on,
                        key=f"link_{space.link_on}")
         if on != space.link_on:
             storage.set_link(space.id, on, visit.name)
@@ -820,10 +938,14 @@ def _render_link(visit: Visit, owner: bool) -> None:
         st.caption("Off: only the people above can open this workspace.")
         return
     if space.token:
-        show_copyable(format_token(space.token), "token")
-        st.caption("Send this token to people who should only read and ask.")
-    if owner and st.button("Make a new token", icon=":material/autorenew:", width="stretch",
-                           help="The old token stops working for everyone."):
+        show_copyable(f"{_app_address()}/?guest={space.token}", "guest link")
+        st.caption("No account needed. Guests see all documents and chats here, "
+                   "but can't change them.")
+        with st.expander("Use a token instead"):
+            show_copyable(format_token(space.token), "token")
+            st.caption("It does the same as the link. People enter it on the start page.")
+    if owner and st.button("Make a new link", icon=":material/autorenew:", width="stretch",
+                           help="The old link and token stop working for everyone."):
         token = storage.replace_token(space.id, visit.name)
         if st.session_state.get("workspace_token"):
             st.session_state["workspace_token"] = token

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from array import array
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -34,6 +34,15 @@ class Chunk:
     url: str = ""
     section: str = ""
 
+PART = 100_000  # entries of the index that are put in order at a time
+
+
+def _small(numbers: array) -> np.ndarray:
+    """The numbers in as few bytes each as the largest one needs."""
+    found = np.asarray(numbers, dtype=np.int32)
+    return found.astype(np.min_scalar_type(int(found.max()))) if len(found) else found
+
+
 @dataclass
 class BM25Index:
     """Okapi BM25 over an inverted index.
@@ -56,23 +65,41 @@ class BM25Index:
     @classmethod
     def build(cls, chunks: list[Chunk], k1: float = BM25_K1, b: float = BM25_B) -> "BM25Index":
         vocabulary: dict[str, int] = {}
-        terms, rows, counts = array("i"), array("i"), array("i")
         lengths = np.zeros(len(chunks), dtype=np.float64)
-        for row, chunk in enumerate(chunks):
+        parts: deque[tuple[np.ndarray, np.ndarray, np.ndarray]] = deque()
+        terms, rows, counts = array("i"), array("i"), array("i")
+        for row, chunk in enumerate(chunks, start=1):
             found = document_terms(chunk.text)
-            lengths[row] = len(found)
+            lengths[row - 1] = len(found)
             for term, count in Counter(found).items():
                 terms.append(vocabulary.setdefault(term, len(vocabulary)))
-                rows.append(row)
+                rows.append(row - 1)
                 counts.append(count)
-        term_ids = np.frombuffer(terms, dtype=np.int32) if terms else np.zeros(0, np.int32)
-        order = np.argsort(term_ids, kind="stable")
+            if terms and (len(terms) >= PART or row == len(chunks)):
+                # Bit by bit, so that a large workspace needs little memory at once.
+                parts.append((_small(terms), _small(rows), _small(counts)))
+                terms, rows, counts = array("i"), array("i"), array("i")
         starts = np.zeros(len(vocabulary) + 1, dtype=np.int64)
-        np.cumsum(np.bincount(term_ids, minlength=len(vocabulary)), out=starts[1:])
+        for part_terms, _rows, _counts in parts:
+            starts[1:] += np.bincount(part_terms, minlength=len(vocabulary))
+        np.cumsum(starts, out=starts)
+        largest = max((int(part[2].max()) for part in parts), default=0)
+        all_rows = np.zeros(int(starts[-1]), dtype=np.min_scalar_type(len(chunks)))
+        all_counts = np.zeros(int(starts[-1]), dtype=np.min_scalar_type(largest))
+        free = starts[:-1].copy()  # where the next entry of each term goes
+        while parts:
+            part_terms, part_rows, part_counts = parts.popleft()
+            order = np.argsort(part_terms, kind="stable")
+            part_terms = part_terms[order]
+            number = np.bincount(part_terms, minlength=len(vocabulary))
+            first = np.cumsum(number) - number
+            place = free[part_terms] + np.arange(len(part_terms)) - first[part_terms]
+            all_rows[place], all_counts[place] = part_rows[order], part_counts[order]
+            free += number
+        sample = chunks[::max(1, len(chunks) // 200)]
         return cls(
-            chunks, vocabulary, starts,
-            np.asarray(rows, dtype=np.int32)[order], np.asarray(counts, dtype=np.int32)[order],
-            lengths, scripts_in([chunk.text for chunk in chunks]), k1, b,
+            chunks, vocabulary, starts, all_rows, all_counts,
+            lengths, scripts_in([chunk.text for chunk in sample]), k1, b,
         )
 
     def knows(self, word: str) -> bool:

@@ -173,8 +173,10 @@ def test_creating_a_workspace_needs_the_right_account(team):
     assert (name, role) == ("Max's own", "owner")
     assert (storage.workspace(ws).chat_days, storage.workspace(ws).doc_days) == (30, 30)
 
+    storage.save_sign_up_rules(storage.SignUp(on=False))
     app = visit()
     press(app, "Create a new workspace")
+    assert "need an invitation" in "".join(m.value for m in app.markdown)
     sign_in(app, "vi")
     assert "can't create workspaces" in app.warning[0].value
     assert "Create a new workspace" not in labels(app)

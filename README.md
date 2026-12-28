@@ -28,7 +28,8 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 - **Optional OCR for scanned documents**: with `requirements-ocr.txt` installed, PDF pages without a text layer and uploaded images are OCR'd automatically (RapidOCR models ship in the wheel — no Tesseract binary, no downloads). Without it, a scanned-only PDF is rejected with install instructions and a mixed PDF keeps its text pages
 - **Any language**: search works in Hindi, Odia and other Indian scripts, Arabic, Cyrillic, Chinese, Thai and more. A question in another language than the documents is translated for the search, and the answer comes in the language of the question
 - **Private mode**: questions go only to AI providers that promise not to train on them, personal details are hidden on the way, and the team can share one key with a daily limit
-- **Shared workspaces**: invite people by link as `owner`, `editor` or `viewer`; see who is here, who asked what, and a history of changes. Anyone with a workspace's token can read and ask without an account, if the owner allows it
+- **Shared workspaces**: invite people by link as `owner`, `editor` or `viewer`; see who is here, who asked what, and a history of changes. Anyone with its **guest link** can read and ask without an account, if the owner allows it
+- **Accounts only where needed**: people create their own account when they want a workspace of their own, with limits that admins set
 - **Clears itself**: chats and documents are deleted after 1, 7, 30 or 90 days, or never. New workspaces start with 30 days
 - **Take your documents along**: **Download as text**, under the files, gives owners and editors the text of every document, for example before it is cleared
 - **Google Drive links**: paste links to files or folders. The documents stay in Drive; the app keeps their text and the link, so even a 200 MB PDF takes little space. Sources have an **Open original** link, and changed files can be read again
@@ -141,7 +142,17 @@ An app without accounts needs no sign-in: whoever has a workspace's token can ch
 - **In the app**: open **Share** and create your account. You become the owner of that workspace, and invite others with links.
 - **On a server**: run `python auth.py` and put the `name:role:hash` line it prints in the `APP_USERS` environment variable (one line per person), or use `.streamlit/users.toml` (see `users.toml.example`).
 
-With `REQUIRE_LOGIN=1` (the default in Docker) the app stays closed until an account exists. An account's own role only decides whether it may create workspaces: `admin` and `member` may, `viewer` may not. Five wrong passwords block that name for five minutes. Always serve the app over HTTPS.
+With `REQUIRE_LOGIN=1` (the default in Docker) the app stays closed until an account exists. An account's own role only decides whether it may create workspaces: `admin` and `member` may, `viewer` only within the limits for new accounts. Five wrong passwords block that name for five minutes. Always serve the app over HTTPS.
+
+### Accounts people make themselves
+
+Where accounts are used, **Create a new workspace** on the start page lets anyone create an account with a username and password. Admins change this under **New accounts**, or turn it off:
+
+- Each of these accounts may have 1 workspace with up to 500 pages. The database checks this, not only the screen.
+- All together, at most 20 accounts can be made in 24 hours, and none while the server is 70% full.
+- Inviting others passes these limits on. An invitation as editor or owner from an admin or member lifts them.
+- With a team key, these accounts use it too, up to the daily number of questions for each person under **Privacy**.
+- There is no password reset, and no email address is asked for.
 
 ## Workspaces
 
@@ -149,10 +160,10 @@ With `REQUIRE_LOGIN=1` (the default in Docker) the app stays closed until an acc
 |---|---|---|---|
 | Owner | yes | yes | yes |
 | Editor | yes | yes | |
-| Viewer, or guest with the token | yes | | |
+| Viewer, or guest with the link | yes | | |
 
 - **Invitations** are links that work for 7 days and for a chosen number of people. New people choose their own username and password. Only a hash of the link's code is stored.
-- **The token** opens a workspace without an account, for reading and asking. Owners can turn that off or make a new token, which stops the old one.
+- **The guest link**, under **Share**, opens a workspace without an account, for reading and asking. It contains the workspace's token, which can also be typed on the start page. Owners can turn that off or make a new link, which stops the old one. Whoever has the link sees all documents and chats, so treat it like a password.
 - **Rights are looked up on every action**, so removing someone works at once, also in windows they have open.
 - **Clearing**: a chat goes after its last message, documents after the last time anyone used the workspace. The app does this before it shows anything. While nobody uses the app at all, expired data can stay in the database, encrypted, until the next visit.
 - **Everyone in a workspace sees all its chats.**

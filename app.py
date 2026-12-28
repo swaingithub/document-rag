@@ -21,6 +21,8 @@ import socket
 import time
 import urllib.request
 import xml.etree.ElementTree as ET
+from collections import Counter, deque
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urldefrag, urljoin, urlparse
@@ -109,7 +111,9 @@ CHUNK_OVERLAP_WORDS = 60
 FETCH_TIMEOUT = 10
 MAX_PAGE_BYTES = 2_000_000
 MAX_CRAWL_PAGES = 30
-MAX_SITEMAP_URLS = 300
+MAX_SITEMAP_URLS = 5_000
+MAX_SITEMAPS = 10
+MAX_LINK_PAGES = 100  # pages opened again only for their links
 WEB_CHUNK_WORDS = 220
 WEB_CHUNK_OVERLAP = 40
 CRAWL_DELAY = 0.15
@@ -562,10 +566,12 @@ def _why(exc: Exception) -> str:
     return str(exc)
 
 
-def page_problems(errors: list[tuple[str, str]]) -> list[str]:
+def page_problems(errors: list[tuple[str, str]], found: bool) -> list[str]:
     """One message for each site and reason, not one for each page."""
     groups: dict[tuple[str, str], list[str]] = {}
     for url, reason in errors:
+        if reason == NO_TEXT and found:
+            continue  # most sites have some pages with only links
         groups.setdefault((urlparse(url).netloc, reason), []).append(url)
     messages = []
     for (site, reason), urls in groups.items():
@@ -593,6 +599,12 @@ def refusals(refused: dict[str, int], visit: sharing.Visit) -> list[str]:
         return []
     limit = page_limit(visit)
     used = len(storage.library(storage.workspace(visit.space.id) or visit.space).chunks)
+    if len(refused) > 3:  # a whole website, for example
+        return [
+            f"{len(refused):,} documents were not added, because the workspace is full: "
+            f"{used:,} of its {limit:,} pages are in use. Delete files, or ask the app's "
+            "admin for more."
+        ]
     return [
         f"{name}: not added, it needs {pages:,} pages. This workspace has {used:,} of its "
         f"{limit:,} pages in use. Delete files, or ask the app's admin for more."
@@ -623,7 +635,7 @@ def discover_sitemap_urls(
     pending = [f"{origin}/sitemap.xml"]
     seen_maps: set[str] = set()
 
-    while pending and len(seen_maps) < 4 and len(found) < MAX_SITEMAP_URLS:
+    while pending and len(seen_maps) < MAX_SITEMAPS and len(found) < MAX_SITEMAP_URLS:
         sitemap_url = pending.pop(0)
         if sitemap_url in seen_maps:
             continue
@@ -639,7 +651,7 @@ def discover_sitemap_urls(
             if el.tag.endswith("loc") and el.text
         ]
         if root.tag.endswith("sitemapindex"):
-            pending.extend(locs[:3])
+            pending.extend(locs[:MAX_SITEMAPS])
         else:
             for loc in locs:
                 if urlparse(loc).path.startswith(prefix):
@@ -649,25 +661,63 @@ def discover_sitemap_urls(
     return found
 
 
-def read_urls(
-    urls: list[str],
-    max_pages: int = MAX_CRAWL_PAGES,
-    allow_private: bool = False,
-) -> tuple[list[Chunk], list[str]]:
-    """Fetch documentation URLs, crawl their docs scope, and split them into sections.
+def host_of(url: str) -> str:
+    return urlparse(url).netloc.lower().removeprefix("www.")
 
-    Coverage comes from the seed page, its sitemap and same-scope links.
-    Web chunks are smaller than file chunks to keep prompt tokens low.
-    """
-    found: list[Chunk] = []
-    errors: list[tuple[str, str]] = []  # (address, reason)
-    queue: list[str] = []
-    scopes: list[tuple[str, str, str]] = []  # scheme, netloc, path prefix
 
-    for raw in urls:
-        url = raw.strip()
-        if not url:
-            continue
+def page_key(url: str) -> str:
+    """The same for addresses that lead to the same page."""
+    parsed = urlparse(urldefrag(url)[0])
+    return f"{host_of(url)}{parsed.path.rstrip('/')}" + (
+        f"?{parsed.query}" if parsed.query else "")
+
+
+@dataclass
+class Site:
+    """What is known about the website of the pasted addresses."""
+
+    pages: dict[str, str] = field(default_factory=dict)  # page_key: address, in reading order
+    mapped: set[str] = field(default_factory=set)  # sites whose own list of pages was found
+    tried: set[str] = field(default_factory=set)  # page_keys that have nothing to add
+    opened: set[str] = field(default_factory=set)  # page_keys whose links are known
+
+    def add(self, url: str) -> bool:
+        key = page_key(url)
+        if key in self.pages:
+            return False
+        self.pages[key] = urldefrag(url)[0]
+        return True
+
+    def depth(self) -> int:
+        """How many folders deep the site first splits into parts."""
+        for depth in (1, 2, 3):
+            if len({section_of(url, depth) for url in self.pages.values()}) > 1:
+                return depth
+        return 1
+
+    def sections(self) -> dict[str, int]:
+        """The parts of the site with their number of pages; {} when there is only one."""
+        depth = self.depth()
+        parts = Counter(section_of(url, depth) for url in self.pages.values())
+        return dict(parts.most_common(50)) if len(parts) > 1 else {}
+
+    def within(self, sections: list[str]) -> list[str]:
+        """The page_keys of the chosen sections, or of all."""
+        depth = self.depth()
+        return [key for key, url in self.pages.items()
+                if not sections or section_of(url, depth) in sections]
+
+
+def section_of(url: str, depth: int) -> str:
+    parsed = urlparse(url)
+    folders = [part for part in parsed.path.split("/") if part][:-1][:depth]
+    return f"{host_of(url)}/" + "".join(f"{part}/" for part in folders)
+
+
+def _scopes(urls: list[str]) -> tuple[list[tuple[str, str, str]], list[str], list[tuple[str, str]]]:
+    """(scheme, site, path) to stay within, the usable addresses, and the problems."""
+    scopes, usable, errors = [], [], []
+    for url in filter(None, (raw.strip() for raw in urls)):
         if not url.startswith(("http://", "https://")):
             errors.append((url, "only http/https URLs are supported"))
             continue
@@ -681,36 +731,92 @@ def read_urls(
         else:
             prefix = "/"
         scopes.append((parsed.scheme, parsed.netloc, prefix))
-        queue.append(url)
-    asked = list(queue)
+        usable.append(url)
+    return scopes, usable, errors
 
-    # Sitemaps widen coverage without blindly following every link.
-    for scheme, netloc, prefix in scopes:
-        for page in discover_sitemap_urls(
-            f"{scheme}://{netloc}", prefix, allow_private=allow_private
-        ):
-            if page not in queue:
-                queue.append(page)
 
-    visited: set[str] = set()
-    while queue and len(visited) < max_pages:
-        url = urldefrag(queue.pop(0))[0]
-        if url in visited:
+def look_at_site(urls: list[str], site: Site, allow_private: bool = False) -> None:
+    """Fill in ``site`` with the pages the site itself lists in its sitemap."""
+    scopes, usable, _errors = _scopes(urls)
+    for url in usable:  # what was asked for comes first
+        site.add(url)
+    for scheme, netloc, prefix in dict.fromkeys(scopes):
+        place = f"{netloc}{prefix}"
+        if place in site.mapped:
             continue
-        visited.add(url)
+        listed = discover_sitemap_urls(f"{scheme}://{netloc}", prefix, allow_private=allow_private)
+        for page in listed:
+            if host_of(page) == host_of(f"//{netloc}"):
+                site.add(page)
+        if listed:
+            site.mapped.add(place)
+
+
+def read_pages(
+    urls: list[str],
+    max_pages: int = MAX_CRAWL_PAGES,
+    allow_private: bool = False,
+    *,
+    have: frozenset[str] = frozenset(),
+    site: Site | None = None,
+    sections: list[str] | None = None,
+    on_progress=lambda _done, _of: None,
+) -> tuple[list[Chunk], list[tuple[str, str]]]:
+    """Read up to ``max_pages`` pages that are new, and split them into sections.
+    Returns the passages and (address, reason) of each page without any.
+
+    Pages come from the addresses, the sitemap and links in the same part of
+    the site. ``have`` holds the page_keys the workspace already has: they are
+    skipped, so asking again goes on where it stopped. ``site`` remembers what
+    was learned for the next time.
+    Web chunks are smaller than file chunks to keep prompt tokens low.
+    """
+    site = site if site is not None else Site()
+    found: list[Chunk] = []
+    scopes, _usable, errors = _scopes(urls)
+    look_at_site(urls, site, allow_private)
+    depth = site.depth()
+    queue = deque(site.pages)
+    visited = looked_at = 0
+    while queue and visited < max_pages:
+        key = queue.popleft()
+        url = site.pages[key]
+        if sections and section_of(url, depth) not in sections:
+            continue
+        # A page we have is opened again only where links are the only way on.
+        only_links = key in have or key in site.tried
+        if only_links and (key in site.opened or looked_at >= MAX_LINK_PAGES or any(
+            f"{netloc}{prefix}" in site.mapped and host_of(url) == host_of(f"//{netloc}")
+            for _scheme, netloc, prefix in scopes
+        )):
+            continue
+        problem = ""
         if not allow_private and not is_public_url(url):
-            errors.append((url, "only public URLs are allowed"))
+            problem = "only public URLs are allowed"
+        elif not robots.allowed(url, lambda at: fetch_url(at, allow_private=allow_private)[2]):
+            problem = BLOCKED
+        if problem:
+            if not only_links:
+                errors.append((url, problem))
+                site.tried.add(key)
             continue
-        if not robots.allowed(url, lambda at: fetch_url(at, allow_private=allow_private)[2]):
-            errors.append((url, BLOCKED))
-            continue
+        if only_links:
+            looked_at += 1
+        else:
+            visited += 1
+            on_progress(visited, max_pages)
+        site.opened.add(key)
         time.sleep(CRAWL_DELAY)  # be polite to the docs server
         try:
             final_url, content_type, data = fetch_url(url, allow_private=allow_private)
         except Exception as exc:
-            errors.append((url, _why(exc)))
+            if not only_links:
+                errors.append((url, _why(exc)))
+                if getattr(exc, "code", None) in (401, 403, 404, 410):
+                    site.tried.add(key)
             continue
 
+        before = len(found)
         suffix = Path(urlparse(final_url).path).suffix.lower()
         is_html = "html" in content_type or (
             not content_type and suffix in ("", ".html", ".htm")
@@ -725,7 +831,7 @@ def read_urls(
             label = source_label(final_url, parser.title)
 
             for section_idx, (heading, body) in enumerate(parser.sections, start=1):
-                if len(body.split()) < 5:
+                if only_links or len(body.split()) < 5:
                     continue  # skip nav / stub sections
                 for chunk in chunk_pages(
                     [(section_idx, f"{heading}\n{body}")],
@@ -737,21 +843,22 @@ def read_urls(
                     chunk.section = heading
                     found.append(chunk)
 
-            if len(visited) < max_pages:
-                for href in parser.links:
-                    link = urldefrag(urljoin(final_url, href))[0]
-                    if link in visited or link in queue:
-                        continue
-                    parsed_link = urlparse(link)
-                    if parsed_link.scheme not in ("http", "https") or parsed_link.query:
-                        continue
-                    if any(
-                        parsed_link.scheme == scheme
-                        and parsed_link.netloc == netloc
-                        and parsed_link.path.startswith(prefix)
-                        for scheme, netloc, prefix in scopes
-                    ):
-                        queue.append(link)
+            for href in parser.links:
+                link = urldefrag(urljoin(final_url, href))[0]
+                parsed_link = urlparse(link)
+                if parsed_link.scheme not in ("http", "https") or parsed_link.query:
+                    continue
+                if any(
+                    parsed_link.scheme == scheme
+                    and host_of(link) == host_of(f"//{netloc}")
+                    and parsed_link.path.startswith(prefix)
+                    for scheme, netloc, prefix in scopes
+                ):
+                    if site.add(link):
+                        queue.append(page_key(link))
+
+        elif only_links:
+            continue
 
         elif suffix == ".pdf" or "pdf" in content_type:
             name = urlparse(final_url).path.rsplit("/", 1)[-1] or "document.pdf"
@@ -770,9 +877,53 @@ def read_urls(
         else:
             errors.append((url, f"this kind of file can't be read ({content_type or 'unknown'})"))
 
-    if visited and not found and not errors:
-        errors.append((asked[0], NO_TEXT))
-    return found, page_problems(errors)
+        # Nothing on it, or the text belongs to the address it leads to.
+        if not only_links and (len(found) == before or page_key(final_url) != key):
+            site.tried.add(key)
+            if len(found) == before and (not errors or errors[-1][0] != url):
+                errors.append((url, NO_TEXT))
+    return found, errors
+
+
+def read_urls(
+    urls: list[str], max_pages: int = MAX_CRAWL_PAGES, allow_private: bool = False, **options
+) -> tuple[list[Chunk], list[str]]:
+    """``read_pages`` in one go, with the problems as messages for people."""
+    found, errors = read_pages(urls, max_pages, allow_private, **options)
+    return found, page_problems(errors, bool(found))
+
+
+SAVE_EVERY = 10  # pages; a click while reading ends it, and must not lose much
+
+
+def add_web_pages(
+    urls: list[str], max_pages: int, have: frozenset[str], site: Site, sections: list[str],
+    on_progress,
+) -> tuple[int, list[str], bool]:
+    """Read and save bit by bit; returns (passages added, problems, whether any text was found)."""
+    skip, added, done, any_text = set(have), 0, 0, False
+    unread: list[tuple[str, str]] = []
+    messages: list[str] = []
+    while done < max_pages and not messages:
+        read = 0
+
+        def count(number: int, _of: int) -> None:
+            nonlocal read
+            read = number
+            on_progress(done + number, max_pages)
+
+        found, errors = read_pages(
+            urls, min(SAVE_EVERY, max_pages - done), have=frozenset(skip), site=site,
+            sections=sections, on_progress=count)
+        unread += errors
+        any_text = any_text or bool(found)
+        added += save_found(found, messages)  # a full workspace ends it
+        # What failed for now is not tried again before the next click.
+        skip |= {page_key(c.url) for c in found} | {page_key(url) for url, _why in errors}
+        done += read
+        if read == 0:
+            break
+    return added, page_problems(unread, any_text) + messages, any_text
 
 
 def _drive_pages(name: str, path: Path, on_progress) -> list[tuple[int, str]]:
@@ -1105,30 +1256,80 @@ def _render_upload(state: AppState, place: str) -> None:
         _finish_indexing(added, errors, place, replaced)
 
 
-def _render_other_sources() -> None:
+def _render_web_pages(state: AppState, visit: sharing.Visit) -> None:
+    typed = st.text_area(
+        "Page addresses, one per line",
+        placeholder="https://docs.python.org/3/library/json.html",
+        height=80,
+    )
+    urls = [line.strip() for line in typed.splitlines() if line.strip()]
+    # What was learned about these addresses; other addresses start afresh.
+    asked = (visit.space.id, *urls)
+    if st.session_state.get("_site_for") != asked:
+        st.session_state["_site_for"], st.session_state["_site"] = asked, Site()
+        st.session_state.pop("web_sections", None)
+        st.session_state["_section_names"] = {}
+    site: Site = st.session_state["_site"]
+    if site.mapped or len(site.pages) > len(urls):
+        have = frozenset(page_key(c.url) for c in state.chunks if c.url)
+        parts = site.sections()
+        chosen = []
+        if parts:
+            one_site = len({name.partition("/")[0] for name in parts}) == 1
+            # Kept as first shown: a choice is forgotten when its name changes,
+            # and links can lead to more pages while reading.
+            shown = st.session_state["_section_names"]
+            for name, number in parts.items():
+                path = name.partition("/")[2]
+                short = (f"/{path}" if path else "Main pages") if one_site else name
+                shown.setdefault(name, f"{short} ({number:,})")
+
+            chosen = st.multiselect(
+                "Sections", sorted(parts, key=list(shown).index), key="web_sections",
+                format_func=lambda name: shown.get(name, name),
+                placeholder="All, or choose some",
+            )
+        keys = site.within(chosen)
+        done = sum(key in have for key in keys)
+        left = sum(key not in have and key not in site.tried for key in keys)
+        found_so_far = "" if site.mapped else " found so far"
+        st.caption(f"{done:,} of {len(keys):,} pages{found_so_far} added. "
+                   + (f"{left:,} left to read." if left else "Nothing is left to read."))
+    else:
+        have, chosen = frozenset(page_key(c.url) for c in state.chunks if c.url), []
+        if st.button("See what's on the site", icon=":material/travel_explore:",
+                     disabled=not urls, width="stretch"):
+            with st.spinner("Looking at the site ..."):
+                look_at_site(urls, site)
+            if not site.mapped:
+                notify("This site has no list of its pages. You can still add them: "
+                       "the app follows the links.", error=True)
+            st.rerun()
+    max_pages = st.selectbox(
+        "New pages to read",
+        [10, 25, 50, 100],
+        index=1,
+        help="Also reads other pages in the same part of the site, where the site allows it "
+        "(robots.txt). Pages you already have are skipped, so adding again goes on where it "
+        "stopped. To read a changed page again, delete it under Files first.",
+    )
+    if st.button("Add web pages", icon=":material/link:", disabled=not urls, width="stretch"):
+        bar = st.progress(0.0, "Reading web pages ...")
+        added, errors, any_text = add_web_pages(
+            urls, max_pages, have, site, chosen,
+            lambda done, of: bar.progress(
+                (done - 1) / of, f"Reading page {done} of up to {of} ..."),
+        )
+        if not any_text and not errors:
+            notify("Nothing is left to read there: you have all pages the app can find.")
+            st.rerun()
+        _finish_indexing(added, errors, "sidebar")
+
+
+def _render_other_sources(state: AppState, visit: sharing.Visit) -> None:
     web_tab, drive_tab, sharepoint_tab = st.tabs(["Web", "Drive", "SharePoint"])
     with web_tab:
-        url_input = st.text_area(
-            "Page addresses, one per line",
-            placeholder="https://docs.python.org/3/library/json.html",
-            height=80,
-        )
-        max_pages = st.selectbox(
-            "Pages to read per address",
-            [10, 25, 50, 100],
-            index=1,
-            help="Also reads linked pages in the same section of the site, "
-            "where the site allows it (robots.txt).",
-        )
-        if st.button(
-            "Add web pages",
-            icon=":material/link:",
-            disabled=not url_input.strip(),
-            width="stretch",
-        ):
-            with st.spinner("Reading web pages ..."):
-                found, errors = read_urls(url_input.splitlines(), max_pages=max_pages)
-            _finish_indexing(save_found(found, errors), errors, "sidebar")
+        _render_web_pages(state, visit)
     with drive_tab:
         links = st.text_area(
             "Google Drive links, one per line", height=80,
@@ -1313,7 +1514,7 @@ def _render_documents_section(state: AppState, visit: sharing.Visit) -> None:
             with st.expander("Add files"):
                 _render_upload(state, "sidebar")
         with st.expander("Add from web, Drive or SharePoint"):
-            _render_other_sources()
+            _render_other_sources(state, visit)
     elif visit.user is None:
         st.caption("You can ask questions without an account.")
         if st.button("Sign in to make changes", icon=":material/login:", width="stretch"):

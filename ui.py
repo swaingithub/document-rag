@@ -126,6 +126,7 @@ summary, [role="tab"], [role="option"], .stApp button, [role="dialog"] button { 
 [data-testid="stMainBlockContainer"]:has(.st-key-gate) { max-width: none; padding: 0; }
 .st-key-gate { min-height: 100vh; }
 .st-key-gate > div > [data-testid="stHorizontalBlock"], .st-key-gate > [data-testid="stHorizontalBlock"] { gap: 0; min-height: 100vh; align-items: stretch; }
+[class*="st-key-here_"] { position: absolute; }  /* nothing to see: it talks to the browser */
 .st-key-gate_form { max-width: 440px; margin: 0 auto; padding: 5vh 24px 40px; }
 .st-key-gate_form .welcome { margin: 9vh 0 1.2rem; }
 .proof {

@@ -9,6 +9,8 @@ once and kept in ``rag_stores/old``.
 from __future__ import annotations
 
 import base64
+import ctypes
+import gc
 import hashlib
 import hmac
 import json
@@ -40,7 +42,7 @@ DATA_DIR = Path("./rag_stores")
 KEY_PATH = Path("./.streamlit/data.key")
 WORKSPACE_TOKEN_CHARS = 20  # hex chars (80 bits of entropy)
 PAGE_LIMIT = 5000  # pages of text (about 350 words) a workspace may have
-DEFAULT_DAYS = 30  # new workspaces clear themselves; imported ones don't
+DEFAULT_DAYS = 30 / 24  # new workspaces clear themselves; imported ones don't
 DAY = 86400.0
 EVENT_DAYS = 90
 INVITE_DAYS = 7
@@ -61,9 +63,20 @@ class Full(StorageError):
                          "needed, or ask the app's admin.")
 
 
+class TooLarge(Full):
+    def __init__(self) -> None:
+        StorageError.__init__(self, "These documents are too large to keep in your browser. "
+                                    "Create an account to add more.")
+
+
 class Gone(StorageError):
     def __init__(self) -> None:
         super().__init__("This workspace no longer exists.")
+
+
+class Moved(StorageError):
+    def __init__(self) -> None:
+        super().__init__("These documents are in an account now. Sign in to open them.")
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +274,47 @@ def _open_store(path: Path) -> _Store:
     return store
 
 
+class _Here(_Store):
+    """A workspace of someone without an account.
+
+    Its database exists only in this process's memory. The visitor's browser
+    keeps a sealed copy, and nothing of it is ever written to this disk.
+    """
+
+    def __init__(self, contents: bytes = b"") -> None:
+        super().__init__(Path())
+        self.turn = threading.RLock()  # one connection for all windows
+        self.code = secrets.token_urlsafe(24)  # where the browser fetches its copy
+        self.series = secrets.token_hex(4)
+        self.seen = time.monotonic()
+        self.closed = False
+        self.db = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+        if contents:
+            self.db.deserialize(contents)
+        self.db.row_factory = sqlite3.Row
+        for setting in ("foreign_keys=ON", "secure_delete=ON", "temp_store=MEMORY"):
+            self.db.execute(f"PRAGMA {setting}")
+        self.db.executescript(_SCHEMA)
+
+    @property
+    def version(self) -> str:
+        """Changes with every change, so the browser knows when to fetch a copy."""
+        return f"{self.series}-{self.db.total_changes}"
+
+
+_here: dict[str, _Here] = {}  # by workspace
+_here_lock = threading.Lock()
+
+
+def _home(workspace_id: str) -> _Store:
+    """The database a workspace is in. Without one: the server's own."""
+    here = _here.get(workspace_id) if workspace_id else None
+    if here is None:
+        return _store()
+    here.seen = time.monotonic()
+    return here
+
+
 def _zip_old_passages(store: _Store) -> None:
     """Zip what an earlier version saved, once. Every passage is read back and
     compared before anything is written, and a copy is kept for a week."""
@@ -307,6 +361,12 @@ def _zip_old_passages(store: _Store) -> None:
 
 @contextmanager
 def _connection(store: _Store):
+    if isinstance(store, _Here):
+        with store.turn:
+            if store.closed:
+                raise Gone
+            yield store.db
+        return
     db = sqlite3.connect(store.path, timeout=15, isolation_level=None)
     try:
         db.row_factory = sqlite3.Row
@@ -332,12 +392,12 @@ def _transaction(store: _Store, write: bool = True):
             raise
 
 
-def _reading():
-    return _transaction(_store(), write=False)
+def _reading(workspace_id: str = ""):
+    return _transaction(_home(workspace_id), write=False)
 
 
-def _writing():
-    return _transaction(_store())
+def _writing(workspace_id: str = ""):
+    return _transaction(_home(workspace_id))
 
 
 def _changed(db, workspace: str, *, docs: bool = False, chats: bool = False) -> None:
@@ -363,6 +423,11 @@ def _log(db, workspace: str, by: str, text: str) -> None:
 
 def _count(number: int, thing: str) -> str:
     return f"{number} {thing}{'' if number == 1 else 's'}"
+
+
+def span(days: float) -> str:
+    """A clearing time in words: "7 days" or "30 hours"."""
+    return _count(int(days), "day") if days == int(days) else _count(round(days * 24), "hour")
 
 
 # ---------------------------------------------------------------------------
@@ -394,6 +459,8 @@ class SignUp:
     on: bool = True
     workspaces: int = 1
     pages: int = 500  # for each of those workspaces
+    trying: bool = True  # whether people may start without an account
+    questions: int = 100  # a day with the team's key, for all of them together
 
 
 SIGN_UPS_A_DAY = 20  # by everyone together, so nobody fills the server with accounts
@@ -464,13 +531,14 @@ class Workspace:
     token: str  # "" when nobody has entered it since it was imported
     token_hash: str
     link_on: bool
-    chat_days: int | None
-    doc_days: int | None
+    chat_days: float | None
+    doc_days: float | None
     last_used: float
     version: int
     docs_version: int
     embedding_model: str
     theme: str
+    here: bool = False  # only in memory and in the visitor's browser
 
     @property
     def docs_clear_at(self) -> float | None:
@@ -485,7 +553,7 @@ def _read_workspace(row) -> Workspace:
         token_hash=row["token_hash"], link_on=bool(row["link_on"]),
         chat_days=row["chat_days"], doc_days=row["doc_days"], last_used=row["last_used"],
         version=row["version"], docs_version=row["docs_version"],
-        embedding_model=row["embedding_model"], theme=row["theme"],
+        embedding_model=row["embedding_model"], theme=row["theme"], here=row["id"] in _here,
     )
 
 
@@ -493,6 +561,15 @@ def owned(username: str) -> int:
     """How many workspaces this account owns."""
     with _reading() as db:
         return _owned(db, username)
+
+
+_NEW_WORKSPACE = (
+    "INSERT INTO workspaces (id, token_hash, token, name, created, last_used, "
+    "chat_days, doc_days, theme) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Light')")
+
+
+def _one_too_many(rules: SignUp) -> StorageError:
+    return StorageError(f"Your account can have {_count(rules.workspaces, 'workspace')}.")
 
 
 def _owned(db, username: str) -> int:
@@ -507,11 +584,9 @@ def create_workspace(name: str = "", owner: str = "",
     store, workspace, token = _store(), secrets.token_hex(8), generate_workspace_token()
     with _writing() as db:
         if rules and _owned(db, owner) >= rules.workspaces:
-            raise StorageError(
-                f"Your account can have {_count(rules.workspaces, 'workspace')}.")
+            raise _one_too_many(rules)
         db.execute(
-            "INSERT INTO workspaces (id, token_hash, token, name, created, last_used, "
-            "chat_days, doc_days, theme) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Light')",
+            _NEW_WORKSPACE,
             (workspace, hash_token(token), store.lock(token, f"token:{workspace}"),
              store.lock(clean_name(name) or "My workspace", f"name:{workspace}"),
              now(), now(), DEFAULT_DAYS, DEFAULT_DAYS),
@@ -529,14 +604,14 @@ def clean_name(name: str, limit: int = 60) -> str:
 
 
 def workspace(workspace_id: str) -> Workspace | None:
-    with _reading() as db:
+    with _reading(workspace_id) as db:
         row = db.execute("SELECT * FROM workspaces WHERE id = ?", (workspace_id,)).fetchone()
     return _read_workspace(row) if row else None
 
 
 def signal(workspace_id: str, chat_id: str) -> tuple | None:
     """Changes when a window should redraw: (workspace, open chat, list of chats)."""
-    with _reading() as db:
+    with _reading(workspace_id) as db:
         row = db.execute(
             "SELECT w.version, w.chats_version, c.version AS chat FROM workspaces w "
             "LEFT JOIN chats c ON c.workspace = w.id AND c.id = ? WHERE w.id = ?",
@@ -555,7 +630,7 @@ def find_by_token(token: str) -> Workspace | None:
 
 def remember_token(workspace_id: str, token: str) -> None:
     """Keep an imported workspace's token, so its owner can see it when sharing."""
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         db.execute(
             "UPDATE workspaces SET token = ? WHERE id = ? AND token_hash = ?",
             (_store().lock(normalize_workspace_token(token), f"token:{workspace_id}"),
@@ -564,7 +639,7 @@ def remember_token(workspace_id: str, token: str) -> None:
 
 
 def role_of(workspace_id: str, username: str) -> str | None:
-    with _reading() as db:
+    with _reading(workspace_id) as db:
         row = db.execute(
             "SELECT role FROM members WHERE workspace = ? AND account = ?",
             (workspace_id, user_key(username)),
@@ -574,7 +649,7 @@ def role_of(workspace_id: str, username: str) -> str | None:
 
 def claim(workspace_id: str, username: str, *, as_owner: bool) -> None:
     """Join a workspace from before accounts, or one that has no owner."""
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         if db.execute(
             "SELECT 1 FROM members WHERE workspace = ? AND role = ?", (workspace_id, OWNER)
         ).fetchone():
@@ -600,7 +675,7 @@ def my_workspaces(username: str) -> list[tuple[str, str, str]]:
 
 def members(workspace_id: str) -> list[tuple[str, str]]:
     """(account key, role), owners first."""
-    with _reading() as db:
+    with _reading(workspace_id) as db:
         rows = db.execute(
             "SELECT account, role FROM members WHERE workspace = ? "
             "ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'editor' THEN 1 ELSE 2 END, account",
@@ -611,7 +686,7 @@ def members(workspace_id: str) -> list[tuple[str, str]]:
 
 def set_member(workspace_id: str, account: str, role: str | None, by: str) -> None:
     """Change someone's role, or remove them with ``role=None``."""
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         owners = {r["account"] for r in db.execute(
             "SELECT account FROM members WHERE workspace = ? AND role = ?", (workspace_id, OWNER)
         )}
@@ -635,7 +710,7 @@ def rename_workspace(workspace_id: str, name: str, by: str) -> None:
     name = clean_name(name)
     if not name:
         raise StorageError("Enter a name.")
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         _changed(db, workspace_id)
         db.execute("UPDATE workspaces SET name = ? WHERE id = ?",
                    (_store().lock(name, f"name:{workspace_id}"), workspace_id))
@@ -644,7 +719,7 @@ def rename_workspace(workspace_id: str, name: str, by: str) -> None:
 
 def protection(workspace_id: str) -> dict:
     """How the workspace is protected from AI providers, {} by default."""
-    with _reading() as db:
+    with _reading(workspace_id) as db:
         row = db.execute(
             "SELECT data FROM protection WHERE workspace = ?", (workspace_id,)
         ).fetchone()
@@ -652,7 +727,7 @@ def protection(workspace_id: str) -> dict:
 
 
 def set_protection(workspace_id: str, data: dict, by: str, what: str) -> None:
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         _changed(db, workspace_id)
         db.execute(
             "INSERT OR REPLACE INTO protection VALUES (?, ?)",
@@ -662,13 +737,13 @@ def set_protection(workspace_id: str, data: dict, by: str, what: str) -> None:
 
 
 def set_theme(workspace_id: str, theme: str) -> None:
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         db.execute("UPDATE workspaces SET theme = ? WHERE id = ?", (theme, workspace_id))
 
 
 def set_link(workspace_id: str, on: bool, by: str) -> None:
     """Whether the token opens the workspace for people without an account."""
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         _changed(db, workspace_id)
         db.execute("UPDATE workspaces SET link_on = ? WHERE id = ?", (int(on), workspace_id))
         _log(db, workspace_id, by, f"turned the guest link {'on' if on else 'off'}")
@@ -676,7 +751,7 @@ def set_link(workspace_id: str, on: bool, by: str) -> None:
 
 def replace_token(workspace_id: str, by: str) -> str:
     token = generate_workspace_token()
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         _changed(db, workspace_id)
         db.execute(
             "UPDATE workspaces SET token_hash = ?, token = ? WHERE id = ?",
@@ -687,6 +762,9 @@ def replace_token(workspace_id: str, by: str) -> str:
 
 
 def delete_workspace(workspace_id: str) -> None:
+    if workspace_id in _here:
+        _close_here(workspace_id)
+        return
     with _writing() as db:
         db.execute("DELETE FROM workspaces WHERE id = ?", (workspace_id,))
     _forget_library(workspace_id)
@@ -695,7 +773,7 @@ def delete_workspace(workspace_id: str) -> None:
 
 def events(workspace_id: str, limit: int = 100) -> list[tuple[float, str, str]]:
     """(time, who, what), newest first."""
-    with _reading() as db:
+    with _reading(workspace_id) as db:
         rows = db.execute(
             "SELECT at, data FROM events WHERE workspace = ? ORDER BY id DESC LIMIT ?",
             (workspace_id, limit),
@@ -722,7 +800,7 @@ class Invite:
 def create_invite(workspace_id: str, role: str, by: str, uses: int = 1) -> str:
     """Returns the code for the link. Only its hash is stored."""
     code = secrets.token_urlsafe(24)
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         _changed(db, workspace_id)
         db.execute(
             "INSERT INTO invites VALUES (?, ?, ?, ?, ?, ?)",
@@ -752,7 +830,7 @@ def find_invite(code: str) -> Invite | None:
 
 
 def invites(workspace_id: str) -> list[Invite]:
-    with _reading() as db:
+    with _reading(workspace_id) as db:
         rows = db.execute(
             _INVITES + "i.workspace = ? ORDER BY i.expires DESC", (now(), workspace_id)
         ).fetchall()
@@ -760,7 +838,7 @@ def invites(workspace_id: str) -> list[Invite]:
 
 
 def cancel_invite(workspace_id: str, invite_id: str, by: str) -> None:
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         db.execute(
             "DELETE FROM invites WHERE workspace = ? AND code_hash = ?", (workspace_id, invite_id)
         )
@@ -886,7 +964,7 @@ def _load_library(workspace_id: str) -> tuple[int, Library]:
     store, place = _store(), f"passage:{workspace_id}"
     names: dict[str, str] = {}
     chunks, vectors = [], []
-    with _reading() as db:
+    with _reading(workspace_id) as db:
         row = db.execute(
             "SELECT docs_version FROM workspaces WHERE id = ?", (workspace_id,)
         ).fetchone()
@@ -947,7 +1025,7 @@ def _file_ids(db, workspace_id: str) -> dict[str, int]:
 
 def files_added(workspace_id: str) -> dict[str, float]:
     """When each file was added: a web page is as old as that."""
-    with _reading() as db:
+    with _reading(workspace_id) as db:
         return {_store().open(r["name"], f"file:{workspace_id}"): r["added"] for r in db.execute(
             "SELECT name, added FROM files WHERE workspace = ?", (workspace_id,))}
 
@@ -997,9 +1075,12 @@ def _room(db, workspace_id: str, limit: int | None) -> float:
     return limit - used
 
 
-def _check_storage(db) -> None:
+def _check_storage(db, workspace_id: str) -> None:
     """Raises Full, which undoes the change, when the server has no space for it."""
-    if _used_bytes(db) > capacity():
+    if workspace_id in _here:
+        if _used_bytes(db) > HERE_BYTES:
+            raise TooLarge
+    elif _used_bytes(db) > capacity():
         raise Full
 
 
@@ -1014,7 +1095,7 @@ def add_files(
     ``sources`` says where a file came from, to open or read it again.
     """
     added, new, replaced, refused = 0, [], [], {}
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         _changed(db, workspace_id, docs=True)
         ids = _file_ids(db, workspace_id)
         earlier = set(ids) & set(replace)
@@ -1053,7 +1134,7 @@ def add_files(
             _log(db, workspace_id, by, f"added {_names(new)}")
         if replaced:
             _log(db, workspace_id, by, f"replaced {_names(replaced)}")
-        _check_storage(db)
+        _check_storage(db, workspace_id)
     return added, replaced, refused
 
 
@@ -1064,7 +1145,7 @@ def add_passages(
     if not found:
         return 0, {}
     refused: dict[str, int] = {}
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         _changed(db, workspace_id, docs=True)
         known = {(c.url or c.filename, c.page, c.text) for c in _passages(db, workspace_id)}
         files: dict[str, list[Chunk]] = {}
@@ -1085,14 +1166,14 @@ def add_passages(
             names.append(name)
         if names:
             _log(db, workspace_id, by, f"added {_names(names)}")
-        _check_storage(db)
+        _check_storage(db, workspace_id)
     return added, refused
 
 
 def file_sources(workspace_id: str) -> dict[str, dict]:
     """Where files came from, by name. Files that were uploaded are not in it."""
     store = _store()
-    with _reading() as db:
+    with _reading(workspace_id) as db:
         rows = db.execute(
             "SELECT f.name, s.data FROM sources s JOIN files f ON f.id = s.file "
             "WHERE f.workspace = ?", (workspace_id,),
@@ -1117,7 +1198,7 @@ def claim_drive_file(drive_id: str, account: str) -> bool:
 
 
 def remove_file(workspace_id: str, name: str, by: str) -> None:
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         _changed(db, workspace_id, docs=True)
         file_id = _file_ids(db, workspace_id).get(name)
         if file_id is not None:
@@ -1127,7 +1208,7 @@ def remove_file(workspace_id: str, name: str, by: str) -> None:
 
 def clear_workspace(workspace_id: str, by: str) -> None:
     """Delete every document and chat, and the file names in the history."""
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         _changed(db, workspace_id, docs=True)
         for table in ("files", "chats", "events"):
             db.execute(f"DELETE FROM {table} WHERE workspace = ?", (workspace_id,))
@@ -1139,7 +1220,7 @@ def clear_workspace(workspace_id: str, by: str) -> None:
 
 def passages_to_embed(workspace_id: str, model: str) -> list[tuple[int, str]]:
     """(passage id, text) without a vector from this model."""
-    with _reading() as db:
+    with _reading(workspace_id) as db:
         row = db.execute(
             "SELECT embedding_model FROM workspaces WHERE id = ?", (workspace_id,)
         ).fetchone()
@@ -1153,7 +1234,7 @@ def passages_to_embed(workspace_id: str, model: str) -> list[tuple[int, str]]:
 
 def save_vectors(workspace_id: str, model: str, vectors: dict[int, list[float]]) -> None:
     store = _store()
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         _changed(db, workspace_id, docs=True)
         # Vectors from different models can't be mixed.
         db.execute(
@@ -1184,7 +1265,7 @@ class Chat:
 
 def chats(workspace_id: str) -> list[Chat]:
     """Every chat, most recent first."""
-    with _reading() as db:
+    with _reading(workspace_id) as db:
         rows = db.execute(
             "SELECT * FROM chats WHERE workspace = ? ORDER BY updated DESC, rowid DESC",
             (workspace_id,),
@@ -1202,7 +1283,7 @@ def _chat_title(question: str) -> str:
 
 def messages(workspace_id: str, chat_id: str) -> list[dict]:
     """The messages in order, each answer right under its question."""
-    with _reading() as db:
+    with _reading(workspace_id) as db:
         rows = db.execute(
             "SELECT * FROM messages WHERE workspace = ? AND chat = ? "
             "ORDER BY COALESCE(question, id), id", (workspace_id, chat_id),
@@ -1224,7 +1305,7 @@ def add_message(
     that was deleted while the answer was being written.
     """
     store = _store()
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         new = not db.execute(
             "SELECT 1 FROM chats WHERE workspace = ? AND id = ?", (workspace_id, chat_id)
         ).fetchone()
@@ -1266,7 +1347,7 @@ def answer_mark(space: Workspace, question: str, files: list[str], model: str) -
 
 def saved_answer(workspace_id: str, mark: str) -> dict | None:
     """The latest answer with this mark. It is gone when its chat is."""
-    with _reading() as db:
+    with _reading(workspace_id) as db:
         row = db.execute(
             "SELECT m.data, m.at FROM answered a JOIN messages m ON m.id = a.message "
             "WHERE a.workspace = ? AND a.mark = ? AND m.at > ? ORDER BY m.id DESC LIMIT 1",
@@ -1283,7 +1364,7 @@ def drop_failed_turn(workspace_id: str, chat_id: str, message_id: int) -> str:
 
     Returns the question, or "" when someone else was faster.
     """
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         row = db.execute(
             "SELECT COALESCE(question, id) AS question FROM messages "
             "WHERE id = ? AND workspace = ? AND chat = ?", (message_id, workspace_id, chat_id),
@@ -1304,21 +1385,197 @@ def drop_failed_turn(workspace_id: str, chat_id: str, message_id: int) -> str:
 
 
 def delete_chat(workspace_id: str, chat_id: str, by: str) -> None:
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         _changed(db, workspace_id, chats=True)
         db.execute("DELETE FROM chats WHERE workspace = ? AND id = ?", (workspace_id, chat_id))
         _log(db, workspace_id, by, "deleted a chat")
 
 
 # ---------------------------------------------------------------------------
+# Without an account: in memory here, and saved in the visitor's browser
+# ---------------------------------------------------------------------------
+
+HERE_PAGES = 200
+HERE_BYTES = 8_000_000  # of one database
+HERE_MINUTES = 10  # how long one stays in memory after its last window closed
+HERE_AT_ONCE = 40
+HERE_MEMORY = 0.85  # of the server's memory: no new ones above this
+_SEAL = "a workspace in its visitor's browser"
+
+
+def here_problem() -> str | None:
+    """Why nobody can start without an account right now, or None."""
+    return _no_room_here() if sign_up_rules().trying else "You need an account."
+
+
+def _no_room_here() -> str | None:
+    _close_idle()
+    use = memory()
+    if len(_here) >= HERE_AT_ONCE or use and use[0] > HERE_MEMORY * use[1]:
+        return "Many people are trying the app right now. Try again in a few minutes."
+    return None
+
+
+def start_here() -> tuple[str, str]:
+    """A workspace that is saved nowhere on this server; returns (id, token)."""
+    problem = here_problem()
+    if problem:
+        raise StorageError(problem)
+    store, workspace, token = _Here(), secrets.token_hex(8), generate_workspace_token()
+    with _transaction(store) as db:
+        db.execute(_NEW_WORKSPACE, (
+            workspace, hash_token(token), store.lock(token, f"token:{workspace}"),
+            store.lock("My workspace", f"name:{workspace}"), now(), now(), None, None))
+        db.execute("INSERT INTO limits VALUES (?, ?)", (workspace, HERE_PAGES))
+    _keep_open(workspace, store)
+    return workspace, token
+
+
+def _keep_open(workspace_id: str, store: _Here) -> None:
+    with _here_lock:
+        _here[workspace_id] = store
+        if len(_here) == 1:  # so that they also go when nobody opens the app again
+            threading.Thread(target=_watch_idle, daemon=True).start()
+
+
+def _watch_idle() -> None:
+    while _here:
+        time.sleep(60)
+        _close_idle()
+
+
+def _close_idle() -> None:
+    late = time.monotonic() - HERE_MINUTES * 60
+    idle = [w for w, store in list(_here.items()) if store.seen < late]
+    for workspace_id in idle:
+        _close_here(workspace_id)
+    if idle:
+        _give_memory_back()
+
+
+def _give_memory_back() -> None:
+    """Python keeps freed memory for itself, and nobody new could start then."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass  # not Linux
+
+
+def _close_here(workspace_id: str) -> None:
+    with _here_lock:
+        store = _here.pop(workspace_id, None)
+    _forget_library(workspace_id)
+    if store:
+        with store.turn:
+            store.closed = True
+            store.db.close()
+
+
+def here_copy(workspace_id: str) -> tuple[str, str] | None:
+    """(code, version) of what the browser should have, None for other workspaces."""
+    store = _here.get(workspace_id)
+    return (store.code, store.version) if store else None
+
+
+def sealed_copy(code: str) -> tuple[bytes, str] | None:
+    """The workspace for its browser, and its version. Only this server can open it."""
+    for store in list(_here.values()):
+        if hmac.compare_digest(store.code.encode(), code.encode()):
+            with _transaction(store, write=False) as db:
+                contents, version = db.serialize(), store.version
+            return store.lock(zlib.compress(contents, 1), _SEAL), version
+    return None
+
+
+def open_copy(blob: bytes) -> tuple[str, str]:
+    """Open what a browser kept; returns (id, token).
+
+    The seal shows that this server made it, so nobody can send a database
+    they made or changed themselves.
+    """
+    try:
+        unzip = zlib.decompressobj()
+        contents = unzip.decompress(_store().open_bytes(blob, _SEAL), 4 * HERE_BYTES)
+    except (InvalidTag, zlib.error, ValueError):
+        raise StorageError("The copy in this browser can't be opened any more.") from None
+    store = _Here(contents)
+    with _transaction(store, write=False) as db:
+        row = db.execute("SELECT * FROM workspaces").fetchone()
+    space = _read_workspace(row)
+    if space.id not in _here:  # else another window has it open, and that one is newer
+        if workspace(space.id):
+            raise Moved
+        problem = _no_room_here()  # their own documents, even when nobody new may start
+        if problem:
+            raise StorageError(problem)
+        _keep_open(space.id, store)
+    return space.id, space.token
+
+
+def move_to_account(workspace_id: str, username: str, rules: SignUp | None) -> None:
+    """Save a workspace from someone's browser here, as their own.
+
+    Every row is copied as it is, so nothing has to be read or searched anew.
+    """
+    source = _here.get(workspace_id)
+    if source is None:
+        raise Gone
+
+    def rows(sql: str) -> list[dict]:
+        return [dict(r) for r in old.execute(sql).fetchall()]
+
+    def add(table: str, row: dict) -> int:
+        names = ", ".join(row)
+        return new.execute(f"INSERT INTO {table} ({names}) VALUES ({', '.join('?' * len(row))})",
+                           tuple(row.values())).lastrowid
+
+    with _transaction(source, write=False) as old, _writing() as new:
+        if rules and _owned(new, username) >= rules.workspaces:
+            raise _one_too_many(rules)
+        for row in rows("SELECT * FROM workspaces"):
+            add("workspaces", {**row, "chat_days": DEFAULT_DAYS, "doc_days": DEFAULT_DAYS,
+                               "last_used": now(), "version": row["version"] + 1})
+        add("members", {"workspace": workspace_id, "account": user_key(username), "role": OWNER})
+        if rules:
+            pages = min(rules.pages, default_page_limit())
+            add("limits", {"workspace": workspace_id, "pages": pages})
+        files, messages = {}, {}
+        for row in rows("SELECT * FROM files ORDER BY id"):
+            number = row.pop("id")  # the numbers here are taken by others
+            files[number] = add("files", row)
+        for row in rows("SELECT * FROM passages ORDER BY id"):  # zipped in this order
+            del row["id"]
+            add("passages", {**row, "file": files[row["file"]]})
+        for row in rows("SELECT * FROM sources"):
+            add("sources", {**row, "file": files[row["file"]]})
+        for row in rows("SELECT * FROM chats ORDER BY rowid"):
+            add("chats", {**row, "creator": user_key(username)})
+        for row in rows("SELECT * FROM messages ORDER BY id"):  # a question before its answer
+            number = row.pop("id")
+            messages[number] = add("messages", {**row, "question": messages.get(row["question"])})
+        for row in rows("SELECT * FROM answered"):
+            add("answered", {**row, "message": messages[row["message"]]})
+        for row in rows("SELECT * FROM events ORDER BY id"):
+            del row["id"]
+            add("events", row)
+        for row in rows("SELECT * FROM protection"):
+            add("protection", row)
+        _log(new, workspace_id, username, "saved the workspace in their account")
+        if _used_bytes(new) > capacity():
+            raise Full
+    _close_here(workspace_id)
+
+
+# ---------------------------------------------------------------------------
 # Clearing after a time
 # ---------------------------------------------------------------------------
 
-def set_timers(workspace_id: str, chat_days: int | None, doc_days: int | None, by: str) -> None:
-    def words(days: int | None) -> str:
-        return "never" if days is None else f"after {_count(days, 'day')}"
+def set_timers(workspace_id: str, chat_days: float | None, doc_days: float | None, by: str) -> None:
+    def words(days: float | None) -> str:
+        return "never" if days is None else f"after {span(days)}"
 
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         _changed(db, workspace_id)
         db.execute("UPDATE workspaces SET chat_days = ?, doc_days = ? WHERE id = ?",
                    (chat_days, doc_days, workspace_id))
@@ -1326,11 +1583,11 @@ def set_timers(workspace_id: str, chat_days: int | None, doc_days: int | None, b
              f"set clearing: chats {words(chat_days)}, documents {words(doc_days)}")
 
 
-def chats_to_clear(workspace_id: str, chat_days: int | None) -> int:
+def chats_to_clear(workspace_id: str, chat_days: float | None) -> int:
     """How many chats this setting would delete right away."""
     if chat_days is None:
         return 0
-    with _reading() as db:
+    with _reading(workspace_id) as db:
         return db.execute(
             "SELECT COUNT(*) FROM chats WHERE workspace = ? AND updated < ?",
             (workspace_id, now() - chat_days * DAY),
@@ -1340,7 +1597,7 @@ def chats_to_clear(workspace_id: str, chat_days: int | None) -> int:
 def touch(space: Workspace) -> None:
     """Note that the workspace is in use. Once an hour is enough."""
     if now() - space.last_used > 3600:
-        with _writing() as db:
+        with _writing(space.id) as db:
             db.execute("UPDATE workspaces SET last_used = ? WHERE id = ?", (now(), space.id))
         space.last_used = now()
 
@@ -1565,7 +1822,7 @@ def set_default_page_limit(pages: int) -> None:
 
 
 def page_limit(workspace_id: str) -> int:
-    with _reading() as db:
+    with _reading(workspace_id) as db:
         row = db.execute(
             "SELECT pages FROM limits WHERE workspace = ?", (workspace_id,)
         ).fetchone()
@@ -1574,7 +1831,7 @@ def page_limit(workspace_id: str) -> int:
 
 def set_page_limit(workspace_id: str, pages: int | None) -> None:
     """A limit of its own for one workspace; None goes back to the usual one."""
-    with _writing() as db:
+    with _writing(workspace_id) as db:
         _changed(db, workspace_id)
         db.execute("DELETE FROM limits WHERE workspace = ?", (workspace_id,))
         if pages is not None:

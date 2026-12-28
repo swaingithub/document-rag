@@ -5,18 +5,23 @@
 ``streamlit run app.py`` works too, only without "Stay signed in": a page
 can't set a cookie that its own scripts are unable to read, a server can.
 "Private AI" needs this file as well: it hands out the program that runs in
-the visitor's browser.
+the visitor's browser. So does using the app without an account: the browser
+keeps the documents, and this file passes them on.
 """
 
 from pathlib import Path
 
+from starlette.concurrency import run_in_threadpool
+from starlette.formparsers import MultiPartParser
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from streamlit.starlette import App
 
+import here
 import private_ai
 import staying
+import storage
 
 
 async def session(request: Request) -> Response:
@@ -43,8 +48,48 @@ async def web_file(request: Request) -> Response:
     return Response(found[0], headers=found[1])
 
 
-staying.available = private_ai.available = True
+async def paused(_request: Request) -> Response:
+    """Shown instead of a forgotten window. It has no connection to this server."""
+    return Response(staying.PAUSED_PAGE.read_bytes(), media_type="text/html; charset=utf-8",
+                    headers={"Cache-Control": "no-cache", "X-Frame-Options": "DENY"})
+
+
+async def here_copy(request: Request) -> Response:
+    """The sealed workspace of someone without an account, for their browser."""
+    found = None
+    if request.headers.get("x-docuask") == "1":
+        found = await run_in_threadpool(storage.sealed_copy, request.path_params["code"])
+    if found is None:
+        return Response(status_code=404)
+    return Response(found[0], media_type="application/octet-stream", headers={
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Version": found[1]})
+
+
+async def here_open(request: Request) -> Response:
+    """Take such a copy back in, for a page that shows the ticket it gets."""
+    if request.headers.get("x-docuask") != "1":  # as another site would
+        return Response(status_code=403)
+    blob = bytearray()
+    async for part in request.stream():
+        blob += part
+        if len(blob) > 2 * storage.HERE_BYTES:
+            return Response(status_code=413)
+    try:
+        answer = {"ticket": await run_in_threadpool(here.take_in, bytes(blob))}
+    except storage.StorageError as exc:
+        answer = {"error": str(exc), "moved": isinstance(exc, storage.Moved)}
+    return JSONResponse(answer, headers={"Cache-Control": "no-store"})
+
+
+# Uploads up to this size stay in memory. Larger ones, which need an account,
+# are in a temporary file while they arrive.
+MultiPartParser.spool_max_size = (here.FILE_MB + 1) * 1024 * 1024
+
+staying.available = private_ai.available = here.available = True
 app = App(Path(__file__).parent / "app.py", routes=[
     Route("/session", session, methods=["POST"]),
     Route("/private-ai/{name}", web_file),
+    Route("/paused", paused),
+    Route("/here", here_open, methods=["POST"]),
+    Route("/here/{code}", here_copy),
 ])

@@ -2,6 +2,8 @@
 
 The browser keeps a random token in a cookie that scripts can't read; the
 database keeps its hash. Signing out or changing the password ends it.
+
+The opposite is here too: a window that nobody uses is closed after a while.
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ import json
 import secrets
 import threading
 import time
+from pathlib import Path
 
 import streamlit as st
 
@@ -54,6 +57,25 @@ def send_cookie() -> None:
         f"body: {json.dumps(code)}}})</script>",
         unsafe_allow_javascript=True,
     )
+
+
+REST_MINUTES = 10
+REST_MINUTES_SIGNED_IN = 30  # for those who have to sign in again
+_PAUSE = Path(__file__).with_name("web").joinpath("pause.js").read_text()
+PAUSED_PAGE = Path(__file__).with_name("web") / "paused.html"
+
+
+def pause_when_forgotten(*, easy: bool) -> None:
+    """Close this window when nobody uses it, so that the server can sleep.
+
+    ``easy``: coming back opens the same page without signing in.
+    """
+    if not available:
+        return
+    settings = json.dumps({"minutes": REST_MINUTES if easy else REST_MINUTES_SIGNED_IN,
+                           "chat": st.session_state.get("chat_id", "")})
+    st.html(f"<script>{{{_PAUSE.replace('SETTINGS', settings)}}}</script>",
+            unsafe_allow_javascript=True)
 
 
 def token() -> str:

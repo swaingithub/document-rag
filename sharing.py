@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import html
+import re
+import secrets
 import threading
 import time
 from dataclasses import dataclass
@@ -12,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import streamlit as st
 
+import here
 import privacy
 import staying
 import storage
@@ -43,10 +46,17 @@ class Visit:
         """Shown next to questions and in the history."""
         if self.user:
             return self.user.username
+        if self.here:
+            return ""
         typed = storage.clean_name(st.session_state.get("display_name", ""), 30)
         if not self.accounts:
             return typed
         return f"{typed} (guest)" if typed else "Guest"
+
+    @property
+    def here(self) -> bool:
+        """Whether this workspace is saved only in the visitor's browser."""
+        return self.space is not None and self.space.here
 
     @property
     def admin(self) -> bool:
@@ -56,6 +66,9 @@ class Visit:
     @property
     def key(self) -> str:
         return user_key(self.user.username) if self.user else ""
+
+
+TRYING = "without an account"  # who asked, for everyone's daily questions
 
 
 def all_accounts() -> dict[str, User]:
@@ -82,7 +95,7 @@ def current_visit() -> Visit:
         return visit
     token = st.session_state.get("workspace_token")
     has_token = bool(token) and storage.hash_token(token) == space.token_hash
-    if not visit.accounts:
+    if not visit.accounts or space.here:
         visit.role = OWNER if has_token else None
         return visit
     if visit.user:
@@ -115,6 +128,11 @@ def remember_user(user: User) -> None:
 
 def recognise() -> None:
     """Sign in a returning browser, and open the workspace in its address."""
+    chat = st.query_params.get("c")
+    if chat:  # back from the paused page
+        del st.query_params["c"]
+        if re.fullmatch("[0-9a-f]{8}", chat):
+            st.session_state["_chat_before"] = chat
     if not st.session_state.get("_greeted"):
         st.session_state["_greeted"] = True
         token = staying.token()
@@ -128,6 +146,9 @@ def recognise() -> None:
     code = st.query_params.get("guest")
     if code:
         _follow_guest_link(code)
+        return
+    if "here" in st.query_params and here.available:
+        st.session_state["_open_here"] = True
         return
     wanted = st.query_params.get("w")
     if wanted:
@@ -162,23 +183,32 @@ def sign_out() -> None:
     if token:
         storage.end_session(token)
     # Forget everything: someone else may sign in from this window next.
+    kept = here.saved()
     st.session_state.clear()
     st.session_state["_greeted"] = True
+    st.session_state["_here_saved"] = kept
     st.query_params.clear()
     st.rerun()
 
 
-def enter(workspace_id: str, token: str = "") -> None:
+def enter(workspace_id: str, token: str = "", *, same_chat: bool = False) -> None:
     st.session_state["workspace_id"] = workspace_id
     st.session_state["workspace_token"] = token
-    st.session_state.pop("chat_id", None)
+    if not same_chat:
+        st.session_state.pop("chat_id", None)
     st.query_params.clear()
-    st.query_params["w"] = workspace_id  # opens it again after a refresh, for its people
+    space = storage.workspace(workspace_id)
+    if space and space.here:
+        st.session_state["_here"] = workspace_id
+        st.query_params["here"] = "1"  # a refresh opens the copy in the browser
+    else:
+        st.session_state.pop("_here", None)
+        st.query_params["w"] = workspace_id  # opens it again after a refresh, for its people
     st.rerun()
 
 
 def leave() -> None:
-    for key in ("workspace_id", "workspace_token", "chat_id", "_new_token"):
+    for key in ("workspace_id", "workspace_token", "chat_id", "_new_token", "_here"):
         st.session_state.pop(key, None)
     st.query_params.clear()
     st.rerun()
@@ -234,10 +264,25 @@ def live(workspace_id: str, chat_id: str, seen: tuple, drawn: float, name: str) 
     busy workspace down.
     """
     others = check_in(workspace_id, st.session_state["visitor"], name)
-    st.html(f'<div class="online"><span></span>{html.escape(_online_line(others, name))}</div>')
+    if copy := storage.here_copy(workspace_id):
+        _save_in_browser(workspace_id, *copy)
+    else:
+        st.html(f'<div class="online"><span></span>{html.escape(_online_line(others, name))}</div>')
     current = storage.signal(workspace_id, chat_id)
     if not st.session_state.get("_dialog_open") and _should_redraw(current, seen, drawn):
         st.rerun(scope="app")
+
+
+def _save_in_browser(workspace_id: str, code: str, version: str) -> None:
+    news = here.ask_browser("save", workspace_id, code, version).get("kind")
+    if news in ("unsaved", "saved"):
+        st.session_state["_here_unsaved"] = news == "unsaved"
+    st.session_state["_here_saved"] = True
+    if st.session_state.get("_here_unsaved"):
+        st.warning("Your browser doesn't let the app save anything, for example in a private "
+                   "window. Your documents are gone when you close this page.")
+    else:
+        st.html('<div class="online"><span></span>Saved in this browser</div>')
 
 
 def _should_redraw(current: tuple | None, seen: tuple, drawn: float) -> bool:
@@ -331,31 +376,104 @@ def sign_in_dialog(reason: str, then: str = "") -> None:
 @dialog("Create a workspace")
 def _start_dialog() -> None:
     """For someone without an account who wants a workspace of their own."""
-    problem = storage.sign_up_problem()
-    if problem:
-        st.write(f"You need an account to create a workspace. {problem}")
-        user = _sign_in_form()
-    else:
-        rules = storage.sign_up_rules()
-        st.write("Your workspace needs an account, so that only you can change it.")
-        new, existing = st.tabs(["I'm new here", "I have an account"])
-        with new:
-            user = _new_account_form("viewer", "Create account")
-            st.caption(f"Free: {_allowance(rules)}. Keep your password safe: "
-                       "it can't be reset.")
-            if user:
-                try:
-                    storage.sign_up(user)
-                except StorageError as exc:
-                    st.error(str(exc))
-                    return
-        if not user:
-            with existing:
-                user = _sign_in_form()
+    st.write("You need an account to create a workspace that is saved online.")
+    user = _account_tabs()
     if user:
         remember_user(user)
         st.session_state["_after_sign_in"] = "create"
         st.rerun()
+
+
+@dialog("Save your workspace online")
+def _keep_dialog() -> None:
+    """Move a workspace from the browser into an account, to share it."""
+    visit = current_visit()
+    if not visit.here or visit.role != OWNER:
+        st.error("Refresh the page and try again.")
+        return
+    st.write("To share it, or to open it on your other devices, save it in an account. "
+             "Your documents and chats move with you.")
+    user = visit.user
+    if user is None:
+        user = _account_tabs()
+        if user is None:
+            return
+        remember_user(user)
+        user = all_accounts()[user_key(user.username)]
+    elif not st.button("Save online", type="primary", width="stretch"):
+        return
+    problem = _no_right_to_create(user)
+    if problem:
+        st.error(problem)
+        return
+    try:
+        storage.move_to_account(visit.space.id, user.username, _limits_of(user))
+    except StorageError as exc:
+        st.error(str(exc))
+        return
+    _forget_here(visit.space.id)
+    notify("Saved in your account. Now you can share it.")
+    enter(visit.space.id, same_chat=True)
+
+
+def _forget_here(workspace_id: str) -> None:
+    """Have the browser delete its copy, on the next page it draws."""
+    st.session_state["_here_forget"] = workspace_id
+    st.session_state["_here_saved"] = False
+
+
+def forget_in_browser() -> None:
+    workspace_id = st.session_state.get("_here_forget")
+    if workspace_id and here.available:
+        news = here.ask_browser("forget", workspace_id)
+        if news.get("kind") == "gone":
+            st.session_state.pop("_here_forget")
+            if news.get("left"):  # another workspace of this browser
+                st.session_state["_here_saved"] = True
+                st.rerun()
+
+
+@dialog("Delete my data?")
+def _delete_here_dialog() -> None:
+    def delete() -> None:
+        visit = current_visit()
+        if visit.here and visit.role == OWNER:
+            storage.delete_workspace(visit.space.id)
+            _forget_here(visit.space.id)
+            st.session_state["_gate_note"] = "Your documents and chats were deleted."
+            leave()
+
+    confirm("This deletes all documents and chats of this workspace from your browser. They are "
+            "saved nowhere else, so you can't undo it.", "Delete my data", delete)
+
+
+def render_delete_here(place: str) -> None:
+    if st.button("Delete my data", icon=":material/delete:", key=f"delete_here_{place}",
+                 type="tertiary" if place == "files" else "secondary",
+                 width="content" if place == "files" else "stretch"):
+        _delete_here_dialog()
+
+
+def _account_tabs() -> User | None:
+    """A new account, already saved, or one that signed in."""
+    problem = storage.sign_up_problem()
+    if problem:
+        st.write(problem)
+        return _sign_in_form()
+    new, existing = st.tabs(["I'm new here", "I have an account"])
+    with new:
+        user = _new_account_form("viewer", "Create account")
+        st.caption(f"Free: {_allowance(storage.sign_up_rules())}. Keep your password safe: "
+                   "it can't be reset.")
+        if user:
+            try:
+                storage.sign_up(user)
+            except StorageError as exc:
+                st.error(str(exc))
+                return None
+            return user
+    with existing:
+        return _sign_in_form()
 
 
 def _allowance(rules: storage.SignUp) -> str:
@@ -407,7 +525,7 @@ def _open_with_token(visit: Visit, entered: str) -> None:
 def _create_dialog() -> None:
     with st.form("create_form", border=False):
         name = st.text_input("Name", placeholder="For example: Sales team", max_chars=60)
-        st.caption(f"Chats and documents clear {storage.DEFAULT_DAYS} days after they were last "
+        st.caption(f"Chats and documents clear {storage.span(storage.DEFAULT_DAYS)} after they were last "
                    "used. You can change that in Settings.")
         submitted = st.form_submit_button("Create workspace", type="primary", width="stretch")
     if not submitted:
@@ -428,8 +546,62 @@ def _create_dialog() -> None:
     enter(workspace_id, token)
 
 
+def _render_opening() -> None:
+    """While the browser sends the copy it has."""
+    attempt = st.session_state.setdefault("_opening", secrets.token_hex(4))
+    news = here.ask_browser("open", version=attempt)
+    kind = news.get("kind")
+    if not kind:
+        st.write("Opening your documents from this browser ...")
+    else:
+        st.session_state.pop("_opening")
+        opened = here.redeem(str(news.get("ticket"))) if kind == "open" else None
+        st.session_state.pop("_open_here", None)
+        if opened:
+            st.session_state["_here_saved"] = True
+            enter(*opened)
+        st.query_params.clear()
+        if kind == "none":
+            st.session_state["_here_saved"] = False
+            st.session_state["_gate_note"] = "This browser no longer has your documents."
+        else:
+            st.session_state["_gate_note"] = str(news.get("text") or "")[:200] or (
+                "Your documents couldn't be opened. Try again.")
+        st.rerun()
+    if st.button("Go to the start page", width="stretch"):
+        st.session_state.pop("_open_here", None)
+        st.session_state.pop("_opening", None)
+        st.query_params.clear()
+        st.rerun()
+
+
+def _render_start_here() -> None:
+    """The way in for everyone without an account."""
+    if here.saved():
+        if st.button("Continue with your documents", icon=":material/folder_open:",
+                     type="primary", width="stretch"):
+            st.session_state["_open_here"] = True
+            st.rerun()
+        st.caption("They are saved in this browser.")
+        return
+    if here.ask_browser("look").get("kind") == "found":
+        st.session_state["_here_saved"] = True
+        st.rerun()
+    if st.button("Start without an account", icon=":material/upload_file:", type="primary",
+                 width="stretch"):
+        try:
+            workspace_id, token = storage.start_here()
+        except StorageError as exc:
+            st.error(str(exc))
+        else:
+            enter(workspace_id, token)
+    st.caption("Your documents are saved only in this browser. The server reads them to answer "
+               "you, but doesn't save them.")
+
+
 def render_gate(visit: Visit) -> None:
     """The first page: open or create a workspace."""
+    trying = here.offered() and visit.accounts and not visit.user
     with st.container(key="gate"):
         form, picture = st.columns(2)
         with picture:
@@ -438,10 +610,15 @@ def render_gate(visit: Visit) -> None:
     with left:
         render_brand()
         render_welcome(
-            "Open your workspace",
-            "Ask questions about your documents and get answers with page references."
+            "Ask your documents" if trying else "Open your workspace",
+            ("Add files, ask questions" if trying else "Ask questions about your documents")
+            + " and get answers with page references."
             + ("" if visit.user else " No account needed."),
         )
+        if st.session_state.get("_open_here"):
+            _render_opening()
+            return
+        forget_in_browser()
         gone = st.session_state.pop("_gate_note", None)
         if gone:
             st.warning(gone)
@@ -458,13 +635,15 @@ def render_gate(visit: Visit) -> None:
                     if st.button(f"{plain(name)} · {role}", key=f"open_space_{workspace_id}",
                                  icon=":material/folder:", width="stretch"):
                         enter(workspace_id)
+        if trying or here.saved():
+            _render_start_here()
         with st.form("token_form"):
             entered = st.text_input(
                 "Workspace token", type="password",
                 help="The 20-character token you were given. Dashes and spaces are ignored.",
             )
             submitted = st.form_submit_button(
-                "Open workspace", type="secondary" if mine else "primary", width="stretch"
+                "Open workspace", type="secondary" if mine or trying else "primary", width="stretch"
             )
         if submitted:
             _open_with_token(visit, entered)
@@ -649,10 +828,13 @@ def _use_dialog() -> None:
         st.subheader("Questions", anchor=False)
         names = {key: user.username for key, user in all_accounts().items()}
         for who, count in people[:20]:
-            shown = names.get(who) or ("Guests of a workspace" if who.startswith("guests of ")
-                                       else "A removed account")
+            shown = names.get(who) or (
+                "People without an account" if who == TRYING
+                else "Guests of a workspace" if who.startswith("guests of ")
+                else "A removed account")
+            most = storage.sign_up_rules().questions if who == TRYING else policy.daily
             st.html(f'<div class="event"><span>{html.escape(shown)}</span>'
-                    f'<time>{count:,} of {policy.daily:,}</time></div>')
+                    f'<time>{count:,} of {most:,}</time></div>')
     st.caption(f"Counted since {when(storage.day_started(), '%H:%M')} by this app. The provider's own count can differ, "
                "for example when the same key is used elsewhere.")
 
@@ -721,11 +903,19 @@ def _sign_up_dialog() -> None:
                             step=50, disabled=not on,
                             help="For workspaces made from now on. Under Storage you can change "
                             "the limit of one workspace.")
+    trying = st.toggle("People can start without an account", value=rules.trying)
+    st.caption(f"Their documents are saved only in their own browser, up to {storage.HERE_PAGES} "
+               "pages. The server keeps them in memory while they use the app.")
+    questions = st.number_input(
+        "Questions a day for all of them together", 0, 10_000, rules.questions, step=10,
+        disabled=not trying, help="With a team key. With their own key or Private AI there is "
+        "no limit.")
     st.caption(f"{storage.new_accounts()} new in the last 24 hours. No more than "
                f"{storage.SIGN_UPS_A_DAY} a day, and none while the server is "
                f"{storage.WARN_AT:.0%} full.")
     if st.button("Save", type="primary", width="stretch"):
-        storage.save_sign_up_rules(storage.SignUp(on, int(workspaces), int(pages)))
+        storage.save_sign_up_rules(storage.SignUp(
+            on, int(workspaces), int(pages), trying, int(questions)))
         notify("Settings for new accounts saved.")
         st.rerun()
 
@@ -841,7 +1031,7 @@ def _app_address() -> str:
 @dialog("Share", width="medium")
 def share_dialog() -> None:
     visit = allowed("edit")
-    if visit is None:
+    if visit is None or visit.here:
         return
     if not visit.accounts:
         _start_sharing(visit)
@@ -957,20 +1147,29 @@ def _render_link(visit: Visit, owner: bool) -> None:
 # ---------------------------------------------------------------------------
 
 NEVER = 0  # in the menus; None would mean "nothing chosen"
-_DAYS = [1, 7, 30, 90, NEVER]
+_DAYS = [storage.DEFAULT_DAYS, 7, 30, 90, NEVER]
 
 
-def _days_label(days: int) -> str:
+def _days_label(days: float) -> str:
     if days == NEVER:
         return "Never"
-    return "After 1 day" if days == 1 else f"After {days} days"
+    return f"After {storage.span(days)}"
 
 
 def clearing_note(space: Workspace) -> str:
     """One line for everyone about when documents go."""
+    if space.here:
+        try:
+            browser = st.context.headers.get("User-Agent") or ""
+        except Exception:
+            browser = ""
+        safari = "Safari/" in browser and not re.search("Chrom|CriOS|Edg|FxiOS|Android", browser)
+        return ("Saved only in this browser. If you clear the browser's data, they are gone."
+                + (" Safari can also delete them after 7 days without a visit." if safari else ""))
     if space.docs_clear_at is None:
         return ""
-    return f"Clears on {day(space.docs_clear_at)} if nobody uses this workspace before then."
+    moment = when(space.docs_clear_at) if space.doc_days < 3 else day(space.docs_clear_at)
+    return f"Clears on {moment} if nobody uses this workspace before then."
 
 
 @dialog("Workspace settings")
@@ -981,7 +1180,7 @@ def settings_dialog() -> None:
     space = visit.space
     name = st.text_input("Name", value=space.name, max_chars=60)
 
-    def days(label: str, current: int | None, explanation: str) -> int | None:
+    def days(label: str, current: float | None, explanation: str) -> float | None:
         kept = current or NEVER
         options = _DAYS if kept in _DAYS else [kept, *_DAYS]
         return st.selectbox(label, options, index=options.index(kept),
@@ -1084,21 +1283,31 @@ def render_workspace_name(visit: Visit, chat_id: str, seen: tuple) -> None:
     """The workspace's name and who is here."""
     render_brand()
     st.html(f'<div class="space-name">{html.escape(visit.space.name)}</div>')
-    if visit.accounts:
+    if visit.accounts and not visit.here:
         st.caption(f"You are {'a guest' if visit.role == GUEST else visit.role} here")
     live(visit.space.id, chat_id, seen, time.monotonic(), visit.name)
 
 
 def render_share_button(visit: Visit) -> None:
     if can(visit.role, "edit") and st.button("Share", icon=":material/person_add:"):
-        share_dialog()
+        if visit.here:
+            _keep_dialog()
+        else:
+            share_dialog()
 
 
 def render_workspace_section(visit: Visit) -> None:
-    if visit.user is None:
+    if visit.here and st.button(
+        "Save online", icon=":material/cloud_upload:", width="stretch",
+        help="In an account, to share it or open it on other devices."
+    ):
+        _keep_dialog()
+    if visit.here:
+        render_delete_here("workspace")
+    if visit.user is None and not visit.here:
         st.text_input("Your name", key="display_name", max_chars=30,
                       placeholder="Shown next to your questions")
-    if can(visit.role, "manage") and st.button(
+    if can(visit.role, "manage") and not visit.here and st.button(
         "Settings", icon=":material/settings:", width="stretch"
     ):
         settings_dialog()
@@ -1123,7 +1332,8 @@ def _leave_dialog(token: str) -> None:
 
 
 def render_leaving(visit: Visit) -> None:
-    label = "All workspaces" if visit.user else "Leave workspace"
+    label = ("All workspaces" if visit.user else "Start page" if visit.here
+             else "Leave workspace")
     if st.button(label, icon=":material/meeting_room:", width="stretch"):
         if visit.role in (OWNER, EDITOR) and not visit.accounts and visit.space.token:
             _leave_dialog(visit.space.token)

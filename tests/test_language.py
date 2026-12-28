@@ -17,7 +17,7 @@ from language import (
     asks_for_summary, document_terms, normalize, scripts_in, split_long_words, squeeze, words,
 )
 from llm import heuristic_intent, other_language, plan_query, rewrite_question
-from retrieval import BM25Index, Chunk, rerank, rrf_fusion
+from retrieval import BM25Index, Chunk, gather
 
 DATA = Path(__file__).parent / "data"
 
@@ -35,7 +35,7 @@ ODIA = [
 
 def first(texts, question):
     index = BM25Index.build([Chunk(t, "f", n) for n, t in enumerate(texts)])
-    found = rerank(question, rrf_fusion(index, question, [question]))
+    found = gather(index, [question])
     return found[0][0].page if found else None
 
 

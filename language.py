@@ -22,10 +22,13 @@ from functools import lru_cache
 STOPWORDS = frozenset(
     """a an and are as at be but by do does for from had has have he her his how i if
     in into is it its of on or she so than that the their them then there these they
-    this to was we were what when where which who why will with you your""".split()
+    this to was we were what when where which who why will with you your
+    explain describe please many much""".split()
 )
 
 _MORE_STOPWORDS = """
+    समझाइए समझाओ समझाएं बताइए बताओ विस्तार
+    ବୁଝାନ୍ତୁ ବୁଝାଅ କୁହନ୍ତୁ
     का के की को से में पर है हैं था थी थे हो होता होती होते और या यह वह ये वे इस उस एक भी तो ही कि
     जो ने कर करना करने किया लिए साथ गया गई क्या कैसे कितना कितने कितनी कब कहाँ कौन किस क्यों
     मेरा मेरे मुझे हम आप हमें बताओ बताइए
@@ -236,6 +239,20 @@ def script_name(script: str) -> str:
     return SCRIPT_NAMES.get(script, script.capitalize())
 
 
+_MARATHI = frozenset("आहे आहेत काय कसे कसा कशी मध्ये आणि किंवा कोणते कोणता केले".split())
+
+
+def language_of(text: str) -> str:
+    """The language to answer in, "" for Latin letters: those say too little."""
+    scripts = scripts_in([text])
+    if not scripts or scripts[0] == "LATIN":
+        return ""
+    if scripts[0] == "DEVANAGARI":
+        typed = {word.strip("?!.,।") for word in text.split()}
+        return "Marathi (मराठी)" if typed & _MARATHI else "Hindi (हिन्दी)"
+    return script_name(scripts[0])
+
+
 _SUMMARY = frozenset(normalize(w) for w in SUMMARY_TERMS.split())
 
 
@@ -244,6 +261,19 @@ def asks_for_summary(question: str) -> bool:
     text = squeeze(question)
     return any(term in text for term in _SUMMARY if not term.isascii()) or any(
         word in _SUMMARY for _k, word, _c in _segments(text))
+
+
+_EXPLAIN = re.compile(
+    r"\b(explain|describe|why|tell me|detail(s|ed)?|compare|difference|steps?|process|procedures?|"
+    r"polic(y|ies)|rules?|conditions?|requirements?|benefits?|features?|options?|overview|"
+    r"how(?! (many|much|long|often|old|far|big|soon|late|early)\b))\b"
+    r"|समझा|विस्तार|कैसे|क्यों|नियम|अंतर|प्रक्रिया|के बारे में"
+    r"|ବୁଝା|ବିସ୍ତାର|କିପରି|କାହିଁକି|ନିୟମ|ପାର୍ଥକ୍ୟ|ପ୍ରକ୍ରିୟା|ବିଷୟରେ", re.IGNORECASE)
+
+
+def asks_to_explain(question: str) -> bool:
+    """Whether a full explanation is wanted, and not one fact like a date or an amount."""
+    return bool(_EXPLAIN.search(question))
 
 
 def split_long_words(text: str, longest: int = 40, piece: int = 6) -> list[str]:

@@ -15,3 +15,4 @@ rag_app.log
 .pytest_cache/
 railway-target.json
 .streamlit/*.key
+meaning/

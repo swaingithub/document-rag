@@ -1,7 +1,8 @@
-"""Local lexical retrieval: chunk model, Okapi BM25 and RRF fusion."""
+"""Local search: passages, Okapi BM25, and the sentences that fit a question best."""
 
 from __future__ import annotations
 
+import re
 from array import array
 from collections import Counter, deque
 from dataclasses import dataclass
@@ -17,11 +18,11 @@ BM25_B = 0.75
 
 TOP_K = 4
 
-BM25_TOP_K = 8
+WIDE = 30  # passages looked at for a question
 
-RRF_K = 60
+PASSAGES = 12  # of those, the ones whose best sentences are used
 
-FUSED_TOP_K = 4
+LETTERS = 4_200  # at most this much for an AI to read; plan.py allows more for some questions
 
 SUMMARY_MAX_CHUNKS = 12
 
@@ -61,6 +62,11 @@ class BM25Index:
     scripts: tuple[str, ...] = ()
     k1: float = BM25_K1
     b: float = BM25_B
+    # Which passages begin a section, once a question needs it (see outline.py).
+    headings: object | None = None
+    # What the passages mean, made in the background (see meaning.py).
+    meaning: object | None = None
+    preparing: object | None = None
 
     @classmethod
     def build(cls, chunks: list[Chunk], k1: float = BM25_K1, b: float = BM25_B) -> "BM25Index":
@@ -123,6 +129,20 @@ class BM25Index:
                 result[rows] += idf * tf * (self.k1 + 1) / (tf + self.k1 * longest[rows])
         return result.astype(np.float32)
 
+    def ceiling(self, query: str) -> float:
+        """The score of a passage that has every word of the query, very often.
+
+        Compared to it, a score says how well the words match, and not only
+        that nothing else matched better.
+        """
+        total = 0.0
+        for word in words(query):
+            for term in word_terms(word):
+                number = self.vocabulary.get(term)
+                having = 0 if number is None else self.starts[number + 1] - self.starts[number]
+                total += np.log(1 + (len(self.chunks) - having + 0.5) / (having + 0.5))
+        return max(float(total) * (self.k1 + 1), 1e-6)
+
     def search(self, query: str, top_k: int = TOP_K) -> list[tuple[Chunk, float]]:
         scores = self.scores(query)
         ranked = np.argsort(-scores)[:top_k]
@@ -132,90 +152,199 @@ class BM25Index:
             if scores[i] > 0
         ]
 
-def fuse_rankings(
-    rankings: list[list[Chunk]],
-    rrf_k: int = RRF_K,
-    top_k: int = FUSED_TOP_K,
+def dense_closeness(query: np.ndarray, embeddings: np.ndarray) -> np.ndarray:
+    """How far each passage stands out by its meaning, in standard deviations."""
+    lengths = np.linalg.norm(embeddings, axis=1) * np.linalg.norm(query)
+    close = embeddings @ query / np.maximum(lengths, 1e-9)
+    return (close - close.mean()) / max(float(close.std()), 1e-6)
+
+
+_SENTENCE = re.compile(r"(?<=[.!?।])\s+(?=\S)|\n+")
+
+
+def _lines(text: str, longest: int = 350) -> list[str]:
+    """The sentences of a text. Tables and lists have none, so those are cut."""
+    lines: list[str] = []
+    for sentence in _SENTENCE.split(text):
+        while len(sentence) > longest:
+            end = sentence.rfind(" ", longest // 2, longest)
+            end = end if end > 0 else longest
+            lines.append(sentence[:end])
+            sentence = sentence[end:]
+        lines.append(sentence)
+    return [line.strip() for line in lines if line.strip()]
+
+
+# "Travel costs: ..." starts a topic; the sentences after it are about it too.
+_TOPIC = re.compile(r"[-*#•\s]*[^.:।!?]{2,50}\**:\**\s")
+
+
+def _topics(text: str, longest: int = 400) -> list[str]:
+    """The sentences of a text, with those of one topic together."""
+    parts: list[str] = []
+    open_topic = False
+    for line in _lines(text):
+        starts = bool(_TOPIC.match(line))
+        if open_topic and not starts and len(parts[-1]) + len(line) < longest:
+            parts[-1] += " " + line
+        else:
+            parts.append(line)
+            open_topic = starts
+    return parts
+
+
+def best_sentences(
+    query: str, found: list[tuple[Chunk, float]], letters: int = 700, share: float = 0.0
 ) -> list[tuple[Chunk, float]]:
-    """Reciprocal Rank Fusion over any number of ranked chunk lists."""
-    chunk_scores: dict[tuple[str, int, int], tuple[Chunk, float]] = {}
-    for ranking in rankings:
-        for rank, chunk in enumerate(ranking, start=1):
-            key = (chunk.filename, chunk.page, chunk.chunk_id)
-            rrf = 1.0 / (rrf_k + rank)
-            if key not in chunk_scores:
-                chunk_scores[key] = (chunk, rrf)
-            else:
-                _, existing = chunk_scores[key]
-                chunk_scores[key] = (chunk, existing + rrf)
-    fused = sorted(chunk_scores.values(), key=lambda x: x[1], reverse=True)
-    return fused[:top_k]
+    """Only the sentences that match best, in their own order.
 
-
-def rrf_fusion(
-    index: BM25Index,
-    standalone_query: str,
-    query_variants: list[str],
-    top_k_per_query: int = BM25_TOP_K,
-    rrf_k: int = RRF_K,
-    fused_top_k: int = FUSED_TOP_K,
-) -> list[tuple[Chunk, float]]:
-    """Run BM25 on the standalone query and each variant, fuse with RRF."""
-    queries = [standalone_query] + [v for v in query_variants if v and v != standalone_query]
-    rankings = [
-        [chunk for chunk, _score in index.search(q, top_k=top_k_per_query)]
-        for q in queries
-    ]
-    return fuse_rankings(rankings, rrf_k=rrf_k, top_k=fused_top_k)
-
-
-def dense_ranking(
-    query_embedding: np.ndarray,
-    chunk_embeddings: np.ndarray,
-    chunks: list[Chunk],
-    top_k: int = BM25_TOP_K,
-) -> list[Chunk]:
-    """Cosine-similarity ranking for hybrid retrieval (embeddings are optional)."""
-    if (
-        chunk_embeddings is None
-        or len(chunk_embeddings) != len(chunks)
-        or len(chunks) == 0
-    ):
-        return []
-    query = np.asarray(query_embedding, dtype=np.float32)
-    matrix = np.asarray(chunk_embeddings, dtype=np.float32)
-    query_norm = np.linalg.norm(query) or 1.0
-    matrix_norms = np.linalg.norm(matrix, axis=1, keepdims=True) + 1e-9
-    sims = (matrix / matrix_norms) @ (query / query_norm)
-    order = np.argsort(-sims)[:top_k]
-    return [chunks[int(i)] for i in order if sims[i] > 0]
-
-def rerank(
-    query: str,
-    candidates: list[tuple[Chunk, float]],
-    top_k: int = FUSED_TOP_K,
-) -> list[tuple[Chunk, float]]:
-    """Lexical reranker: boosts exact phrases, term coverage and title matches.
-
-    It is model-free, so it adds accuracy at negligible cost and works offline.
+    For small models: they read slowly, and get lost in long passages. With a
+    ``share``, sentences of one topic stay together, and each must match at
+    least that well compared to the best one.
     """
-    query_terms = set(words(query))
-    phrase = " ".join(squeeze(query).split())
-    if not query_terms or not candidates:
-        return candidates[:top_k]
+    if not share and sum(len(chunk.text) for chunk, _score in found) <= letters:
+        return found
+    lines = [Chunk(line, str(number), 1, place)
+             for number, (chunk, _score) in enumerate(found)
+             for place, line in enumerate((_topics if share else _lines)(chunk.text))]
+    kept: list[Chunk] = []
+    used = 0
+    ranked = BM25Index.build(lines).search(query, top_k=20)
+    for line, score in ranked:
+        if score < share * ranked[0][1]:
+            break
+        if any(line.text == other.text for other in kept):
+            continue  # passages overlap
+        if not kept or used + len(line.text) <= letters:
+            kept.append(line)
+            used += len(line.text)
+    kept.sort(key=lambda line: (int(line.filename), line.chunk_id))
+    result = []
+    for number, (chunk, score) in enumerate(found):
+        text = "\n".join(line.text for line in kept if line.filename == str(number))
+        if text:
+            result.append((Chunk(text, chunk.filename, chunk.page, chunk.chunk_id,
+                                 chunk.url, chunk.section), score))
+    return result or found
 
-    reranked: list[tuple[Chunk, float]] = []
-    for chunk, base in candidates:
+
+BY_MEANING = 5  # places kept for the best passages by meaning
+
+
+def gather(
+    index: BM25Index, queries: list[str], closeness: np.ndarray | None = None,
+    headings=None, top_k: int = PASSAGES,
+) -> list[tuple[Chunk, float]]:
+    """The passages that fit a question best, the first query being the question.
+
+    ``closeness`` says how far each passage stands out by its meaning, in
+    standard deviations. ``headings`` (see outline.py) says where the
+    sections begin and in which one each passage is.
+    """
+    queries = list(dict.fromkeys(q for q in queries if q and q.strip()))
+    if not queries or not index.chunks:
+        return []
+    total = np.zeros(len(index.chunks), dtype=np.float32)
+    for query in queries:  # each counts the same, however long it is
+        total += np.minimum(index.scores(query) / index.ceiling(query), 1) / len(queries)
+    asked = {term for query in queries for term in words(query)}
+    phrases = [" ".join(squeeze(query).split()) for query in queries]
+    for row in np.argsort(-total)[:WIDE]:
+        if total[row] <= 0:
+            break
+        chunk = index.chunks[int(row)]
         text = squeeze(chunk.text)
-        title = squeeze(f"{chunk.section} {chunk.filename}")
-        coverage = sum(1 for term in query_terms if term in text) / len(query_terms)
-        title_hits = sum(1 for term in query_terms if term in title) / len(query_terms)
-        exact = 1.0 if len(phrase) > 3 and phrase in text else 0.0
-        boost = 1 + 0.5 * coverage + 0.25 * title_hits + 1.0 * exact
-        reranked.append((chunk, base * boost))
+        section = headings.titles[row] if headings else chunk.section
+        title = squeeze(f"{section} {chunk.filename}")
+        covered = sum(term in text for term in asked) / max(1, len(asked))
+        named = sum(term in title for term in asked) / max(1, len(asked))
+        exact = any(len(phrase) > 3 and phrase in text for phrase in phrases)
+        total[row] *= 1 + 0.5 * covered + 0.25 * named + 0.5 * exact
+    for row, (title, filename) in (headings.starts if headings else {}).items():
+        if title and title <= asked:  # the question names this section: read its start
+            for near, bonus in ((row, 1.0), (row + 1, 0.5)):
+                if near < len(total) and index.chunks[near].filename == filename:
+                    total[near] += bonus * min(1.0, len(title) / 2)
+    best: list[int] = []
+    if closeness is not None:
+        total += 0.5 * np.clip(closeness / 6, 0, 1.2)
+        best = [int(row) for row in np.argsort(-closeness)[:BY_MEANING] if closeness[row] > 1]
+    rows = [int(row) for row in np.argsort(-total)[:top_k] if total[row] > 0]
+    extra = [row for row in best if row not in rows]
+    rows = rows[:max(0, top_k - len(extra))] + extra
+    top = max((float(total[row]) for row in rows), default=0.0)
+    found = []
+    for row in rows:
+        c = index.chunks[row]
+        section = headings.titles[row] if headings else c.section
+        found.append((Chunk(c.text, c.filename, c.page, c.chunk_id, c.url, section),
+                      max(float(total[row]), 0.8 * top if row in best else 0.0)))
+    return found
 
-    reranked.sort(key=lambda item: item[1], reverse=True)
-    return reranked[:top_k]
+
+def _without_footers(lines: list[tuple[int, str]], passages: int) -> list[tuple[int, str]]:
+    """What stands on every page, such as "Draft of 15 January", tells nothing."""
+    where: dict[str, set[int]] = {}
+    for place, line in lines:
+        where.setdefault(re.sub(r"[\W\d]+", " ", line).strip().lower(), set()).add(place)
+    often = {text for text, places in where.items()
+             if len(places) >= max(3, passages / 3) and len(text) < 120}
+    kept = [(place, line) for place, line in lines
+            if re.sub(r"[\W\d]+", " ", line).strip().lower() not in often]
+    return kept or lines
+
+
+def focus(
+    query: str, found: list[tuple[Chunk, float]], letters: int = LETTERS, table=None, floor: float = 0.0,
+) -> list[tuple[Chunk, float]]:
+    """The best sentences of many passages, instead of a few passages in full.
+
+    A sentence counts for its own words, for those of its neighbours and for
+    the passage it is in, so an explanation stays together. With a ``table``
+    (see meaning.py) it also counts when it says the same in other words.
+    Below the ``floor``, compared to the best sentence, nothing is sent: a
+    simple question needs little, and less text means a faster, clearer answer.
+    """
+    if sum(len(chunk.text) for chunk, _score in found) <= (letters if not floor else 400):
+        return found
+    lines = [(place, line) for place, (chunk, _score) in enumerate(found)
+             for line in _lines(chunk.text) if any(map(str.isalnum, line))]
+    lines = _without_footers(lines, len(found))
+    index = BM25Index.build([Chunk(line, "", 1) for _place, line in lines])
+    scores = np.minimum(2 * index.scores(query) / index.ceiling(query), 1)
+    if table is not None:
+        close = table.embed([line for _place, line in lines]) @ table.question(query)
+        scores = scores + 0.5 * np.clip((close - close.mean()) / max(close.std(), 1e-6) / 4, 0, 1)
+    best = max(score for _chunk, score in found)
+    value = []
+    for i, (place, _line) in enumerate(lines):
+        near = max((float(scores[n]) for n in (i - 1, i + 1)
+                    if 0 <= n < len(lines) and lines[n][0] == place), default=0.0)
+        value.append(float(scores[i]) + 0.45 * near + 0.6 * found[place][1] / best)
+    kept: set[int] = set()
+    seen: set[str] = set()
+    used = 0
+    for i in sorted(range(len(lines)), key=lambda i: -value[i]):
+        if value[i] < floor * max(value):
+            break
+        line = lines[i][1]
+        if line in seen or used + len(line) > letters:  # passages overlap
+            continue
+        seen.add(line)
+        kept.add(i)
+        used += len(line)
+    result = []
+    for place, (chunk, score) in enumerate(found):
+        text, last = "", -1
+        for i in sorted(kept):
+            if lines[i][0] == place:
+                text += ("" if not text else " " if i == last + 1 else " … ") + lines[i][1]
+                last = i
+        # A crumb such as "3." says nothing, and leads small models astray.
+        if len(text) >= 40 or (text and not result):
+            result.append((Chunk(text, chunk.filename, chunk.page, chunk.chunk_id,
+                                 chunk.url, chunk.section), score))
+    return result
 
 
 def select_summary_chunks(

@@ -13,3 +13,4 @@ rag_store*
 rag_app.log
 .pytest_cache
 .streamlit/*.key
+meaning/

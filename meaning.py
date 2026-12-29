@@ -145,6 +145,15 @@ class Vectors:
         return ((both - both.mean()) / max(float(both.std()), 1e-6)).astype(np.float32)
 
 
+def warm_up() -> None:
+    """Read the table once from start to end. Later its words are looked up in
+    thousands of places, which takes long on a server that has just started."""
+    for path in sorted(FOLDER.glob("*.npy")):
+        with path.open("rb", buffering=0) as file:
+            while file.read(1 << 20):
+                pass
+
+
 def _parts_of(text: str, size: int) -> list[str]:
     parts = [""]
     for piece in re.split(r"(?<=[.!?।])\s+|\n+", text):

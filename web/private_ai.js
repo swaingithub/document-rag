@@ -84,7 +84,7 @@ function explain(error) {
   const text = String(error?.message || error);
   if (/quota|space/i.test(text)) return "There isn't enough free space on this computer for the model.";
   if (/fetch|network|load failed|cache\.add/i.test(text)) return "The download stopped. Check your internet, then try again.";
-  if (/memory|device|buffer|adapter/i.test(text)) return "This computer's graphics chip ran out of memory. Close other tabs, or choose a smaller model under Manage.";
+  if (/memory|device|buffer|adapter|disposed/i.test(text)) return "This computer's graphics chip ran out of memory. Close other tabs, or choose a smaller model under Manage.";
   return `Private AI stopped: ${text.slice(0, 160)}`;
 }
 
@@ -273,6 +273,15 @@ async function write(job) {
   } catch (error) {
     drop();
     ai.phase = "stored";
+    // The browser takes the graphics chip away when the computer sleeps or runs
+    // short of memory. The model is then loaded again and starts over, once.
+    if (!job.done && ai.job === job && !job.again && !/context|prompt tokens/i.test(String(error?.message))) {
+      console.warn("Private AI starts again:", error);
+      Object.assign(job, { again: true, started: false, text: "" });
+      ai.draw?.();
+      setTimeout(begin, 2000); // the browser needs a moment to get the chip back
+      return;
+    }
     finish(job, explain(error));
   }
   ai.draw?.();

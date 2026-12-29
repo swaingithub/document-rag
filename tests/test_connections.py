@@ -309,5 +309,5 @@ def test_app_answers_file_questions_without_a_model(run_app):
     Handler.seen = []
     app.chat_input[0].set_value("How many pages are indexed?").run()
     assert not app.exception
-    assert "guide.txt: 1 page, 1 chunk" in last_message(run_app.store)["content"]
+    assert "guide.txt: 1 page, 1 passage" in last_message(run_app.store)["content"]
     assert Handler.seen == []

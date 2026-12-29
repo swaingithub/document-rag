@@ -193,22 +193,51 @@ def _topics(text: str, longest: int = 400) -> list[str]:
     return parts
 
 
+def without_title(chunk: Chunk) -> str:
+    """The text of a passage. The AI gets the title of its section anyway, and
+    a title that fits the question must not take the place of what it says."""
+    title = " ".join((chunk.section or "").split())
+    text = chunk.text
+    if title and text.startswith(title) and len(text) > len(title) + 20:
+        return text[len(title):].strip()
+    return text
+
+
+def _section_start(found: list[tuple[Chunk, float]]) -> int | None:
+    """Where the section of the best passage begins, if that was found too."""
+    best = max(found, key=lambda item: item[1], default=(None, 0))[0]
+    if best is None or not best.section:
+        return None
+    return next((n for n, (chunk, _score) in enumerate(found) if chunk.chunk_id == 0 and
+                 (chunk.filename, chunk.page) == (best.filename, best.page)), None)
+
+
 def best_sentences(
-    query: str, found: list[tuple[Chunk, float]], letters: int = 700, share: float = 0.0
+    query: str, found: list[tuple[Chunk, float]], letters: int = 700, share: float = 0.0,
+    opening: int = 0,
 ) -> list[tuple[Chunk, float]]:
     """Only the sentences that match best, in their own order.
 
     For small models: they read slowly, and get lost in long passages. With a
     ``share``, sentences of one topic stay together, and each must match at
-    least that well compared to the best one.
+    least that well compared to the best one. The ``opening`` is how much of the
+    beginning of the best passage is always kept when it has a title: a section
+    says there what it is about, often without the words of the question.
     """
     if not share and sum(len(chunk.text) for chunk, _score in found) <= letters:
         return found
     lines = [Chunk(line, str(number), 1, place)
              for number, (chunk, _score) in enumerate(found)
-             for place, line in enumerate((_topics if share else _lines)(chunk.text))]
+             for place, line in enumerate((_topics if share else _lines)(without_title(chunk)))]
     kept: list[Chunk] = []
     used = 0
+    first = _section_start(found) if opening else None
+    for line in lines if first is not None else []:
+        if line.filename == str(first) and used + len(line.text) <= opening:
+            kept.append(line)
+            used += len(line.text)
+        elif line.filename == str(first):
+            break
     ranked = BM25Index.build(lines).search(query, top_k=20)
     for line, score in ranked:
         if score < share * ranked[0][1]:
@@ -308,7 +337,7 @@ def focus(
     if sum(len(chunk.text) for chunk, _score in found) <= (letters if not floor else 400):
         return found
     lines = [(place, line) for place, (chunk, _score) in enumerate(found)
-             for line in _lines(chunk.text) if any(map(str.isalnum, line))]
+             for line in _lines(without_title(chunk)) if any(map(str.isalnum, line))]
     lines = _without_footers(lines, len(found))
     index = BM25Index.build([Chunk(line, "", 1) for _place, line in lines])
     scores = np.minimum(2 * index.scores(query) / index.ceiling(query), 1)

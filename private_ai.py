@@ -78,13 +78,24 @@ _DETAILED = f"""{_RULES}
 - First write one sentence with the main point.
 - If the CONTEXT says more that belongs to the QUESTION, add a short list. Each line starts with "- " and gives one rule, amount, date, exception or step. Keep the words and numbers of the CONTEXT.
 - Add no advice, reasons or conclusions of your own. Leave out what is about something else. Say each thing once."""
+_EXPLAIN = f"""{_RULES}
+- First write two or three full sentences that say what it is.
+- Then write five to eight lines that start with "- ". Each line gives one more point of the CONTEXT about it, in one or two full sentences: how it works, reasons, conditions, exceptions, what to use instead.
+- Stay close to the words of the CONTEXT. Add nothing that you know from elsewhere, no advice and no conclusions. Say each thing once."""
 _SUMMARY = """Summarize the CONTEXT for the QUESTION. Use only the CONTEXT. Do not name the sources.
 First write one sentence that says what it is about. Then write four to eight bullet points, each starting with a **bold** topic and explaining it in one or two sentences."""
 _SHORT_SUMMARY = """Summarize the CONTEXT for the QUESTION in three to six short bullet points.
 Use only the CONTEXT. Do not name the sources."""
 SAME = 0.35  # how close two words are that mean about the same
 RELATED = 0.3  # a long answer uses all it gets, so weaker matches are left out
-SENTENCES = {True: 1_200, False: 1_400}  # letters sent for a detailed and for a short answer
+SENTENCES = {True: 1_400, False: 1_400}  # letters sent for a detailed and for a short answer
+EXPLAINED = 3_600  # letters for an explanation, which needs more to say more
+ENOUGH_TO_EXPLAIN = 400  # letters; with less text, the answer has fewer points
+GROUNDED = 0.7  # this share of the words of each sentence must be in the passages
+A_BOOK = 30  # passages
+ABOUT = 0.82  # how close a point must be to the question and the first sentence, in mixed texts
+OPENING = 1_200  # of these, for the beginning of the passage that fits best
+ALIKE = 0.75  # how close two words are that say the same: "use" and "using", not India and Nepal
 
 
 def _cut(text: str, size: int) -> str:
@@ -99,6 +110,9 @@ def prepare(question: str, search: str, found: list[tuple[Chunk, float]], chunks
     # Asked for one date or amount, this small model fills a long answer with other facts.
     detailed = detailed and (
         summary or (form != "fact" if form else asks_to_explain(question)))
+    # Translating is hard enough: in a long answer it would make things up.
+    explain = False
+    detailed = detailed and (summary or not _translated(question, [c for c, _s in found[:8]]))
     size = SUMMARY_BYTES // max(1, len(found))
     if summary and sum(len(c.text.encode()) for c, _s in found) <= SUMMARY_BYTES:
         passages = found
@@ -106,11 +120,17 @@ def prepare(question: str, search: str, found: list[tuple[Chunk, float]], chunks
         passages = [(Chunk(_cut(c.text, size), c.filename, c.page, c.chunk_id), s)
                     for c, s in found]
     else:
-        passages = best_sentences(search, found[:8], SENTENCES[True], RELATED) if detailed else []
+        explain = form == "explain" and _focused(found, chunks)
+        passages = best_sentences(
+            search, found[:8], EXPLAINED if explain else SENTENCES[True],
+            RELATED, OPENING if explain else 0) if detailed else []
         if not passages or unmentioned(question, [chunk for chunk, _score in passages]):
             # Also what is said in other words, which has no word of the question.
             passages = focus(search, found, SENTENCES[False], meaning.table())
         passages.sort(key=lambda item: (item[0].filename, item[0].page, item[0].chunk_id))
+    # Asked for more than there is, it fills the answer with what it knows from elsewhere.
+    long = detailed and not summary and explain and (
+        sum(len(chunk.text) for chunk, _score in passages) > ENOUGH_TO_EXPLAIN)
     messages = build_messages(
         question[:LONGEST_QUESTION], passages, [c for c, _s in passages],
         standalone=search[:LONGEST_QUESTION],  # says what a follow-up is about
@@ -120,7 +140,7 @@ def prepare(question: str, search: str, found: list[tuple[Chunk, float]], chunks
         "Add nothing of your own. Say each thing once."
         if detailed and form in ("steps", "list", "compare", "overview") else
         (_SUMMARY if detailed else _SHORT_SUMMARY) if summary else
-        (_DETAILED if detailed else _SHORT))
+        (_EXPLAIN if long else _DETAILED) if detailed else _SHORT)
     passages = [chunk for chunk, _score in passages]
     missing = [] if summary else unmentioned(question, passages)
     if detailed and len(missing) * 2 <= len(asked_about(question)):
@@ -131,10 +151,31 @@ def prepare(question: str, search: str, found: list[tuple[Chunk, float]], chunks
             "the same in other words.")
     language = language_of(question)
     if language:
+        if passages and _translated(question, passages):
+            messages[1]["content"] += (
+                "\nThe CONTEXT is in another language than the QUESTION. That is no reason to say "
+                "that it has no answer: translate what it says.")
         messages[1]["content"] += f"\nReply in {language}."
     return {"id": secrets.token_hex(8), "messages": messages, "summary": summary, "long": detailed,
-            "facts": facts,
+            "facts": facts, "explained": long, "mixed": detailed and form == "explain" and not explain,
             "passages": passages, "question": question, "missing": missing}
+
+
+def _focused(found: list[tuple[Chunk, float]], chunks: list[Chunk]) -> bool:
+    """Whether the best passage is about one subject: a section of a web page, or
+    a page of a book. In a short policy, one page has many rules side by side."""
+    best = max(found, key=lambda item: item[1], default=(None, 0))[0]
+    return best is not None and (bool(best.section) or sum(
+        chunk.filename == best.filename for chunk in chunks) >= A_BOOK)
+
+
+def _translated(text: str, passages: list[Chunk]) -> bool:
+    """Whether a text is in another script than the passages. A few names in
+    theirs don't change that, as in "eval() खतरनाक क्यों है?"."""
+    written = set(scripts_in([c.text for c in passages]))
+    typed = [word for word in text.split() if scripts_in([word])]
+    other = sum(not set(scripts_in([word])) <= written for word in typed)
+    return bool(written) and other > 0 and other * 2 >= len(typed)
 
 
 # They ask; they aren't what is asked about.
@@ -163,9 +204,11 @@ def unmentioned(question: str, passages: list[Chunk]) -> list[str]:
     if not set(scripts_in([question])) & set(scripts_in([c.text for c in passages])):
         return []  # another language: its words can't be there
     index = BM25Index.build([Chunk(f"{c.section} {c.text}", "", 1) for c in passages])
+    written = set(scripts_in([c.text for c in passages]))
     missing = [
         typed.strip(".,;:!?\"'()[]।") for typed in asked_about(question)
-        if any(word not in _ASKING and not index.knows(word) for word in words(typed))
+        if set(scripts_in([typed])) <= written  # a Hindi word can't be in an English text
+        and any(word not in _ASKING and not index.knows(word) for word in words(typed))
     ]
     missing = list(dict.fromkeys(missing))
     table = meaning.table()
@@ -182,7 +225,17 @@ _FILLER = re.compile(r"\W*the (provided )?(document|context|text)s? (does|do) no
 
 
 _INTRO = re.compile(r"^(- )?(according to the (provided )?(context|documents?)|the (provided )?"
-                    r"(context|documents?)( explicitly)? states? that),?\s+(?P<start>\w)", re.IGNORECASE)
+                    r"(context|documents?)( explicitly)? states? that),?\s+(?P<start>[`*\"'(]*\w)", re.IGNORECASE)
+
+
+def _new(found: set[str], known: set[str]) -> set[str]:
+    """The words of a line that say something new."""
+    new, table = found - known, meaning.table()
+    if table is None or not known or not 0 < len(new) <= 3:
+        return new
+    old = table.embed(sorted(known))
+    return {word for word in new if any(map(str.isdigit, word))
+            or float((old @ table.embed([word])[0]).max()) < ALIKE}
 
 
 def without_repeats(text: str, question: str = "") -> str:
@@ -193,7 +246,7 @@ def without_repeats(text: str, question: str = "") -> str:
     for line in text.split("\n"):
         found = set(words(line))
         if line.strip() and (
-            not found or found <= asked or len(found - known) <= len(found) * 0.15
+            not found or found <= asked or len(_new(found, known)) <= len(found) * 0.15
             or (known and _FILLER.match(line))
         ):
             continue
@@ -224,7 +277,7 @@ def made_up_numbers(text: str, job: dict) -> list[str]:
 def _in_source(line: str, job: dict) -> bool:
     """Whether a line of a list names a part that the source really has."""
     text = " ".join(chunk.text for chunk in job["passages"])
-    if not set(scripts_in([line])) & set(scripts_in([text])):
+    if _translated(line, job["passages"]):
         return True  # translated: the words can't be compared
     found = set(words(re.sub(r"^\W*\d+[.)]", "", line)))
     return len(found & set(words(text))) >= 0.7 * len(found)
@@ -277,7 +330,7 @@ def supported(text: str, job: dict) -> bool:
     those of the question, and neither has an answer that was made up.
     """
     source = " ".join(f"{chunk.section} {chunk.text}" for chunk in job["passages"])
-    if not set(scripts_in([text])) & set(scripts_in([source])):
+    if _translated(text, job["passages"]):
         return True  # translated: the words can't be compared
     if (_numbers(text) - _numbers(job["question"])) & _numbers(source):
         return True
@@ -285,18 +338,91 @@ def supported(text: str, job: dict) -> bool:
     return len(new) < 3 or len(new & set(words(source))) >= len(new) / 4
 
 
+def only_grounded(text: str, job: dict) -> str:
+    """Leave out sentences with too much that the passages don't say.
+
+    In a long answer a small AI adds things from its memory, and many are wrong.
+    """
+    known = {word for chunk in job["passages"] for word in words(f"{chunk.section} {chunk.text}")}
+    known |= set(words(job["question"]))
+    table = meaning.table()
+    vectors = table.embed(sorted(known)) if table and known else None
+
+    def fits(sentence: str) -> bool:
+        said = set(words(sentence))
+        new = sorted(said - known)
+        if vectors is not None and new:
+            close = (table.embed(new) @ vectors.T).max(axis=1)
+            new = [word for word, best in zip(new, close) if best < ALIKE]
+        return len(said) - len(new) >= GROUNDED * len(said)
+
+    lines = []
+    for line in text.split("\n"):
+        kept = [part for part in re.split(r"(?<=[.!?।])\s+(?=\S)", line) if fits(part)]
+        if kept or not line.strip():
+            lines.append(" ".join(kept))
+    return "\n".join(lines).strip()
+
+
+def only_about(text: str, job: dict) -> str:
+    """Leave out points about something else, which a small AI takes from the
+    same page to make its list longer.
+
+    The line of the source is judged, not the point: "The company policy says"
+    before each point would make all of them look alike.
+    """
+    table = meaning.table()
+    first, *points = text.split("\n")
+    if table is None or not points:
+        return text
+    source = [line for chunk in job["passages"]
+              for line in re.split(r"(?<=[.!?।])\s+(?=\S)|\n+", chunk.text) if words(line)]
+    asked = {word for word in words(job["question"]) if word not in _ASKING}
+
+    def line_of(part: str) -> str:
+        said = set(words(part))
+        best = max(source, key=lambda line: len(said & set(words(line))), default="")
+        return best if len(said & set(words(best))) * 3 >= len(said) else part
+
+    # The first sentence too: a paragraph can end with something else.
+    sentences = re.split(r"(?<=[.!?।])\s+(?=\S)", first)
+    # Without "policy" and "rules", which fit the title of the document everywhere.
+    subject = " ".join(typed for typed in job["question"].split() if asked & set(words(typed)))
+    wanted = table.question(subject or job["question"]) + table.embed([line_of(sentences[0])])[0]
+
+    def fits(part: str) -> bool:
+        if not words(part):
+            return True
+        line = line_of(part)
+        # "Sick leave: ..." for "the leave rules", "Expenses are ..." for "expenses"
+        label = re.match(r"[^:.]{2,50}(?=:\s)|(\S+\s+){1,2}", line)
+        return (bool(label and asked & set(words(label[0])))
+                or float(table.embed([line])[0] @ wanted) >= ABOUT)
+
+    first = " ".join([sentences[0], *filter(fits, sentences[1:])])
+    return "\n".join([first, *filter(fits, points)]).strip()
+
+
 def finish(job: dict, text: str) -> str:
     """The model's words as an answer, with the source the app found itself."""
     text = re.sub(r"^\s*<think>.*?(</think>|$)", "", text[:LONGEST_ANSWER], flags=re.DOTALL)
     text = CITATION_RE.sub("", text).strip()
+    # Lines that are copied from how the passages were given to it.
+    text = re.sub(r"^\W*(Section|Parts|Read on): .*\n+", "", text, flags=re.MULTILINE)
     if re.search(r"(\S{2,})(\s+\1){5}", text):
         return FALLBACK_ANSWER  # it got stuck on one word
     text = _INTRO.sub(lambda found: (found[1] or "") + found["start"].upper(), text)
     first, *others = text.split("\n")
     text = "\n".join([first, *(line for line in others if not made_up_numbers(line, job))])
+    if job["long"] and not job["summary"] and not _translated(text, job["passages"]):
+        if job["explained"]:
+            text = only_grounded(text, job)
+        if job["mixed"]:
+            text = only_about(text, job)
     if job["long"] and not job["facts"] and text.startswith("- "):  # its first line is the answer, not part of a list
         text = text[2:].replace("\n- ", "\n\n- ", 1)
-    if FALLBACK_ANSWER.rstrip(".").lower() in text.lower() or not supported(text, job):
+    if (FALLBACK_ANSWER.rstrip(".").lower() in text.lower() or not supported(text, job)
+            or job["missing"] and _translated(text, job["passages"])):  # "not there", in Hindi
         text = ""
     if not text:
         near = closest(job)

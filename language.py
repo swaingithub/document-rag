@@ -245,6 +245,11 @@ _MARATHI = frozenset("आहे आहेत काय कसे कसा क�
 def language_of(text: str) -> str:
     """The language to answer in, "" for Latin letters: those say too little."""
     scripts = scripts_in([text])
+    typed = [script[0] for word in text.split() if (script := scripts_in([word]))]
+    if scripts and scripts[0] == "LATIN" and typed[-1] != "LATIN" and (
+            sum(script != "LATIN" for script in typed) >= 2):
+        # "garbage collection क्या है?": English terms in a sentence that isn't English.
+        scripts = (typed[-1],)
     if not scripts or scripts[0] == "LATIN":
         return ""
     if scripts[0] == "DEVANAGARI":

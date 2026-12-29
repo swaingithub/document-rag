@@ -639,12 +639,24 @@ def page_problems(errors: list[tuple[str, str]], found: bool) -> list[str]:
     return messages
 
 
-def source_label(url: str, title: str) -> str:
+def source_label(url: str, title: str, taken: dict[str, str] | None = None) -> str:
+    """What a web page is called here. ``taken`` ({name: address}) keeps two
+    pages with the same title apart: files with one name would become one."""
+    longest = 60
     title = re.sub(r"\s+", " ", title).strip()
-    if title and len(title) <= 60:
-        return title
+    while len(title) > longest and re.search(r"\s[-|–—·]\s", title):
+        title = re.split(r"\s[-|–—·]\s(?!.*\s[-|–—·]\s)", title)[0]  # "Page - Part - Site"
     parsed = urlparse(url)
-    return f"{parsed.netloc}{parsed.path.rstrip('/') or '/'}"[:60]
+    label = (title if len(title) <= longest else title[:longest - 2].rsplit(" ", 1)[0] + " …"
+             ) or f"{parsed.netloc}{parsed.path.rstrip('/') or '/'}"[-longest:]
+    if taken is None:
+        return label
+    ending = parsed.path.rstrip("/").rsplit("/", 1)[-1][-30:]
+    name, number = label, 1
+    while taken.setdefault(name, url) != url:
+        name = f"{label} ({ending})" if number == 1 and ending else f"{label} ({number})"
+        number += 1
+    return name
 
 
 def page_limit(visit: sharing.Visit) -> int | None:
@@ -738,6 +750,7 @@ class Site:
     mapped: set[str] = field(default_factory=set)  # sites whose own list of pages was found
     tried: set[str] = field(default_factory=set)  # page_keys that have nothing to add
     opened: set[str] = field(default_factory=set)  # page_keys whose links are known
+    names: dict[str, str] = field(default_factory=dict)  # what pages are called: address
 
     def add(self, url: str) -> bool:
         key = page_key(url)
@@ -886,8 +899,8 @@ def read_pages(
             parser = DocsHTMLParser()
             parser.feed(data.decode(charset, errors="replace"))
             parser.close()
-            label = source_label(final_url, parser.title)
             final_url = clean_url(final_url)
+            label = source_label(final_url, parser.title, site.names)
 
             for section_idx, (heading, body) in enumerate(parser.sections, start=1):
                 # A headline says something by itself; "Follow us" and "More" don't.
@@ -2425,36 +2438,47 @@ def _render_workspace(visit: sharing.Visit) -> None:
                 file_info: dict[str, dict] = {}
                 for c in docs.chunks:
                     if c.filename not in file_info:
-                        file_info[c.filename] = {"max_page": c.page, "chunks": 0}
+                        file_info[c.filename] = {"max_page": c.page, "chunks": 0, "web": bool(c.url)
+                                                 and "drive.google" not in c.url}
                     file_info[c.filename]["max_page"] = max(file_info[c.filename]["max_page"], c.page)
                     file_info[c.filename]["chunks"] += 1
+                def counted(number: int, thing: str) -> str:
+                    return f"{number:,} {thing}{'' if number == 1 else 's'}"
+
+                # A web page is one page, however many parts it was read in.
+                pages = sum(1 if info["web"] else info["max_page"] for info in file_info.values())
                 inventory_lines = [
-                    f"- {name}: {info['max_page']} page{'' if info['max_page'] == 1 else 's'}, "
-                    f"{info['chunks']} chunk{'' if info['chunks'] == 1 else 's'}"
+                    f"- {name}: " + ("web page" if info["web"]
+                                     else counted(info["max_page"], "page"))
+                    + f", {counted(info['chunks'], 'passage')}"
                     for name, info in file_info.items()
                 ]
                 results_ui = [
-                    (Chunk(text=f"{info['chunks']} chunks · up to Page {info['max_page']}", filename=name, page=info["max_page"], chunk_id=0), 1.0)
+                    (Chunk(text=f"{info['chunks']} passages", filename=name, page=info["max_page"], chunk_id=0), 1.0)
                     for name, info in sorted(file_info.items())
                 ]
                 latency_ms = (time.time() - t0) * 1000
                 # Known facts: answer instantly instead of asking a model.
                 answer = (
-                    f"**{len(file_info)} source{'' if len(file_info) == 1 else 's'}** "
-                    f"indexed, in {len(docs.chunks)} chunks:\n\n" + "\n".join(inventory_lines)
+                    f"**{counted(pages, 'page')}** in {counted(len(file_info), 'source')}, read as "
+                    f"{counted(len(docs.chunks), 'passage')}:\n\n" + "\n".join(inventory_lines)
                 )
                 retrieved = results_ui
                 set_activity("Reading file inventory", f"{len(file_info)} file(s) · {len(docs.chunks)} chunks · {latency_ms:.0f} ms")
 
             elif intent == "summary":
                 # Its chapters or headlines say more about a source than a few of its pages.
-                parts = outline.structures(docs.chunks, {
+                about = outline.named(
+                    standalone_query, private_ai.asked_about(standalone_query), docs.chunks)
+                parts = outline.structures(about, {
                     name: sharing.day(at) for name, at in storage.files_added(space.id).items()})
+                if not parts and len(about) < len(docs.chunks):
+                    parts = outline.headings(about, docs.chunks)
                 known = {source.filename for source in parts}
                 summary_chunks = [
                     # The small AI in a browser reads slowly.
                     *(outline.as_passages(parts, 3_500) if here else outline.as_passages(parts)),
-                    *select_summary_chunks([c for c in docs.chunks if c.filename not in known],
+                    *select_summary_chunks([c for c in about if c.filename not in known],
                                            4 if parts else 12)]
                 if parts and not has_key and not here:
                     answer = outline.as_answer(parts)

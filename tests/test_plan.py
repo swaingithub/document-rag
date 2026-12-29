@@ -55,3 +55,23 @@ def test_the_subject_of_a_question(reader):
     assert reader.subjects("What is the news about Delhi?") == ["Delhi"]
     assert "sick" in reader.subjects("How many days of sick leave do I get?")
     assert reader.subjects("what is new") == []
+
+
+def test_trained_once_and_kept(reader, monkeypatch, tmp_path):
+    for file in TABLE.glob("*.npy"):
+        (tmp_path / file.name).symlink_to(file)
+    monkeypatch.setattr(meaning, "FOLDER", tmp_path)
+    monkeypatch.setattr(meaning, "table", lambda: reader.table)
+    assert plan._kept() is None
+    plan.keep()
+    meaning.warm_up()
+    monkeypatch.setattr(plan.Reader, "_train", lambda *_: pytest.fail("trained again"))
+    again = plan.Reader(reader.table)
+    for question in ("What is a vector space?", "How do I apply for leave?", "What is new?"):
+        assert again.form(question) == reader.form(question)
+    changed = tmp_path / "forms.json"
+    changed.write_text(plan.EXAMPLES.read_text() + " ")
+    monkeypatch.setattr(plan, "EXAMPLES", changed)
+    assert plan._kept() is None  # other examples: it has to learn again
+    (tmp_path / plan.TRAINED).write_bytes(b"broken")
+    assert plan._kept() is None

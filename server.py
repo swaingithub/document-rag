@@ -9,6 +9,8 @@ the visitor's browser. So does using the app without an account: the browser
 keeps the documents, and this file passes them on.
 """
 
+import threading
+import time
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -19,9 +21,12 @@ from starlette.routing import Route
 from streamlit.starlette import App
 
 import here
+import meaning
+import plan
 import private_ai
 import staying
 import storage
+from telemetry import get_logger
 
 
 async def session(request: Request) -> Response:
@@ -114,6 +119,15 @@ async def here_open(request: Request) -> Response:
     return JSONResponse(answer, headers={"Cache-Control": "no-store"})
 
 
+def get_ready() -> None:
+    """Before the first question, not while someone waits for its answer."""
+    began = time.monotonic()
+    meaning.warm_up()
+    plan.reader()
+    get_logger().info("search ready after %.1f s", time.monotonic() - began)
+
+
+threading.Thread(target=get_ready, daemon=True).start()
 staying.available = private_ai.available = here.available = True
 app = App(Path(__file__).parent / "app.py", routes=[
     Route("/session", session, methods=["POST"]),

@@ -16,6 +16,7 @@ RUN python meaning.py
 
 COPY *.py forms.json ./
 COPY web ./web
+RUN python plan.py
 COPY .streamlit/config.toml ./.streamlit/config.toml
 
 # Run without root rights. Workspaces are saved in rag_stores: attach storage

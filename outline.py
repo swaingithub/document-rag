@@ -167,8 +167,67 @@ def headlines(chunks: list[Chunk]) -> list[Page]:
         if len(text) > 260:
             text = text[:260].rsplit(" ", 1)[0] + " …"
         pages.setdefault(chunk.url, {}).setdefault(title.lower(), Headline(title, text, chunk))
+    # A page with stories has little else; a manual has some long titles too.
+    titles: dict[str, set[str]] = {}
+    for chunk in chunks:
+        if chunk.url:
+            titles.setdefault(chunk.url, set()).add(" ".join(chunk.section.split()).lower())
     return [Page(next(iter(items.values())).chunk.filename, list(items.values()))
-            for items in pages.values() if len(items) >= 5]
+            for url, items in pages.items() if len(items) >= max(5, len(titles[url]) / 2)]
+
+
+def named(question: str, subjects: list[str], chunks: list[Chunk]) -> list[Chunk]:
+    """The documents a question names, such as "the JavaScript Guide", or all of them."""
+    names = {chunk.filename for chunk in chunks}
+    whole = {name: set(words(re.sub(r"\.\w{2,5}$", "", name))) for name in names}
+    # What a page is called, without its site: "Guide - Manual | Site".
+    own = {name: set(words(re.split(r"\s[-|–—·]\s|\.\w{2,5}$", name)[0])) for name in names}
+    asked = set(words(question))
+    about = {term for word in subjects for term in words(word)}
+    longest = max((len(own[name]) for name in names if own[name] and own[name] <= asked), default=0)
+    for hits, says in (
+        ([n for n in names if own[n] <= asked and len(own[n]) == longest > 0], None),
+        ([n for n in names if about <= whole[n]] if about else [], about),
+    ):
+        says = says or (own[hits[0]] if hits else set())
+        # A word that is in many names doesn't choose one of them.
+        if hits and sum(says <= whole[name] for name in names) <= max(3, len(names) / 4):
+            return [chunk for chunk in chunks if chunk.filename in hits]
+    return chunks
+
+
+def headings(chunks: list[Chunk], everywhere: list[Chunk]) -> list[Structure]:
+    """The sections of web pages. Those that many pages of a site have, such as
+    "See also", say nothing about one of them."""
+    pages: dict[str, set[str]] = {}
+    for chunk in everywhere:
+        if chunk.url and chunk.section:
+            pages.setdefault(" ".join(chunk.section.split()), set()).add(chunk.url)
+    found: dict[str, dict[str, Chunk]] = {}
+    for chunk in chunks:
+        title = " ".join(chunk.section.split())
+        if chunk.url and title and len(pages[title]) < 3 and not chunk.filename.startswith(title):
+            found.setdefault(chunk.filename, {}).setdefault(title, chunk)
+    result = []
+    for name, parts in found.items():
+        if len(parts) >= 3:
+            says = [(title, _shortened(_after(title, chunk.text))) for title, chunk in parts.items()]
+            result.append(Structure(name, next(iter(parts.values())).page,
+                                    f"{len(parts)} sections", says))
+    return result
+
+
+def _after(title: str, text: str) -> str:
+    """The text without its title, which web pages often have twice at the start."""
+    text = " ".join(text.split())
+    while 0 <= (at := text.find(title)) < 30 and len(text) > at + len(title) + 10:
+        text = text[at + len(title):].strip()
+    return text
+
+
+def _shortened(text: str, longest: int = 160) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= longest else text[:longest].rsplit(" ", 1)[0] + " …"
 
 
 @dataclass

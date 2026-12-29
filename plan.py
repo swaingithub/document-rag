@@ -8,10 +8,12 @@ it also understands wordings and languages that are in no example.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import re
 import threading
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +24,7 @@ from language import words
 
 FORMS = ("fact", "explain", "steps", "list", "compare", "overview")
 EXAMPLES = Path(__file__).with_name("forms.json")
+TRAINED = "question-reader.npz"  # next to the word table
 
 
 @dataclass(frozen=True)
@@ -72,10 +75,20 @@ HOW = {
 
 
 class Reader:
-    """A small model that tells the forms apart, trained on the examples in a second."""
+    """A small model that tells the forms apart, trained on the examples in a second.
+
+    ``python plan.py`` keeps the result, for servers that start often.
+    """
 
     def __init__(self, table: meaning.Table) -> None:
         self.table = table
+        kept = _kept()
+        if kept:
+            self.common, self.weights = kept
+        else:
+            self._train(table)
+
+    def _train(self, table: meaning.Table) -> None:
         examples = json.loads(EXAMPLES.read_text())
         pairs = [(text, form) for form in FORMS for text in examples[form]]
         pick = random.Random(3)
@@ -158,6 +171,29 @@ _lock = threading.Lock()
 _readers: dict[int, Reader] = {}
 
 
+def _mark() -> str:
+    """Changes with the examples, this file and the word table."""
+    table = (meaning.FOLDER / "vectors.npy").stat().st_size
+    return hashlib.sha256(EXAMPLES.read_bytes() + Path(__file__).read_bytes()
+                          + str(table).encode()).hexdigest()
+
+
+def _kept() -> tuple[float, np.ndarray] | None:
+    """What an earlier training found, if it still fits."""
+    try:
+        with np.load(meaning.FOLDER / TRAINED) as kept:
+            return (float(kept["common"]), kept["weights"]) if kept["mark"] == _mark() else None
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        return None
+
+
+def keep() -> None:
+    """Train once and keep the result next to the word table."""
+    (meaning.FOLDER / TRAINED).unlink(missing_ok=True)
+    trained = Reader(meaning.table())
+    np.savez(meaning.FOLDER / TRAINED, common=trained.common, weights=trained.weights, mark=_mark())
+
+
 def reader() -> Reader | None:
     """None without the word table: then a question is read by simple rules."""
     table = meaning.table()
@@ -174,3 +210,8 @@ def form_of(question: str, index=None) -> str:
     """One of FORMS, or "" when the app can't tell."""
     known = reader()
     return known.form(question, index) if known and question.strip() else ""
+
+
+if __name__ == "__main__":
+    keep()
+    print("The question reader is ready")

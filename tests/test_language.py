@@ -219,3 +219,11 @@ def test_index_stays_small():
     index = BM25Index.build([Chunk(" ".join(HINDI) * 5, "f", n) for n in range(50)])
     assert index.rows.nbytes + index.counts.nbytes < 200_000
     assert json.dumps(index.scripts)
+
+
+def test_the_language_of_a_question_with_english_terms():
+    from language import language_of
+    for question in ("garbage collection क्या है?", "Node.js क्या है", "iPhone की कीमत क्या है?"):
+        assert language_of(question).startswith("Hindi"), question
+    for question in ("What does नमस्ते mean?", "Explain धारा 370 in simple words", "What is नमस्ते?", ""):
+        assert language_of(question) == "", question

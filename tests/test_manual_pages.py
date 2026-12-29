@@ -150,3 +150,33 @@ def test_a_book_is_about_one_subject_on_each_page():
     assert private_ai._focused([(book[3], 1.0)], book)
     assert not private_ai._focused([(book[3], 1.0)], book[:10])
     assert not private_ai._focused([], book)
+
+
+def test_points_are_judged_by_the_line_they_are_from(table):
+    rules = Chunk(
+        "Annual leave: every permanent employee receives 24 days of paid leave per calendar year.\n"
+        "Sick leave: an absence caused by illness needs a certificate from a physician after the "
+        "third day.\nFire: when the alarm sounds, leave the building by the stairs.\n"
+        "Expenses are submitted within 15 days through the finance portal.\n"
+        "The probationary period lasts six months for all new hires.", "policy.txt", 1)
+    job = {"question": "Explain the leave rules", "passages": [rules]}
+    text = private_ai.only_about(
+        "The company policy states that every permanent employee receives 24 days of paid leave "
+        "per calendar year.\n\n"
+        "- The company policy requires a physician certificate for absences caused by illness "
+        "after the third day.\n"
+        "- The company policy mandates leaving the building by the stairs when the alarm sounds.\n"
+        "- The company policy requires submitting expenses within 15 days through the finance "
+        "portal.\n"
+        "- The company policy specifies that the probationary period lasts six months for all new "
+        "hires.", job)
+    assert "24 days" in text and "physician certificate" in text
+    assert not any(word in text for word in ("stairs", "expenses", "probationary"))
+    expenses = Chunk(
+        "Expenses: meals are reimbursed up to 60 USD per day.\nExpenses are submitted within 15 "
+        "days through the finance portal.\nDress code is business casual.", "policy.txt", 1)
+    text = private_ai.only_about(
+        "Meals are reimbursed up to 60 USD per day.\n- Submit them within 15 days through the "
+        "finance portal.\n- The dress code is business casual.",
+        {"question": "Explain how expenses are handled", "passages": [expenses]})
+    assert "portal" in text and "dress" not in text

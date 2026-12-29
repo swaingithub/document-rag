@@ -366,17 +366,38 @@ def only_grounded(text: str, job: dict) -> str:
 
 def only_about(text: str, job: dict) -> str:
     """Leave out points about something else, which a small AI takes from the
-    same page to make its list longer."""
+    same page to make its list longer.
+
+    The line of the source is judged, not the point: "The company policy says"
+    before each point would make all of them look alike.
+    """
     table = meaning.table()
     first, *points = text.split("\n")
     if table is None or not points:
         return text
+    source = [line for chunk in job["passages"]
+              for line in re.split(r"(?<=[.!?।])\s+(?=\S)|\n+", chunk.text) if words(line)]
+    asked = {word for word in words(job["question"]) if word not in _ASKING}
+
+    def line_of(part: str) -> str:
+        said = set(words(part))
+        best = max(source, key=lambda line: len(said & set(words(line))), default="")
+        return best if len(said & set(words(best))) * 3 >= len(said) else part
+
     # The first sentence too: a paragraph can end with something else.
     sentences = re.split(r"(?<=[.!?।])\s+(?=\S)", first)
-    wanted = table.question(job["question"]) + table.embed(sentences[:1])[0]
+    # Without "policy" and "rules", which fit the title of the document everywhere.
+    subject = " ".join(typed for typed in job["question"].split() if asked & set(words(typed)))
+    wanted = table.question(subject or job["question"]) + table.embed([line_of(sentences[0])])[0]
 
     def fits(part: str) -> bool:
-        return not words(part) or float(table.embed([part])[0] @ wanted) >= ABOUT
+        if not words(part):
+            return True
+        line = line_of(part)
+        # "Sick leave: ..." for "the leave rules", "Expenses are ..." for "expenses"
+        label = re.match(r"[^:.]{2,50}(?=:\s)|(\S+\s+){1,2}", line)
+        return (bool(label and asked & set(words(label[0])))
+                or float(table.embed([line])[0] @ wanted) >= ABOUT)
 
     first = " ".join([sentences[0], *filter(fits, sentences[1:])])
     return "\n".join([first, *filter(fits, points)]).strip()

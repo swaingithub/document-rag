@@ -325,6 +325,7 @@ def _without_footers(lines: list[tuple[int, str]], passages: int) -> list[tuple[
 
 def focus(
     query: str, found: list[tuple[Chunk, float]], letters: int = LETTERS, table=None, floor: float = 0.0,
+    least: int = 0, between: str = " ",
 ) -> list[tuple[Chunk, float]]:
     """The best sentences of many passages, instead of a few passages in full.
 
@@ -333,9 +334,14 @@ def focus(
     (see meaning.py) it also counts when it says the same in other words.
     Below the ``floor``, compared to the best sentence, nothing is sent: a
     simple question needs little, and less text means a faster, clearer answer.
+    But ``least`` letters are filled first, as the best sentence can be wrong.
+    ``between`` stands between two sentences: a small model mixes up the rules
+    of a list less when each is on its own line.
     """
     if sum(len(chunk.text) for chunk, _score in found) <= (letters if not floor else 400):
-        return found
+        return found if between == " " else [
+            (Chunk(between.join(_lines(chunk.text)), chunk.filename, chunk.page, chunk.chunk_id,
+                   chunk.url, chunk.section), score) for chunk, score in found]
     lines = [(place, line) for place, (chunk, _score) in enumerate(found)
              for line in _lines(without_title(chunk)) if any(map(str.isalnum, line))]
     lines = _without_footers(lines, len(found))
@@ -354,7 +360,7 @@ def focus(
     seen: set[str] = set()
     used = 0
     for i in sorted(range(len(lines)), key=lambda i: -value[i]):
-        if value[i] < floor * max(value):
+        if value[i] < floor * max(value) and used >= least:
             break
         line = lines[i][1]
         if line in seen or used + len(line) > letters:  # passages overlap
@@ -367,7 +373,9 @@ def focus(
         text, last = "", -1
         for i in sorted(kept):
             if lines[i][0] == place:
-                text += ("" if not text else " " if i == last + 1 else " … ") + lines[i][1]
+                if text:
+                    text += between if i == last + 1 else f"{between}…{between}"
+                text += lines[i][1]
                 last = i
         # A crumb such as "3." says nothing, and leads small models astray.
         if len(text) >= 40 or (text and not result):

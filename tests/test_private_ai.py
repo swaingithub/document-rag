@@ -388,3 +388,40 @@ def test_only_editors_can_download():
     account("bob")
     storage.accept_invite(storage.create_invite(ws, "viewer", "ann"), "bob")
     assert "Download as text" not in labels(as_user("bob", ws))
+
+
+RULES = [
+    "Annual leave: every employee receives 24 days of paid leave per year.",
+    "Notice period: either party may terminate the contract with 60 days of written notice.",
+    "Salary is transferred to the bank account on the last working day of each month.",
+    "Travel: journeys by train are booked in second class; flights in economy.",
+    "Remote work: employees may work outside the office up to three days a week.",
+    "Passwords must be changed every 90 days and may not be reused.",
+    "Laptops: the company provides a notebook computer and replaces it every three years.",
+    "Visitors must register at the reception and wear a badge at all times.",
+    "Parking spaces are assigned by the facility team; bicycles go in the basement.",
+    "Overtime is compensated with time off within the following three months.",
+    "The canteen serves lunch from 12:00 to 14:00; vegetarian dishes are available daily.",
+    "Expenses are submitted within 15 days through the finance portal.",
+]
+
+
+def test_a_short_answer_gets_few_rules_each_on_its_own_line():
+    chunk = Chunk(" ".join(RULES), "policy.txt", 1)
+    question = "How long is the notice period?"
+    job = private_ai.prepare(question, question, [(chunk, 1.0)], [chunk], form="fact")
+    sent = job["passages"][0].text
+    assert RULES[1] in sent.split("\n")
+    assert len(sent) < len(chunk.text) / 2 and "14:00" not in sent
+    # A very short text is sent in full, but its rules are apart too.
+    chunk = Chunk(" ".join(RULES[:3]), "policy.txt", 1)
+    job = private_ai.prepare(question, question, [(chunk, 1.0)], [chunk], form="fact")
+    assert job["passages"][0].text.split("\n") == RULES[:3]
+
+
+def test_a_text_in_another_script_is_not_cut_short():
+    text = " ".join(f"नियम {n}: कर्मचारी को यह फ़ॉर्म कार्यालय में जमा करना होता है।" for n in range(1, 13))
+    chunk = Chunk(text, "niyam.txt", 1)
+    question = "How many days of notice?"
+    job = private_ai.prepare(question, question, [(chunk, 1.0)], [chunk], form="fact")
+    assert "नियम 12" in job["passages"][0].text

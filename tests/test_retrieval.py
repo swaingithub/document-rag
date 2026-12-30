@@ -137,3 +137,9 @@ def test_summary_selection_caps_total_across_many_files():
     keys = [(c.filename, c.page, c.chunk_id) for c in selected]
     assert keys == sorted(keys)
     assert len(keys) == len(set(keys))
+
+
+def test_a_section_number_stays_with_its_line():
+    from retrieval import _lines
+    assert _lines("Rose Garden Road 12. 3. Deposit The tenant pays it. 4. Repairs The owner pays.") == [
+        "Rose Garden Road 12.", "3. Deposit The tenant pays it.", "4. Repairs The owner pays."]

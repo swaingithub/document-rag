@@ -2011,6 +2011,10 @@ def _save_private_answer(visit: sharing.Visit, job: dict, written: dict) -> None
     """
     st.session_state.pop("_private_job", None)
     error = written["error"]
+    wider = None if error else private_ai.second_look(job, written["text"])
+    if wider:
+        st.session_state["_private_job"] = wider
+        st.rerun()  # the browser looks through more of the documents
     answer = "" if error else private_ai.finish(job, written["text"])
     notes = [_searched_only(job["files"])] if job["files"] else []
     if not error and answer != FALLBACK_ANSWER and not answer.startswith(private_ai.NEAREST):

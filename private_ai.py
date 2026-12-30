@@ -95,6 +95,8 @@ GROUNDED = 0.7  # this share of the words of each sentence must be in the passag
 A_BOOK = 30  # passages
 ABOUT = 0.82  # how close a point must be to the question and the first sentence, in mixed texts
 OPENING = 1_200  # of these, for the beginning of the passage that fits best
+CLOSE = 0.65  # for a short answer: how well a sentence must fit, compared to the best one
+AT_LEAST = 300  # letters, however well they fit
 ALIKE = 0.75  # how close two words are that say the same: "use" and "using", not India and Nepal
 
 
@@ -126,7 +128,11 @@ def prepare(question: str, search: str, found: list[tuple[Chunk, float]], chunks
             RELATED, OPENING if explain else 0) if detailed else []
         if not passages or unmentioned(question, [chunk for chunk, _score in passages]):
             # Also what is said in other words, which has no word of the question.
-            passages = focus(search, found, SENTENCES[False], meaning.table())
+            # It mixes up rules that stand side by side: each gets its own line, and
+            # for a short answer only those that fit are sent.
+            few = not detailed and not _other_language(question, found)
+            passages = focus(search, found, SENTENCES[False], meaning.table(),
+                             CLOSE if few else 0.0, AT_LEAST, "\n")
         passages.sort(key=lambda item: (item[0].filename, item[0].page, item[0].chunk_id))
     # Asked for more than there is, it fills the answer with what it knows from elsewhere.
     long = detailed and not summary and explain and (
@@ -156,9 +162,15 @@ def prepare(question: str, search: str, found: list[tuple[Chunk, float]], chunks
                 "\nThe CONTEXT is in another language than the QUESTION. That is no reason to say "
                 "that it has no answer: translate what it says.")
         messages[1]["content"] += f"\nReply in {language}."
+
     return {"id": secrets.token_hex(8), "messages": messages, "summary": summary, "long": detailed,
             "facts": facts, "explained": long, "mixed": detailed and form == "explain" and not explain,
             "passages": passages, "question": question, "missing": missing}
+
+
+def _other_language(question: str, found: list[tuple[Chunk, float]]) -> bool:
+    """Whether a passage is in another script: then the best sentences are less sure."""
+    return any(_translated(question, [chunk]) for chunk, _score in found)
 
 
 def _focused(found: list[tuple[Chunk, float]], chunks: list[Chunk]) -> bool:

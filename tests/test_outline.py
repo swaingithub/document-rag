@@ -94,3 +94,19 @@ def test_without_an_ai_the_structure_is_shown(overview, answers):
     page.chat_input[0].set_value("How many topics are thre ?").run()
     assert not page.exception and not answers
     assert "**4 chapters" in chats(ws)[0][1] and "When Models Meet Data" in chats(ws)[0][1]
+
+
+def test_sections_are_found_by_their_numbers_and_marks():
+    body = "The words of this part go on for a while, so that it is a section and no list. " * 3
+    text = " ".join(f"{n}. Title {n} {body}" for n in range(1, 5))
+    assert [text[at:at + 8] for at in outline._breaks(text)] == [f"{n}. Title" for n in range(1, 5)]
+    assert len(outline._breaks(f"## One {body} ## Two {body} ## Three {body}")) == 3
+    assert outline._breaks("1. Open it. 2. Close it. 3. Go home.") == []  # steps
+    assert outline._breaks(body) == [] and outline._breaks("") == []
+
+
+def test_overlapping_passages_are_joined_once():
+    words = [f"word{n}" for n in range(60)]
+    first, second = " ".join(words[:40]), " ".join(words[30:])
+    text, starts = outline._joined([Chunk(first, "a", 1, 0), Chunk(second, "a", 1, 1)])
+    assert text == " ".join(words) and [at for at, _c in starts] == [0, text.index("word30")]

@@ -162,6 +162,9 @@ def dense_closeness(query: np.ndarray, embeddings: np.ndarray) -> np.ndarray:
 _SENTENCE = re.compile(r"(?<=[.!?।])\s+(?=\S)|\n+")
 
 
+_NUMBER = re.compile(r"[(#*]*\d{1,3}(\.\d{1,3})*[.)]*")
+
+
 def _lines(text: str, longest: int = 350) -> list[str]:
     """The sentences of a text. Tables and lists have none, so those are cut."""
     lines: list[str] = []
@@ -172,7 +175,11 @@ def _lines(text: str, longest: int = 350) -> list[str]:
             lines.append(sentence[:end])
             sentence = sentence[end:]
         lines.append(sentence)
-    return [line.strip() for line in lines if line.strip()]
+    lines = [line.strip() for line in lines if line.strip()]
+    for place in range(len(lines) - 2, -1, -1):  # "3." belongs to "Deposit ..."
+        if _NUMBER.fullmatch(lines[place]):
+            lines[place:place + 2] = [f"{lines[place]} {lines[place + 1]}"]
+    return lines
 
 
 # "Travel costs: ..." starts a topic; the sentences after it are about it too.
@@ -201,6 +208,12 @@ def without_title(chunk: Chunk) -> str:
     if title and text.startswith(title) and len(text) > len(title) + 20:
         return text[len(title):].strip()
     return text
+
+
+def spread(found: list[tuple[Chunk, float]]) -> list[tuple[Chunk, float]]:
+    """Each sentence on its own line, so that a small model doesn't mix them up."""
+    return [(Chunk("\n".join(_lines(chunk.text)), chunk.filename, chunk.page, chunk.chunk_id,
+                   chunk.url, chunk.section), score) for chunk, score in found]
 
 
 def _section_start(found: list[tuple[Chunk, float]]) -> int | None:
@@ -339,9 +352,7 @@ def focus(
     of a list less when each is on its own line.
     """
     if sum(len(chunk.text) for chunk, _score in found) <= (letters if not floor else 400):
-        return found if between == " " else [
-            (Chunk(between.join(_lines(chunk.text)), chunk.filename, chunk.page, chunk.chunk_id,
-                   chunk.url, chunk.section), score) for chunk, score in found]
+        return found if between == " " else spread(found)
     lines = [(place, line) for place, (chunk, _score) in enumerate(found)
              for line in _lines(without_title(chunk)) if any(map(str.isalnum, line))]
     lines = _without_footers(lines, len(found))

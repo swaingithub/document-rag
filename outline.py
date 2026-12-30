@@ -138,6 +138,79 @@ def sections(chunks: list[Chunk]) -> Sections:
     return result
 
 
+_HEADING = r"(?:(?:section|article|clause|chapter|§)\s*{n}\s*[.:)]?|{n}[.)])\s+(?=[^\W\d_])"
+_MARKED = re.compile(r"(?<!\S)#{1,6}\s+(?=\S)")  # "## Deposit"
+SECTION = 150  # letters: with less on average, it is a list and not sections
+TITLE = 6  # words at the start of a section that can be its title
+LONG = 300  # passages: a longer document is not looked through for its headings
+
+
+def _joined(passages: list[Chunk]) -> tuple[str, list[tuple[int, Chunk]]]:
+    """One text of passages that overlap, and where each of them begins."""
+    text, starts = "", []
+    for chunk in passages:
+        begin = chunk.text[:50]
+        at = text.rfind(begin, max(0, len(text) - 1_200)) if len(begin) == 50 else -1
+        if at >= 0 and chunk.text.startswith(text[at:]):
+            starts.append((at, chunk))
+            text = text[:at] + chunk.text
+        else:
+            text += "\n" if text else ""
+            starts.append((len(text), chunk))
+            text += chunk.text
+    return text, starts
+
+
+def _breaks(text: str) -> list[int]:
+    """Where the sections of a text begin: those with # or numbered 1, 2, 3 ..."""
+    marked = [found.start() for found in _MARKED.finditer(text)]
+    if len(marked) >= 3:
+        return marked
+    places, at = [], 0
+    for number in range(1, 100):
+        # A number after a sentence. "Rose Garden Road 12." is none, as 11 comes first.
+        found = next((m for m in re.finditer(
+            r"(?<!\S)" + _HEADING.format(n=number), text[at:], re.IGNORECASE)
+            if not text[at + m.end()].islower()
+            and (number == 1 or text[:at + m.start()].rstrip()[-1:] in ".!?।:;)")), None)
+        if found is None:
+            break
+        places.append(at + found.start())
+        at += found.end()
+    size = (len(text) - places[0]) / len(places) if places else 0
+    return places if len(places) >= 3 and size >= SECTION else []
+
+
+def section_about(fit, found: list[tuple[Chunk, float]], chunks: list[Chunk],
+                  longest: int) -> list[tuple[Chunk, float]]:
+    """The whole section whose title fits what is asked about, best says ``fit``.
+
+    Its sentences often say "it" and not the word, so searching finds only one
+    of them. A page that was in one piece before comes back in one piece.
+    """
+    for filename in dict.fromkeys(
+            chunk.filename for chunk, _score in sorted(found, key=lambda item: -item[1])):
+        passages = sorted((c for c in chunks if c.filename == filename),
+                          key=lambda c: (c.page, c.chunk_id))
+        if len(passages) > LONG:
+            continue
+        text, starts = _joined(passages)
+        places = _breaks(text)
+        fitting = [(fit(" ".join(text[begin:begin + 200].split()[:TITLE + 1])), begin, end)
+                   for begin, end in zip(places, [*places[1:], len(text)])]
+        score, begin, end = max(fitting, key=lambda item: item[0], default=(0, 0, 0))
+        if score:
+            end = min(end, begin + longest)
+            pieces = []
+            for (at, chunk), after in zip(starts, [*(at for at, _c in starts[1:]), len(text)]):
+                part = text[max(begin, at):min(end, after)].strip()
+                if part and max(begin, at) < min(end, after):
+                    pieces.append((Chunk(part, chunk.filename, chunk.page, chunk.chunk_id,
+                                         chunk.url, chunk.section), 1.0))
+            return pieces
+    return []
+
+
 @dataclass
 class Headline:
     title: str

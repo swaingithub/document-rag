@@ -425,3 +425,92 @@ def test_a_text_in_another_script_is_not_cut_short():
     question = "How many days of notice?"
     job = private_ai.prepare(question, question, [(chunk, 1.0)], [chunk], form="fact")
     assert "नियम 12" in job["passages"][0].text
+
+
+RENTAL = (
+    "Rental agreement for flat 4B, Rose Garden Road 12. 1. Start and length The rental starts on "
+    "1 March and runs for 11 months. After that it continues from month to month, unless one side "
+    "ends it with a letter. 2. Rent and other costs The rent is 18,500 rupees per month and is "
+    "paid before the 5th. Water is included. Electricity is billed by the meter, and the tenant "
+    "pays the provider directly. If the rent arrives late, 200 rupees are added for each day. "
+    "3. Deposit Before moving in, the tenant pays a deposit of 55,500 rupees. The owner returns "
+    "it within 45 days after the keys are handed back. Small nail holes count as normal wear. "
+    "4. Living in the flat At most four people may live in the flat. Visitors can stay up to 14 "
+    "nights in a row. Handing the flat to someone else for money, also through holiday websites, "
+    "is forbidden. Rubbish is collected on Mondays and Thursdays. Walls may be painted in light "
+    "colours, but have to be white again at the end. 5. Ending the agreement The tenant can end "
+    "the agreement with one month of written notice. The owner needs to give three months. All "
+    "four keys must be returned; a missing key costs 350 rupees.")
+
+
+def rental(question, form):
+    chunk = Chunk(RENTAL, "rental.pdf", 1)
+    return private_ai.prepare(question, question, [(chunk, 1.0)], [chunk], detailed=True, form=form)
+
+
+def test_an_explanation_gets_the_whole_section():
+    for question, first, inside in (
+        ("Explain the deposit rules", "3. Deposit", "within 45 days"),  # it says "it" there
+        ("Explain the rent", "2. Rent", "Water is included"),  # not "1. ... The rental starts"
+        ("What are the rules for living in the flat?", "4. Living", "Mondays"),
+    ):
+        job = rental(question, "list" if question.startswith("What") else "explain")
+        assert len(job["passages"]) == 1
+        sent = job["passages"][0].text
+        assert sent.startswith(first) and inside in sent and sent.count("\n") >= 2
+    assert not rental("Explain the garden", "explain")["passages"][0].text.startswith("4.")
+
+
+def test_nothing_found_means_a_second_look_at_more_text():
+    job = rental("When is the trash picked up?", "fact")
+    job["passages"] = [Chunk("Water is included.", "rental.pdf", 1)]
+    assert private_ai.second_look(job, "On Mondays the water is included.") is None
+    for text in (FALLBACK_ANSWER, "The document does not mention trash."):
+        wider = private_ai.second_look(job, text)
+        assert "Mondays" in wider["messages"][1]["content"] and wider["id"] != job["id"]
+        assert private_ai.second_look(wider, text) is None  # only once
+    # It has seen everything already.
+    assert private_ai.second_look({**job, "passages": wider["passages"]}, FALLBACK_ANSWER) is None
+
+
+def test_a_second_look_needs_something_from_the_text():
+    job = {**rental("Is the internet included?", "fact")}
+    job["passages"] = [Chunk("Water is included.", "rental.pdf", 1)]
+    wider = private_ai.second_look(job, FALLBACK_ANSWER)
+    assert wider["missing"] == ["internet"]
+    assert "not included" not in private_ai.finish(wider, "The internet is not included in the rental.")
+
+
+def test_after_a_second_look_the_nearest_sentences_are_still_shown():
+    job = rental("What does a missing key cost?", "fact")
+    job["passages"] = [Chunk("All four keys must be returned; a missing key costs 350 rupees.",
+                             "rental.pdf", 1)]
+    wider = private_ai.second_look(job, FALLBACK_ANSWER)
+    answer = private_ai.finish(wider, FALLBACK_ANSWER)
+    assert answer.startswith(private_ai.NEAREST) and "350 rupees" in answer
+    silent = private_ai.finish(wider, "The document does not specify what a key costs.")
+    assert silent == answer
+    said = 'The line that decides it is: "A missing key costs 350 rupees."'
+    assert private_ai.finish(wider, said) == "A missing key costs 350 rupees. [rental.pdf, Page 1]"
+
+
+def test_a_second_look_must_answer_from_a_line_about_it():
+    job = rental("What does a lost key cost?", "fact")
+    job["passages"] = [Chunk("Water is included.", "rental.pdf", 1)]
+    wider = private_ai.second_look(job, FALLBACK_ANSWER)
+    assert "4 people" not in private_ai.finish(wider, "At most 4 people may live there.")
+    assert "350" in private_ai.finish(wider, "A missing key costs 350 rupees.")
+
+
+def test_the_browser_gets_the_second_look(browser):
+    ws, token = space(docs=False)
+    add_file(ws, "rental.txt", RENTAL)
+    page = ask(private(ws, token), "Which day is garbage day?")
+    first = [j for j in browser.jobs if j][-1]
+    browser.says = {"text": FALLBACK_ANSWER, "error": ""}
+    page.run()
+    jobs = {j["id"]: j for j in browser.jobs if j}
+    assert first["id"] in jobs and len(jobs) == 2  # asked twice, not more
+    second = [j for j in jobs.values() if j["id"] != first["id"]][0]
+    assert "Mondays" in second["messages"][1]["content"] and set(second) == {"id", "messages", "long"}
+    assert len(storage.messages(ws, "main")) == 2 and "_private_job" not in page.session_state

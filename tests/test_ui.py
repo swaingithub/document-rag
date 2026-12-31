@@ -83,7 +83,8 @@ def test_missing_key_is_explained(team):
     ws, app = team
     field(app.selectbox, "Provider").select("OpenRouter").run()
     press(app, SUMMARY)
-    assert "Missing API key" in app.warning[0].value
+    assert not app.warning  # nobody did anything wrong
+    assert any("API key" in one.value for one in app.main.caption)
     assert "Try again" in labels(app) and button(app, "Test connection").disabled
 
 

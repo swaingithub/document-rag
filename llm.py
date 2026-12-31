@@ -666,6 +666,9 @@ SUMMARY_WORDS = ("summarize", "summary", "overview", "tldr")
 
 METADATA_WORDS = ("page", "pages", "file", "files", "chunk", "chunks", "document", "documents")
 
+# "What's the title of it?", but not "the name of the tenant in this document".
+NAME_OF_IT = re.compile(r"\b(title|name)( name)? (of|for) (it|this|the|these|my)"
+                        r"( (document|file|pdf|book|documents|files))?\W*$")
 METADATA_CUES = ("how many", "count", "total", "indexed", "uploaded", "which file")
 
 HOW_MANY_FILES_RE = re.compile(
@@ -695,7 +698,8 @@ def heuristic_intent(question: str) -> str:
         or "main topics" in q
     ):
         return "summary"
-    if any(word in q for word in METADATA_WORDS) and any(cue in q for cue in METADATA_CUES):
+    if NAME_OF_IT.search(q) or (
+            any(word in q for word in METADATA_WORDS) and any(cue in q for cue in METADATA_CUES)):
         # "How many leave days does the document allow?" is about the content.
         if "how many" in q and not HOW_MANY_FILES_RE.search(q):
             return "qa"
@@ -782,7 +786,8 @@ def plain_query(question: str, history: list[dict]) -> dict:
     search = f"{previous} {question}".strip() if previous and follows else question
     return {
         "standalone_query": search,
-        "intent": "qa" if follows else heuristic_intent(question),
+        "intent": ("qa" if follows and not NAME_OF_IT.search(question.lower())
+                   else heuristic_intent(question)),
         "query_variants": [question],
     }
 

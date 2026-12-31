@@ -79,10 +79,13 @@ function settings(library) {
   }] };
 }
 
+// "Not enough space" is often not the disk: a private window gets only a little of it.
+const FULL = "The browser has no room for the model. If this is a private window, open this page in a normal one. Otherwise free some space on this computer.";
+
 function explain(error) {
   console.warn("Private AI:", error); // the exact reason, for whoever looks into it
   const text = String(error?.message || error);
-  if (/quota|space/i.test(text)) return "There isn't enough free space on this computer for the model.";
+  if (/quota|space/i.test(text)) return FULL;
   if (/fetch|network|load failed|cache\.add/i.test(text)) return "The download stopped. Check your internet, then try again.";
   if (/memory|device|buffer|adapter|disposed/i.test(text)) return "This computer's graphics chip ran out of memory. Close other tabs, or choose a smaller model under Manage.";
   return `Private AI stopped: ${text.slice(0, 160)}`;
@@ -125,7 +128,7 @@ async function copying(what, work) {
     return true;
   } catch (error) {
     ai.why = error.plain || (/quota|space/i.test(String(error?.name) + error?.message)
-      ? "There isn't enough free space on this computer." : `That didn't work: ${error?.message || error}`);
+      ? FULL : `That didn't work: ${error?.message || error}`);
   } finally {
     ai.copy = null;
     ai.draw?.();

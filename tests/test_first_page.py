@@ -3,7 +3,9 @@
 import pytest
 
 import app as main_app
+import llm
 import mind
+import private_ai
 import retrieval
 import storage
 from helpers import account, labels, press, visit
@@ -43,7 +45,43 @@ def test_the_line_answers_when_no_ai_writes(newcomer, monkeypatch):
     press(app, "What does a lost key cost?")
     assert not app.exception
     shown = " ".join(one.value for one in app.markdown)
-    assert "350 rupees" in shown and "Missing API key" in app.warning[0].value
+    assert "350 rupees" in shown and not app.warning
+    assert any("fits best" in one.value for one in app.caption)
+
+
+def test_private_ai_is_one_click_away_without_a_key(newcomer, monkeypatch):
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.setattr(private_ai, "available", True)
+    asked = []
+    monkeypatch.setattr(private_ai, "show", lambda job: asked.append(job))
+    app = newcomer
+    press(app, "Try an example")
+    press(app, "Can I keep a dog?")
+    press(app, "Use the free Private AI")
+    assert not app.exception and app.session_state["who_writes"] == private_ai.NAME
+    job = [one for one in asked if one][-1]
+    assert job["question"] == "Can I keep a dog?"
+
+
+@pytest.mark.parametrize(("line", "shown"), [
+    ("Deposit Before moving in, the tenant pays 55,500 rupees.", "Before moving in, the tenant pays 55,500 rupees."),
+    ("1. Start and length The rental starts on 1 March 2027.", "The rental starts on 1 March 2027."),
+    ("Rent and other costs The rent is 18,500 rupees.", "The rent is 18,500 rupees."),
+    ("The owner may enter the flat only after notice.", "The owner may enter the flat only after notice."),
+    ("Contact Maria Schmidt in the main office.", "Contact Maria Schmidt in the main office."),
+    ("2. Send the form by post to the office.", "2\\. Send the form by post to the office."),
+])
+def test_the_heading_does_not_stick_to_the_line(line, shown):
+    assert retrieval.quoted([(line, Chunk(line, "a.pdf", 1))]) == f"> {shown} [a.pdf, Page 1]"
+
+
+@pytest.mark.parametrize(("question", "intent"), [
+    ("whats the title name of it ?", "metadata"), ("What is the title of this document?", "metadata"),
+    ("What is the name of the file?", "metadata"), ("What is the name of the tenant in this document?", "qa"),
+    ("What is the job title of Maria?", "qa"),
+])
+def test_the_name_of_the_document_is_known(question, intent):
+    assert llm.heuristic_intent(question) == intent
 
 
 def test_the_rest_is_folded_away_for_newcomers_only(newcomer):
@@ -74,3 +112,20 @@ def test_the_page_says_something_before_the_app_has_started():
     # A link leads to a workspace: nothing covers that page.
     linked = client.get("/?w=abc").text
     assert 'id="hello"' not in linked and 'id="root"' in linked
+
+
+def test_its_name_is_told_also_later_in_a_chat(newcomer, monkeypatch):
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    app = newcomer
+    press(app, "Try an example")
+    press(app, "Can I keep a dog?")
+    app.chat_input[0].set_value("whats the title name of it ?").run()
+    assert not app.exception
+    assert any("It is called `Rental agreement (example).pdf`" in one.value for one in app.markdown)
+
+
+@pytest.mark.parametrize("name", ["a (example) [1].pdf", "price $5 and $6.txt", "x_1_*b*.pdf"])
+def test_strange_names_are_shown_as_they_are(name):
+    from text_utils import format_citations
+
+    assert f"`{name}`" in format_citations(f"It is called `{name}`.")

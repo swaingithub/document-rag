@@ -613,7 +613,7 @@ def render_status(place, state, model: str, ready: bool, ai_off: bool = False) -
     elif ready:
         parts.append(html.escape(model.split("/")[-1]))
     else:
-        parts.append("<b>API key needed</b>")
+        parts.append("<b>Search only</b>")
     place.html(f'<div class="status">{" · ".join(parts)}</div>')
 
 

@@ -485,9 +485,24 @@ def answering(question: str, chunks: list[Chunk], count: int = 1) -> list[tuple[
     return [lines[n] for n in order if close[n] >= max(SURE, 0.95 * float(close.max()))]
 
 
+# "3. Deposit Before moving in, ...": in a PDF, a heading and its text run together.
+_HEADING = re.compile(
+    r"^(?:\d{1,2}(?:\.\d{1,2})*[.)]?\s+)?[A-Z][\w-]*(?: (?:and|or|of|the|to|for|in|by|[a-z][\w-]*)){0,6} "
+    r"(?=(?:The|A|An|In|On|At|If|When|Before|After|All|Each|Every|One|This|These|It|You|We|No|For|To) [a-z0-9])")
+
+
+def _alone(line: str) -> str:
+    """A line without the heading in front of it, and safe to show as Markdown."""
+    line = line.removeprefix("… ")
+    rest = _HEADING.sub("", line, count=1)
+    if len(rest) >= 20:
+        line = rest
+    return re.sub(r"^(\d+)([.)] )", r"\1\\\2", line)  # "1. Start" is no list
+
+
 def quoted(lines: list[tuple[str, Chunk]]) -> str:
     """Lines of the documents as they are shown in an answer."""
-    return "\n\n".join(f"> {line.removeprefix('… ')} [{chunk.filename}, Page {chunk.page}]"
+    return "\n\n".join(f"> {_alone(line)} [{chunk.filename}, Page {chunk.page}]"
                        for line, chunk in lines)
 
 

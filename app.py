@@ -48,6 +48,7 @@ from sharepoint import resolve_folder as resolve_sharepoint_folder
 from language import asks_to_explain, script_name, split_long_words
 from llm import (
     MISSING_KEY_ERROR,
+    NAME_OF_IT,
     STRICT,
     LLMError,
     PROVIDERS,
@@ -2072,6 +2073,27 @@ def _retry_button(visit: sharing.Visit, chat_id: str, message: dict) -> None:
         _retry(visit, chat_id, message)
 
 
+def _choose_private_ai() -> None:
+    st.session_state["who_writes"] = private_ai.NAME  # as if chosen under "AI model"
+
+
+def _without_ai(visit: sharing.Visit, chat_id: str, message: dict, offer: bool) -> None:
+    """Nobody did anything wrong: the search answers alone until an AI is chosen."""
+    st.caption("This line of your documents fits best." if message.get("line") else
+               "No single line answers this. These passages of your documents fit best.")
+    if not offer:
+        return
+    if private_ai.available:
+        st.markdown("**Want the answer in full sentences?** A free AI can write it on your own "
+                    "computer. You download it once.")
+        if st.button("Use the free Private AI", icon=":material/computer:", key="use_private_ai",
+                     on_click=_choose_private_ai):
+            _retry(visit, chat_id, message)
+        st.caption("Or add an API key for an online AI under **AI model**, at the top.")
+    else:
+        st.caption("For answers in full sentences, add an API key under **AI model**, at the top.")
+
+
 def _best_line(message: dict) -> None:
     """The line that answers, above the reason why no AI wrote about it."""
     if message.get("line"):
@@ -2090,6 +2112,9 @@ def _render_history(state: AppState, visit: sharing.Visit, busy: bool) -> None:
                 st.markdown(
                     _bubble(content, message.get("by", ""), ts), unsafe_allow_html=True
                 )
+            elif content == MISSING_KEY_ERROR:
+                _best_line(message)
+                _without_ai(visit, state.chat_id, message, offer=idx == last and not busy)
             elif message.get("is_error"):
                 _best_line(message)
                 st.warning(content.strip("_").removesuffix(" Retrieved sources are shown below."))
@@ -2295,6 +2320,9 @@ def _render_workspace(visit: sharing.Visit) -> None:
     elif here:
         st.bottom.caption(":material/lock: Private AI: answers are written on your computer, and "
                           "nothing is sent to an AI provider")
+    elif provider in privacy.PROMISES and effective_key is None and not local:
+        # For the others, the warning below has to come before a key is entered.
+        st.bottom.caption(":material/lock: Search only: nothing is sent to an AI provider")
     elif provider:
         safe = settings["policy"].private or provider in privacy.PROMISES
         st.bottom.caption(f":material/{'lock' if safe else 'info'}: " + privacy.label(
@@ -2496,6 +2524,12 @@ def _render_workspace(visit: sharing.Visit) -> None:
                     f"**{counted(pages, 'page')}** in {counted(len(file_info), 'source')}, read as "
                     f"{counted(len(docs.chunks), 'passage')}:\n\n" + "\n".join(inventory_lines)
                 )
+                if NAME_OF_IT.search(question.lower()):
+                    # As code: "(example)" and "[1]" in a name are no formulas.
+                    names = [f"`{name.replace('`', chr(39))}`" for name in list(file_info)[:20]]
+                    answer = f"It is called {names[0]}." if len(file_info) == 1 else "\n".join(
+                        [f"These {len(file_info)} documents are here:\n",
+                         *(f"- {name}" for name in names)])
                 retrieved = results_ui
                 set_activity("Reading file inventory", f"{len(file_info)} file(s) · {len(docs.chunks)} chunks · {latency_ms:.0f} ms")
 

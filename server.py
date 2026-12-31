@@ -9,6 +9,7 @@ the visitor's browser. So does using the app without an account: the browser
 keeps the documents, and this file passes them on.
 """
 
+import json
 import threading
 import time
 from pathlib import Path
@@ -26,6 +27,7 @@ import meaning
 import mind
 import plan
 import private_ai
+import retrieval
 import staying
 import storage
 from telemetry import get_logger
@@ -168,8 +170,16 @@ def get_ready() -> None:
     began = time.monotonic()
     meaning.warm_up()
     plan.reader()
-    mind.closeness("Is it ready?", ["It is ready."])
-    get_logger().info("search ready after %.1f s", time.monotonic() - began)
+    ready = time.monotonic()
+    # The example is read here, so that whoever tries it first doesn't wait.
+    example = json.loads((private_ai.WEB / "example.json").read_text("utf-8"))
+    lines = [line for page in example["pages"] for line in retrieval._lines(page)]
+    mind.closeness(example["ask"][0], lines)
+    use = storage.memory()
+    get_logger().info(
+        "search ready after %.1f s, search AI read %d lines in %.1f s, memory %s",
+        ready - began, len(lines), time.monotonic() - ready,
+        f"{use[0] / 1e6:.0f} of {use[1] / 1e6:.0f} MB" if use else "without a limit")
 
 
 threading.Thread(target=get_ready, daemon=True).start()

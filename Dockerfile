@@ -5,6 +5,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     MALLOC_ARENA_MAX=2
 
+# One thread for the maths: NumPy counts the processors of the whole machine, not the
+# share this container has, and dozens of threads then wait for each other.
+ENV OPENBLAS_NUM_THREADS=1 \
+    OMP_NUM_THREADS=1
+
 WORKDIR /app
 
 COPY requirements.txt ./

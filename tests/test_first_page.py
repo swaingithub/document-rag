@@ -121,4 +121,11 @@ def test_its_name_is_told_also_later_in_a_chat(newcomer, monkeypatch):
     press(app, "Can I keep a dog?")
     app.chat_input[0].set_value("whats the title name of it ?").run()
     assert not app.exception
-    assert any("It is called **Rental agreement" in one.value for one in app.markdown)
+    assert any("It is called `Rental agreement (example).pdf`" in one.value for one in app.markdown)
+
+
+@pytest.mark.parametrize("name", ["a (example) [1].pdf", "price $5 and $6.txt", "x_1_*b*.pdf"])
+def test_strange_names_are_shown_as_they_are(name):
+    from text_utils import format_citations
+
+    assert f"`{name}`" in format_citations(f"It is called `{name}`.")

@@ -2525,10 +2525,11 @@ def _render_workspace(visit: sharing.Visit) -> None:
                     f"{counted(len(docs.chunks), 'passage')}:\n\n" + "\n".join(inventory_lines)
                 )
                 if NAME_OF_IT.search(question.lower()):
-                    names = list(file_info)[:20]
-                    answer = (f"It is called **{plain(names[0])}**." if len(file_info) == 1 else
-                              "\n".join([f"These {len(file_info)} documents are here:\n",
-                                         *(f"- {plain(name)}" for name in names)]))
+                    # As code: "(example)" and "[1]" in a name are no formulas.
+                    names = [f"`{name.replace('`', chr(39))}`" for name in list(file_info)[:20]]
+                    answer = f"It is called {names[0]}." if len(file_info) == 1 else "\n".join(
+                        [f"These {len(file_info)} documents are here:\n",
+                         *(f"- {name}" for name in names)])
                 retrieved = results_ui
                 set_activity("Reading file inventory", f"{len(file_info)} file(s) · {len(docs.chunks)} chunks · {latency_ms:.0f} ms")
 

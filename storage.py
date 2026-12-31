@@ -2013,7 +2013,7 @@ def _chunk_from_dict(data: dict) -> Chunk:
     )
 
 
-_FLAGS = ("sources_expanded", "is_error", "note", "by", "sent", "reused")  # kept only when set
+_FLAGS = ("line", "sources_expanded", "is_error", "note", "by", "sent", "reused")  # kept only when set
 
 
 def _message_to_dict(message: dict) -> dict:

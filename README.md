@@ -26,6 +26,7 @@ Zero-cost, low-load document question-answering app. Upload PDF/DOCX/TXT files, 
 - **Encrypted storage**: documents, chats and names are kept in one SQLite database, encrypted with a key that is not stored in it
 - **Multi-file upload**: PDF, DOCX, TXT, CSV, TSV, XLSX, PNG/JPG/WEBP — indexed with deduplication. Spreadsheets are indexed row by row (`Row 2: Name=Alice | Amount=500`) with the header repeated on every page and the sheet name in the text; saved values are used, not formulas, and legacy `.xls` is not supported
 - **Optional OCR for scanned documents**: with `requirements-ocr.txt` installed, PDF pages without a text layer and uploaded images are OCR'd automatically (RapidOCR models ship in the wheel — no Tesseract binary, no downloads). Without it, a scanned-only PDF is rejected with install instructions and a mixed PDF keeps its text pages
+- **Try an example**: the first page opens a made-up rental agreement with questions, without an account or a file
 - **Any language**: search works in Hindi, Odia and other Indian scripts, Arabic, Cyrillic, Chinese, Thai and more. A question in another language than the documents is translated for the search, and the answer comes in the language of the question
 - **Private mode**: questions go only to AI providers that promise not to train on them, personal details are hidden on the way, and the team can share one key with a daily limit
 - **Shared workspaces**: invite people by link as `owner`, `editor` or `viewer`; see who is here, who asked what, and a history of changes. Anyone with its **guest link** can read and ask without an account, if the owner allows it
@@ -217,7 +218,7 @@ No program can stop a provider once it has the text. What helps is its contract,
   - *Protected*: as described here. The owner can also list **secret words**, such as names of clients or projects. The provider sees `{{SECRET_1}}`, the answer shows the real word. Only words on the list are hidden, in the spellings that are on it.
   - *Secret*: AI is off. People get the matching passages and pages, and nothing is sent to an AI provider.
 - **See what was sent**: under each answer, the exact text that went to the provider. It is kept encrypted with the chat and deleted with it.
-- **What is sent**: the question, recent chat when needed, file names, and the best sentences of up to 12 passages: about 4,200 letters, or 6,000 for an explanation. Never whole files. Search by meaning is off in private mode, because it would send all text.
+- **What is sent**: the question, recent chat when needed, file names, and the best sentences of up to 24 passages: about 4,200 letters, or 6,000 for an explanation. Never whole files. Search by meaning is off in private mode, because it would send all text.
 
 ## Staying signed in
 
@@ -312,6 +313,8 @@ This is a small sanity set, not a benchmark. Swapping in your own documents give
 ## Design Decisions
 
 - **Words and meaning together**: BM25 finds exact words. A table of 500,000 word parts in about 100 languages (potion-multilingual-128M by Minish, MIT) finds the same thing in other words, also from Hindi to English. It needs no AI and no key, about 5 MB of memory and a second for a book. Among 819 passages, 45 questions that share almost no word with the answer were found 72% (English), 80% (Hindi) and 67% (Odia, only 3 questions) of the time, against 9%, 0% and 0% with words only; one exact sentence still 98.7% (99.3%).
+- **A small AI chooses the lines** (`mind.py`): all-MiniLM-L6-v2 (Apache 2.0), shrunk to 7 MB, in plain NumPy. For English it reads the best 200 lines of a question and says which one answers it. With 158 questions about eight documents in one workspace, the right line reached the online AI 149 times instead of 138. It needs about 10 MB of memory, 62 MB for a moment; when less than 90 MB are free, and for other languages, the search goes by words.
+- **Answers without an AI**: when no AI writes, because a key is missing or a limit is reached, the line that answers is shown, if the search is sure enough of it.
 - **Many passages, few sentences**: a question looks at 30 passages, and only the best sentences of 12 are sent. On a 417-page book this found the right section for 100% of 210 questions (4 whole passages: 94%) and one exact sentence for 99.3% of 300 (92%), with a quarter less text. A question that names a section also gets the page where it begins.
 - **Chunk sizes** — 350/60 words for files keeps sections coherent; 220/40 for web docs trades context for precision and fewer prompt tokens.
 - **Page/section metadata** — every citation stays verifiable, and source cards show the URL and section.

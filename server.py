@@ -9,11 +9,13 @@ the visitor's browser. So does using the app without an account: the browser
 keeps the documents, and this file passes them on.
 """
 
+import json
 import threading
 import time
 from pathlib import Path
 from urllib.parse import unquote
 
+import streamlit
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -22,8 +24,10 @@ from streamlit.starlette import App
 
 import here
 import meaning
+import mind
 import plan
 import private_ai
+import retrieval
 import staying
 import storage
 from telemetry import get_logger
@@ -51,6 +55,48 @@ async def web_file(request: Request) -> Response:
     if found is None:
         return Response(status_code=404)
     return Response(found[0], headers=found[1])
+
+
+# The first thing a visitor sees, until the app has drawn its own page over it.
+WAITING = """<style>
+#hello{position:fixed;inset:0;z-index:9;background:#fff;color:#151715;font:17px/1.5 system-ui,sans-serif;transition:opacity .15s}
+#hello div{box-sizing:border-box;max-width:440px;margin:0 auto;padding:calc(14vh + 48px) 24px 0}
+#hello h1{font:600 clamp(29px,4vw,40px)/1.12 'Source Serif',Charter,Georgia,serif;letter-spacing:-.02em;margin:0 0 8px}
+#hello p{margin:0;color:#5b605b}
+@media(min-width:641px){#hello{right:50%}#hello+i{position:fixed;inset:0 0 0 50%;background:#ffe55c;z-index:8}}
+</style>
+<div id="hello" role="status"><div><h1>Ask your documents</h1><p>Opening DocuAsk …</p></div></div><i aria-hidden="true"></i>
+<script>
+(() => {
+  const gone = () => {
+    watch.disconnect();
+    for (const one of [document.querySelector("#hello + i"), document.getElementById("hello")]) one?.remove();
+  };
+  const watch = new MutationObserver(() => {
+    if (document.querySelector('[data-testid="stMainBlockContainer"]')?.innerText.trim()) gone();
+  });
+  watch.observe(document.documentElement, { childList: true, subtree: true });
+  setTimeout(gone, 15000); // whatever happens, it never hides the app
+})();
+</script>"""
+ABOUT = "Add files, ask questions and get answers with page references. No account needed."
+
+
+def front_page() -> bytes:
+    """Streamlit's page with a name, a description, and something to read at once."""
+    page = (Path(streamlit.__file__).parent / "static" / "index.html").read_text("utf-8")
+    page = page.replace("<title>Streamlit</title>", (
+        "<title>DocuAsk: ask your documents</title>"
+        f'<meta name="description" content="{ABOUT}">'
+        '<meta property="og:title" content="DocuAsk: ask your documents">'
+        f'<meta property="og:description" content="{ABOUT}">'), 1)
+    return page.replace("<body>", f"<body>{WAITING}", 1).encode()
+
+
+async def front(request: Request) -> Response:
+    page = FRONT if not request.query_params else FRONT_PLAIN
+    return Response(page, media_type="text/html; charset=utf-8",
+                    headers={"Cache-Control": "no-cache"})
 
 
 async def paused(_request: Request) -> Response:
@@ -124,12 +170,25 @@ def get_ready() -> None:
     began = time.monotonic()
     meaning.warm_up()
     plan.reader()
-    get_logger().info("search ready after %.1f s", time.monotonic() - began)
+    ready = time.monotonic()
+    # The example is read here, so that whoever tries it first doesn't wait.
+    example = json.loads((private_ai.WEB / "example.json").read_text("utf-8"))
+    lines = [line for page in example["pages"] for line in retrieval._lines(page)]
+    mind.closeness(example["ask"][0], lines)
+    use = storage.memory()
+    get_logger().info(
+        "search ready after %.1f s, search AI read %d lines in %.1f s, memory %s",
+        ready - began, len(lines), time.monotonic() - ready,
+        f"{use[0] / 1e6:.0f} of {use[1] / 1e6:.0f} MB" if use else "without a limit")
 
 
 threading.Thread(target=get_ready, daemon=True).start()
+mind.free_memory = storage.free_memory
 staying.available = private_ai.available = here.available = True
+FRONT = front_page()
+FRONT_PLAIN = FRONT.replace(WAITING.encode(), b"")  # a link leads to a workspace, not to this page
 app = App(Path(__file__).parent / "app.py", routes=[
+    Route("/", front),
     Route("/session", session, methods=["POST"]),
     Route("/private-ai/{name}", web_file),
     Route("/paused", paused),

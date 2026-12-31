@@ -10,8 +10,8 @@ from functools import lru_cache, wraps
 
 import streamlit as st
 
-from language import words
-from retrieval import Chunk
+from language import ASKING, words
+from retrieval import Chunk, answering
 from text_utils import clean_url, short_url
 
 
@@ -326,6 +326,9 @@ body:has([data-testid="stDialog"]) [data-testid="stPopoverBody"] { opacity: 0; p
 [data-testid="stSpinnerIcon"] { border-color: var(--line-strong) !important; border-top-color: var(--text) !important; }
 [data-testid="stSpinner"] :is(p, div) { color: var(--text); }
 [data-testid="stSkeleton"], [data-testid="stAppSkeleton"] div { background-color: var(--raised) !important; }
+[class*="st-key-line_"] blockquote { border: 0; padding: 0; margin: 0; opacity: 1; }
+[class*="st-key-line_"] blockquote p { font-family: var(--serif); font-size: 1.3rem; line-height: 1.55; color: var(--text); }
+[class*="st-key-line_"] blockquote p { width: fit-content; background: var(--mark); color: #151715; padding: 3px 9px; border-radius: 3px; }
 blockquote { border-left-color: var(--line-strong) !important; color: var(--muted); }
 /* Windows and menus are drawn outside .stApp, so they need their own rules. */
 [role="dialog"] :is(td, th, li, label, summary) { color: var(--text) !important; }
@@ -646,9 +649,19 @@ def _word_of(token: str) -> tuple[str, ...]:
     return tuple(words(token))
 
 
+@lru_cache(maxsize=500)
+def _answering(question: str, texts: tuple[str, ...]) -> str:
+    """The line of the sources that answers the question, if the search is sure."""
+    found = answering(question, [Chunk(text, "", 1) for text in texts]) if question else None
+    return found[0][0] if found else ""
+
+
 @lru_cache(maxsize=2_000)
-def _marked(text: str, wanted: frozenset[str]) -> str:
-    """The text as HTML, with the words of the question highlighted."""
+def _marked(text: str, wanted: frozenset[str], line: str = "") -> str:
+    """The text as HTML, with the line that answers or the words of the question highlighted."""
+    if line and line in text:
+        before, after = text.split(line, 1)
+        return f"{html.escape(before)}<mark>{html.escape(line)}</mark>{html.escape(after)}"
     parts, last = [], 0
     for match in _TOKEN.finditer(text) if wanted else ():
         if wanted.intersection(_word_of(match.group())):
@@ -658,7 +671,7 @@ def _marked(text: str, wanted: frozenset[str]) -> str:
     return "".join(parts) + html.escape(text[last:])
 
 
-def _source_card(chunk: Chunk, wanted: frozenset[str], is_last: bool) -> str:
+def _source_card(chunk: Chunk, wanted: frozenset[str], is_last: bool, line: str = "") -> str:
     section = html.escape(chunk.section)
     url_html = f'<div class="source-url">{section}</div>' if section else ""
     if chunk.url:
@@ -673,7 +686,7 @@ def _source_card(chunk: Chunk, wanted: frozenset[str], is_last: bool) -> str:
         f'<div class="source-card{" last" if is_last else ""}">'
         f'<div class="source-page" title="Page {chunk.page}">p. {chunk.page}</div>'
         f'<div><div class="source-name">{html.escape(chunk.filename)}</div>'
-        f'{url_html}<div class="source-text">{_marked(chunk.text, wanted)}</div></div></div>'
+        f'{url_html}<div class="source-text">{_marked(chunk.text, wanted, line)}</div></div></div>'
     )
 
 
@@ -681,11 +694,14 @@ def render_sources_panel(
     retrieved: list[tuple[Chunk, float]], expanded: bool = False, question: str = ""
 ) -> None:
     """Sources list. The browser opens and closes it, so it always responds."""
-    wanted = frozenset(words(question))
+    line = _answering(question, tuple(chunk.text for chunk, _score in retrieved))
+    # Not "up" and "how": they are everywhere, and say nothing.
+    wanted = frozenset() if line else frozenset(
+        word for word in words(question) if len(word) > 2 and word not in ASKING)
     with st.expander(f"Sources ({len(retrieved)})", expanded=expanded):
         # st.html, not Markdown: document text must never be read as Markdown.
         st.html("".join(
-            _source_card(chunk, wanted, i == len(retrieved) - 1)
+            _source_card(chunk, wanted, i == len(retrieved) - 1, line)
             for i, (chunk, _score) in enumerate(retrieved)
         ))
 

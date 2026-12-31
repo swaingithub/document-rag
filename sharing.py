@@ -575,6 +575,16 @@ def _render_opening() -> None:
         st.rerun()
 
 
+def _start_here() -> None:
+    try:
+        workspace_id, token = storage.start_here()
+    except StorageError as exc:
+        st.session_state.pop("_example", None)
+        st.error(str(exc))
+    else:
+        enter(workspace_id, token)
+
+
 def _render_start_here() -> None:
     """The way in for everyone without an account."""
     if here.saved():
@@ -589,12 +599,10 @@ def _render_start_here() -> None:
         st.rerun()
     if st.button("Start without an account", icon=":material/upload_file:", type="primary",
                  width="stretch"):
-        try:
-            workspace_id, token = storage.start_here()
-        except StorageError as exc:
-            st.error(str(exc))
-        else:
-            enter(workspace_id, token)
+        _start_here()
+    if st.button("Try an example", icon=":material/lightbulb:", width="stretch"):
+        st.session_state["_example"] = True  # app.py adds the document
+        _start_here()
     st.caption("Your documents are saved only in this browser. The server reads them to answer "
                "you, but doesn't save them.")
 
@@ -637,34 +645,39 @@ def render_gate(visit: Visit) -> None:
                         enter(workspace_id)
         if trying or here.saved():
             _render_start_here()
-        with st.form("token_form"):
-            entered = st.text_input(
-                "Workspace token", type="password",
-                help="The 20-character token you were given. Dashes and spaces are ignored.",
-            )
-            submitted = st.form_submit_button(
-                "Open workspace", type="secondary" if mine or trying else "primary", width="stretch"
-            )
-        if submitted:
-            _open_with_token(visit, entered)
-        create = st.session_state.pop("_after_sign_in", "") == "create"
-        no_right = _no_right_to_create(visit.user) if visit.user else None
-        if not no_right and st.button(
-            "Create a new workspace", icon=":material/add:", width="stretch"
-        ):
-            create = True
-        if create and no_right:
-            st.warning(no_right)
-        elif create and visit.accounts and not visit.user:
-            _start_dialog()
-        elif create:
-            _create_dialog()
-        if visit.user:
-            _account_row(visit)
-        elif visit.accounts and st.button(
-            "Sign in to see your workspaces", icon=":material/login:", width="stretch"
-        ):
-            sign_in_dialog("Sign in to see the workspaces you were invited to.")
+        # For a new visitor, starting comes first. Who was sent here finds the rest open.
+        sent = bool(gone or st.query_params.get("w") or st.session_state.get("_after_sign_in"))
+        others = st.expander("Open a shared workspace or sign in", icon=":material/group:",
+                             expanded=sent) if trying else st.container()
+        with others:
+            with st.form("token_form"):
+                entered = st.text_input(
+                    "Workspace token", type="password",
+                    help="The 20-character token you were given. Dashes and spaces are ignored.",
+                )
+                submitted = st.form_submit_button(
+                    "Open workspace", type="secondary" if mine or trying else "primary", width="stretch"
+                )
+            if submitted:
+                _open_with_token(visit, entered)
+            create = st.session_state.pop("_after_sign_in", "") == "create"
+            no_right = _no_right_to_create(visit.user) if visit.user else None
+            if not no_right and st.button(
+                "Create a new workspace", icon=":material/add:", width="stretch"
+            ):
+                create = True
+            if create and no_right:
+                st.warning(no_right)
+            elif create and visit.accounts and not visit.user:
+                _start_dialog()
+            elif create:
+                _create_dialog()
+            if visit.user:
+                _account_row(visit)
+            elif visit.accounts and st.button(
+                "Sign in to see your workspaces", icon=":material/login:", width="stretch"
+            ):
+                sign_in_dialog("Sign in to see the workspaces you were invited to.")
         if not visit.accounts:
             st.caption("Anyone with a workspace's token can read and change its documents, "
                        "so treat it like a password.")

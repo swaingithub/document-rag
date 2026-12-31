@@ -14,7 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY meaning.py language.py ./
 RUN python meaning.py
 
-COPY *.py forms.json ./
+COPY *.py forms.json minilm.gz ./
 COPY web ./web
 RUN python plan.py
 COPY .streamlit/config.toml ./.streamlit/config.toml

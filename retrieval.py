@@ -6,10 +6,12 @@ import re
 from array import array
 from collections import Counter, deque
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
-from language import document_terms, scripts_in, squeeze, word_terms, words
+import mind
+from language import ASKING, document_terms, scripts_in, squeeze, word_terms, words
 
 
 BM25_K1 = 1.5
@@ -18,9 +20,9 @@ BM25_B = 0.75
 
 TOP_K = 4
 
-WIDE = 30  # passages looked at for a question
+WIDE = 40  # passages looked at for a question
 
-PASSAGES = 12  # of those, the ones whose best sentences are used
+PASSAGES = 24  # of those, the ones whose best sentences are used
 
 LETTERS = 4_200  # at most this much for an AI to read; plan.py allows more for some questions
 
@@ -336,6 +338,53 @@ def _without_footers(lines: list[tuple[int, str]], passages: int) -> list[tuple[
     return kept or lines
 
 
+_EDGES = ".,;:!?\"'()[]।*#`"
+
+
+def _fit(query: str, lines: list[str], titles: list[str], table) -> np.ndarray:
+    """How well the words of each line fit those of the question, from 0 to 1.
+
+    Each word of the question looks for the one closest to it: in the line, in
+    the title of its section, or in the lines beside it. Rare words count more.
+    """
+    asked = {typed: found[0] for typed in (word.strip(_EDGES).lower() for word in query.split())
+             if (found := words(typed))}
+    if not asked:
+        return np.zeros(len(lines), np.float32)
+    split = lru_cache(maxsize=None)(
+        lambda text: [word for word in (part.strip(_EDGES).lower() for part in text.split())
+                      if words(word)])
+    every = sorted({word for text in (*lines, *titles) for word in split(text)})
+    if not every:
+        return np.zeros(len(lines), np.float32)
+    place = {word: n for n, word in enumerate(every)}
+    stems = [set(words(word)) for word in every]
+    close = np.clip((table.embed(list(asked)) @ table.embed(every).T - 0.2) / 0.8, 0, 0.9)
+    for n, stem in enumerate(asked.values()):
+        close[n, [stem in found for found in stems]] = 1
+
+    def best(texts: list[str]) -> np.ndarray:
+        nothing = np.zeros(len(asked), np.float32)
+        known = {text: close[:, [place[word] for word in split(text)]].max(axis=1)
+                 if split(text) else nothing for text in set(texts)}
+        return np.array([known[text] for text in texts])
+
+    own, above = best(lines), best(titles)
+    beside = np.zeros_like(own)
+    beside[1:] = own[:-1]
+    beside[:-1] = np.maximum(beside[:-1], own[1:])
+    having = (own == 1).sum(axis=0)
+    worth = np.log(1 + (len(lines) - having + 0.5) / (having + 0.5))
+    worth = worth * [(0.15 if stem in ASKING else 1) * (1 if count else 0.65)
+                     for stem, count in zip(asked.values(), having)]
+    return (worth * np.maximum(own, np.maximum(0.7 * above, 0.33 * beside))).sum(axis=1) / worth.sum()
+
+
+MIND = 4  # what the search AI says counts most: it goes from 0 to about 0.7
+OTHERS = 0.9  # how well a second document must fit, compared to the best one
+READ = 200  # lines at most that it reads for a question, the best ones by their words
+
+
 def focus(
     query: str, found: list[tuple[Chunk, float]], letters: int = LETTERS, table=None, floor: float = 0.0,
     least: int = 0, between: str = " ",
@@ -356,22 +405,45 @@ def focus(
     lines = [(place, line) for place, (chunk, _score) in enumerate(found)
              for line in _lines(without_title(chunk)) if any(map(str.isalnum, line))]
     lines = _without_footers(lines, len(found))
-    index = BM25Index.build([Chunk(line, "", 1) for _place, line in lines])
-    scores = np.minimum(2 * index.scores(query) / index.ceiling(query), 1)
-    if table is not None:
-        close = table.embed([line for _place, line in lines]) @ table.question(query)
-        scores = scores + 0.5 * np.clip((close - close.mean()) / max(close.std(), 1e-6) / 4, 0, 1)
+    texts = [line for _place, line in lines]
+    titles = [found[place][0].section or "" for place, _line in lines]
     best = max(score for _chunk, score in found)
-    value = []
-    for i, (place, _line) in enumerate(lines):
-        near = max((float(scores[n]) for n in (i - 1, i + 1)
-                    if 0 <= n < len(lines) and lines[n][0] == place), default=0.0)
-        value.append(float(scores[i]) + 0.45 * near + 0.6 * found[place][1] / best)
+    of_passage = np.array([0.6 * found[place][1] / best for place, _line in lines])
+    thought = None
+    if table is not None:
+        close = table.embed(texts) @ table.question(query)
+        close = 0.5 * np.clip((close - close.mean()) / max(close.std(), 1e-6) / 4, 0, 1)
+        fit = _fit(query, texts, titles, table) + close + of_passage
+        some = np.argsort(-fit)[:READ]
+        thought = mind.closeness(
+            query, [f"{titles[n]}: {texts[n]}" if titles[n] else texts[n] for n in some])
+    if thought is not None:
+        value = fit - 1  # those that it hasn't read come last
+        value[some] = fit[some] + MIND * thought
+        value = value.tolist()
+        if floor:  # for a small AI: a rule of another document only confuses it
+            top: dict[str, float] = {}
+            for (place, _line), worth in zip(lines, value):
+                name = found[place][0].filename
+                top[name] = max(top.get(name, worth), worth)
+            enough = OTHERS * max(value)
+            value = [worth if top[found[place][0].filename] >= enough else -1.0
+                     for (place, _line), worth in zip(lines, value)]
+    else:  # by words, as for languages that the search AI doesn't know
+        index = BM25Index.build([Chunk(line, "", 1) for line in texts])
+        scores = np.minimum(2 * index.scores(query) / index.ceiling(query), 1)
+        if table is not None:
+            scores = scores + close
+        value = []
+        for i, (place, _line) in enumerate(lines):
+            near = max((float(scores[n]) for n in (i - 1, i + 1)
+                        if 0 <= n < len(lines) and lines[n][0] == place), default=0.0)
+            value.append(float(scores[i]) + 0.45 * near + float(of_passage[i]))
     kept: set[int] = set()
     seen: set[str] = set()
     used = 0
     for i in sorted(range(len(lines)), key=lambda i: -value[i]):
-        if value[i] < floor * max(value) and used >= least:
+        if value[i] < 0 and used or value[i] < floor * max(value) and used >= least:
             break
         line = lines[i][1]
         if line in seen or used + len(line) > letters:  # passages overlap
@@ -393,6 +465,30 @@ def focus(
             result.append((Chunk(text, chunk.filename, chunk.page, chunk.chunk_id,
                                  chunk.url, chunk.section), score))
     return result
+
+
+SURE = 0.45  # how close a line must be to answer without an AI that writes
+
+
+def answering(question: str, chunks: list[Chunk], count: int = 1) -> list[tuple[str, Chunk]] | None:
+    """The lines that answer a question by themselves, the best one first.
+
+    Empty when the search AI isn't sure of any, None when it can't tell.
+    """
+    lines = [(line, chunk) for chunk in chunks for line in _lines(chunk.text)
+             if len(line) >= 15 and not line.startswith("…")]
+    close = mind.closeness(question, [
+        f"{chunk.section}: {line}" if chunk.section else line for line, chunk in lines])
+    if close is None:
+        return None
+    order = np.argsort(-close)[:count].tolist()
+    return [lines[n] for n in order if close[n] >= max(SURE, 0.95 * float(close.max()))]
+
+
+def quoted(lines: list[tuple[str, Chunk]]) -> str:
+    """Lines of the documents as they are shown in an answer."""
+    return "\n\n".join(f"> {line.removeprefix('… ')} [{chunk.filename}, Page {chunk.page}]"
+                       for line, chunk in lines)
 
 
 def select_summary_chunks(

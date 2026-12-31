@@ -19,9 +19,9 @@ import streamlit as st
 import meaning
 import outline
 import plan
-from language import asks_to_explain, language_of, scripts_in, words
+from language import ASKING, asks_to_explain, language_of, scripts_in, words
 from llm import build_messages
-from retrieval import BM25Index, Chunk, best_sentences, focus, spread
+from retrieval import BM25Index, Chunk, answering, best_sentences, focus, quoted, spread
 from text_utils import CITATION_RE, FALLBACK_ANSWER, normalize_answer
 
 available = False  # set by server.py, which hands out the files in web/
@@ -102,8 +102,8 @@ GROUNDED = 0.7  # this share of the words of each sentence must be in the passag
 A_BOOK = 30  # passages
 ABOUT = 0.82  # how close a point must be to the question and the first sentence, in mixed texts
 OPENING = 1_200  # of these, for the beginning of the passage that fits best
-CLOSE = 0.65  # for a short answer: how well a sentence must fit, compared to the best one
-AT_LEAST = 300  # letters, however well they fit
+CLOSE = 0.6  # for a short answer: how well a sentence must fit, compared to the best one
+AT_LEAST = 400  # letters, however well they fit
 TELLING = 2  # lines at most that have a word, or it says little about where the answer is
 AGAIN = 4_000  # bytes for a second look
 ALIKE = 0.75  # how close two words are that say the same: "use" and "using", not India and Nepal
@@ -202,14 +202,16 @@ def second_look(job: dict, text: str) -> dict | None:
         return None  # it has seen all there is
     # With nothing found again, the best sentences are still worth reading, unless
     # the documents have none of the words that are asked about.
-    near = closest(job) if _known(wider) else ""
+    near = _surest(wider)
+    if near is None:
+        near = closest(job) if _known(wider) else ""
     return {**job, **wider, "near": near}
 
 
 def _known(job: dict) -> set[str]:
     """The words a question is about that the passages have too."""
     there = {word for chunk in job["passages"] for word in words(f"{chunk.section} {chunk.text}")}
-    return {word for word in words(job["question"]) if word not in _ASKING} & there
+    return {word for word in words(job["question"]) if word not in ASKING} & there
 
 
 def _size(chunk: Chunk) -> int:
@@ -226,7 +228,7 @@ def _title_for(question: str):
     """How well a title fits: 0 if it lacks something that is asked about, else the more
     the closer its words are ("Ending" for "ends") and the earlier they stand."""
     asked = [typed.strip(".,;:!?\"'()[]।") for typed in question.split()
-             if any(word not in _ASKING for word in words(typed))]
+             if any(word not in ASKING for word in words(typed))]
     table = meaning.table()
 
     def fit(title: str) -> float:
@@ -267,17 +269,6 @@ def _translated(text: str, passages: list[Chunk]) -> bool:
     return bool(written) and other > 0 and other * 2 >= len(typed)
 
 
-# They ask; they aren't what is asked about.
-_ASKING = frozenset(words("""
-    how many much long often old far big soon does there each per get give tell explain say mean kind
-    type name list happen need use explain describe detail details detailed compare difference step steps
-    process procedure rule rules policy policies work works default
-    can could may must should would need want take my our am out still new also back please कितने कितना कितनी किस किसे कौन कौनसा कब कहाँ क्या कैसे क्यों मिलता
-    मिलती मिलते होता होती होते କେତେ କେତୋଟି କେଉଁ କିଏ କଣ କେବେ କେଉଁଠି କିପରି କାହିଁକି ହେବ ରହେ
-    समझाइए समझाओ समझाएं बताइए बताओ नियम विस्तार विस्तार से ବୁଝାନ୍ତୁ ବୁଝାଅ କୁହନ୍ତୁ ନିୟମ ବିସ୍ତାର
-"""))
-
-
 def asked_about(question: str) -> list[str]:
     """The words of a question that say what it is about."""
     known = plan.reader()
@@ -285,7 +276,7 @@ def asked_about(question: str) -> list[str]:
         return known.subjects(question)
     question = re.sub(r"\bhow much (money|time)\b", "", question, flags=re.IGNORECASE)
     return [typed for typed in question.split()
-            if any(word not in _ASKING for word in words(typed))]
+            if any(word not in ASKING for word in words(typed))]
 
 
 def unmentioned(question: str, passages: list[Chunk], same: float = SAME) -> list[str]:
@@ -297,7 +288,7 @@ def unmentioned(question: str, passages: list[Chunk], same: float = SAME) -> lis
     missing = [
         typed.strip(".,;:!?\"'()[]।") for typed in asked_about(question)
         if set(scripts_in([typed])) <= written  # a Hindi word can't be in an English text
-        and any(word not in _ASKING and not index.knows(word) for word in words(typed))
+        and any(word not in ASKING and not index.knows(word) for word in words(typed))
     ]
     missing = list(dict.fromkeys(missing))
     table = meaning.table()
@@ -381,11 +372,24 @@ def _overview(job: dict, text: str) -> str:
     return "\n\n".join(part for part in (job["facts"], "\n".join(lines).strip()) if part)
 
 
+def _surest(job: dict) -> str | None:
+    """The line that answers the question best, if the search AI is sure enough of it.
+
+    It knows that "descaler" is about limescale, when the AI that writes doesn't.
+    None when there is no search AI for this language.
+    """
+    found = [] if job["summary"] else answering(job["question"], job["passages"], 2)
+    return None if found is None else quoted(found)
+
+
 def closest(job: dict) -> str:
     """What comes nearest, when the AI found no answer though the subject is there.
 
     A small AI gives up too easily. The reader can judge these sentences.
     """
+    sure = _surest(job)
+    if sure is not None:
+        return sure
     if job["summary"] or job["missing"] or not asked_about(job["question"]):
         return ""
     found = focus(job["question"], [(chunk, 1.0) for chunk in job["passages"]], 420,
@@ -495,7 +499,7 @@ def only_about(text: str, job: dict) -> str:
         return text
     source = [line for chunk in job["passages"]
               for line in re.split(r"(?<=[.!?।])\s+(?=\S)|\n+", chunk.text) if words(line)]
-    asked = {word for word in words(job["question"]) if word not in _ASKING}
+    asked = {word for word in words(job["question"]) if word not in ASKING}
 
     def line_of(part: str) -> str:
         said = set(words(part))

@@ -291,3 +291,14 @@ def split_long_words(text: str, longest: int = 40, piece: int = 6) -> list[str]:
             pieces = [word[i:i + piece] for i in range(0, len(word), piece)]
             parts += [*pieces[:-1], pieces[-1] + " "]
     return parts
+
+
+# They ask; they aren't what is asked about.
+ASKING = frozenset(words("""
+    how many much long often old far big soon does there each per get give tell explain say mean kind
+    type name list happen need use explain describe detail details detailed compare difference step steps
+    process procedure rule rules policy policies work works default
+    can could may must should would need want take my our am out still new also back please कितने कितना कितनी किस किसे कौन कौनसा कब कहाँ क्या कैसे क्यों मिलता
+    मिलती मिलते होता होती होते କେତେ କେତୋଟି କେଉଁ କିଏ କଣ କେବେ କେଉଁଠି କିପରି କାହିଁକି ହେବ ରହେ
+    समझाइए समझाओ समझाएं बताइए बताओ नियम विस्तार विस्तार से ବୁଝାନ୍ତୁ ବୁଝାଅ କୁହନ୍ତୁ ନିୟମ ବିସ୍ତାର
+"""))

@@ -73,9 +73,11 @@ from retrieval import (
     BM25Index,
     Chunk,
     LETTERS,
+    answering,
     dense_closeness,
     focus,
     gather,
+    quoted,
     select_summary_chunks,
 )
 import privacy
@@ -2036,6 +2038,9 @@ def _save_private_answer(visit: sharing.Visit, job: dict, written: dict) -> None
     }
     if error:
         message["is_error"] = True
+        lines = [] if job["summary"] else answering(job["question"], job["passages"])
+        if lines:
+            message["line"], message["sources_expanded"] = quoted(lines), False
     st.session_state["metrics"].record(job["latency_ms"], len(job["sources"]), error=bool(error))
     get_logger().info("query private_ai retrieved=%d error=%s", len(job["sources"]), bool(error))
     storage.add_message(visit.space.id, job["chat"], message, question=job["question_id"])
@@ -2067,6 +2072,13 @@ def _retry_button(visit: sharing.Visit, chat_id: str, message: dict) -> None:
         _retry(visit, chat_id, message)
 
 
+def _best_line(message: dict) -> None:
+    """The line that answers, above the reason why no AI wrote about it."""
+    if message.get("line"):
+        with st.container(key=f"line_{message['id']}"):
+            st.markdown(format_citations(message["line"]), unsafe_allow_html=True)
+
+
 def _render_history(state: AppState, visit: sharing.Visit, busy: bool) -> None:
     last = len(state.messages) - 1
     for idx, message in enumerate(state.messages):
@@ -2079,8 +2091,10 @@ def _render_history(state: AppState, visit: sharing.Visit, busy: bool) -> None:
                     _bubble(content, message.get("by", ""), ts), unsafe_allow_html=True
                 )
             elif message.get("is_error"):
+                _best_line(message)
                 st.warning(content.strip("_").removesuffix(" Retrieved sources are shown below."))
             else:
+                _best_line(message)
                 with st.container(key=f"prose_{message['id']}"):
                     st.markdown(format_citations(content), unsafe_allow_html=True)
                 if message.get("reused"):
@@ -2175,8 +2189,27 @@ def main() -> None:
         st.error(str(exc))
 
 
+EXAMPLE = Path(__file__).with_name("web") / "example.json"
+
+
+@st.cache_data(show_spinner=False)
+def example() -> dict:
+    """A made-up document with questions, for visitors who want to look first."""
+    return json.loads(EXAMPLE.read_text("utf-8"))
+
+
+def _suggestions(state: AppState) -> list[str]:
+    if {chunk.filename for chunk in state.chunks} == {example()["name"]}:
+        return example()["ask"]
+    return ["Summarize the documents", "What are the key topics?", "How many pages are indexed?"]
+
+
 def _render_workspace(visit: sharing.Visit) -> None:
     space = visit.space
+    if st.session_state.pop("_example", False):
+        name = example()["name"]
+        _save_read([(name, chunk_pages(list(enumerate(example()["pages"], 1)), name))], [],
+                   "sidebar", ())
     storage.touch(space)
     chat_id = st.session_state.setdefault(
         "chat_id", st.session_state.pop("_chat_before", "") or secrets.token_hex(4))
@@ -2287,11 +2320,7 @@ def _render_workspace(visit: sharing.Visit) -> None:
                 "Ask anything about your documents, or start with one of these.",
             )
             with st.container(key="suggestions"):
-                for suggestion in (
-                    "Summarize the documents",
-                    "What are the key topics?",
-                    "How many pages are indexed?",
-                ):
+                for suggestion in _suggestions(state):
                     # A callback, so the click counts even when someone else's
                     # question has just taken the place of these buttons.
                     st.button(suggestion, key=f"suggest_{suggestion}", width="stretch",
@@ -2667,6 +2696,12 @@ def _render_workspace(visit: sharing.Visit) -> None:
             "sources_expanded": bool(error) or protection.secret,
             "sent": sent,
         }
+        if (error or protection.secret) and intent not in ("metadata", "summary"):
+            # The search can often answer alone, when no AI writes.
+            lines = answering(question, [chunk for chunk, _score in results_ui])
+            if lines:
+                message["line"] = quoted(lines)
+                message["sources_expanded"] = not error
         notes = [switch_note] if switch_note else []
         if chosen_files:
             notes.insert(0, _searched_only(chosen_files))
